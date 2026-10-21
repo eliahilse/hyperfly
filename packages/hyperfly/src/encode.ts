@@ -2,7 +2,7 @@ import { columnarEligible, encodeColumnarArray } from "./columnar.js";
 import { columnCount, type ProfileIndex } from "./profile.js";
 import { EncodeError, type ErrorCode } from "./errors.js";
 import { hasPayload, literalBytes, utf8Lengths, type IRNode } from "./ir.js";
-import { byteLengthOf, isUint8Array } from "./typed-array.js";
+import { byteLengthOf, checkEmptyBytes, isUint8Array } from "./typed-array.js";
 import { INT_MAX, INT_MIN, writeUleb, zigzag } from "./varint.js";
 import { Writer } from "./writer.js";
 
@@ -12,14 +12,10 @@ function fail(code: ErrorCode, path: string, message: string): never {
   throw new EncodeError(code, `${path}: ${message}`);
 }
 
-/** The byte length of a Uint8Array of any realm, or undefined for anything else, a Proxy included. */
-function bytesLength(value: unknown): number | undefined {
-  try {
-    if (value instanceof Uint8Array || isUint8Array(value)) return byteLengthOf(value);
-  } catch {
-    // a proxy, or a value whose prototype cannot be read, is not bytes
-  }
-  return undefined;
+/** Bytes leaf paths are materialized only on failure, avoiding a string allocation per value. */
+function bytePath(path: string, suffix?: string | number): string {
+  if (suffix === undefined) return path;
+  return typeof suffix === "number" ? `${path}[${suffix}]` : `${path}.${suffix}`;
 }
 
 const objectToString = Object.prototype.toString;
@@ -98,10 +94,10 @@ export function checkItemBudget(ctx: EncodeCtx, bodyLength: number): void {
 }
 
 /** Charge a string or bytes value's decoded length; a sum past maxTotalBytes can be refused before the body is complete. */
-export function chargeBytes(n: number, ctx: EncodeCtx, path: string, index?: number): void {
+export function chargeBytes(n: number, ctx: EncodeCtx, path: string, index?: number | string): void {
   ctx.bytes += n;
   if (ctx.bytes > ctx.maxTotalBytes) {
-    const at = index === undefined ? path : `${path}[${index}]`;
+    const at = bytePath(path, index);
     fail("limit", at, `${ctx.bytes} decoded bytes in this body exceed maxTotalBytes ${ctx.maxTotalBytes}`);
   }
 }
@@ -145,6 +141,28 @@ export function writeBitmap(w: Writer, bits: boolean[]): void {
   }
 }
 
+/** Encode a real Uint8Array, deferring a field or index suffix until an error needs its path. */
+export function encodeBytes(w: Writer, value: unknown, path: string, depth: number, ctx: EncodeCtx, suffix?: string | number): void {
+  if (depth > ctx.maxDepth) fail("depth", bytePath(path, suffix), `nesting deeper than ${ctx.maxDepth}`);
+  if (!isUint8Array(value)) fail("type", bytePath(path, suffix), "expected Uint8Array");
+  const length = byteLengthOf(value);
+  if (length === 0) {
+    try {
+      checkEmptyBytes(value);
+    } catch {
+      fail("type", bytePath(path, suffix), "bytes buffer is detached or out of bounds");
+    }
+  }
+  if (length > ctx.maxByteLength) fail("limit", bytePath(path, suffix), `bytes of ${length} exceeds the codec limit`);
+  chargeBytes(length, ctx, path, suffix);
+  // Reserve the prefix and payload together for the common single-byte length.
+  if (length < 0x80) w.shortBytes(value, length);
+  else {
+    writeUleb(w, BigInt(length));
+    w.bytes(value, length);
+  }
+}
+
 export function encodeNode(
   w: Writer,
   node: IRNode,
@@ -179,17 +197,9 @@ export function encodeNode(
       w.bytes(bytes);
       return;
     }
-    case "bytes": {
-      const length = bytesLength(value);
-      if (length === undefined) fail("type", path, "expected Uint8Array");
-      if (length > ctx.maxByteLength) fail("limit", path, `bytes of ${length} exceeds the codec limit`);
-      chargeBytes(length, ctx, path);
-      // Most bytes fields fit in one ULEB byte; avoid a BigInt conversion for that prefix.
-      if (length < 0x80) w.u8(length);
-      else writeUleb(w, BigInt(length));
-      w.bytes(value as Uint8Array, length);
+    case "bytes":
+      encodeBytes(w, value, path, depth, ctx);
       return;
-    }
     case "literal": {
       const matches = node.value === null ? value === null : value === node.value;
       if (!matches) fail("type", path, `expected literal ${JSON.stringify(node.value)}`);
@@ -228,7 +238,8 @@ export function encodeNode(
       chargeItems(value.length, ctx, path);
       const payloadStart = w.size;
       for (let i = 0; i < value.length; i++) {
-        encodeNode(w, node.element, value[i], `${path}[${i}]`, depth + 1, ctx, column);
+        if (node.element.kind === "bytes") encodeBytes(w, value[i], path, depth + 1, ctx, i);
+        else encodeNode(w, node.element, value[i], `${path}[${i}]`, depth + 1, ctx, column);
       }
       checkAmplification(value.length, w.size - payloadStart, hasPayload(node.element), ctx, path);
       return;
@@ -238,12 +249,15 @@ export function encodeNode(
       const record = value;
       // own properties only, snapshotted once: inherited Object.prototype members are not data,
       // and accessor properties must not desync the bitmap from the payload
-      const snapshot = node.fields.map((field) =>
-        Object.prototype.hasOwnProperty.call(record, field.name) ? record[field.name] : undefined,
-      );
+      const snapshot: unknown[] = [];
+      for (let i = 0; i < node.fields.length; i++) {
+        const field = node.fields[i]!;
+        snapshot.push(Object.prototype.hasOwnProperty.call(record, field.name) ? record[field.name] : undefined);
+      }
       const presence: boolean[] = [];
       const nulls: boolean[] = [];
-      node.fields.forEach((field, i) => {
+      for (let i = 0; i < node.fields.length; i++) {
+        const field = node.fields[i]!;
         const v = snapshot[i];
         const absent = v === undefined;
         if (absent && !field.optional) fail("required", `${path}.${field.name}`, "required field missing");
@@ -252,19 +266,21 @@ export function encodeNode(
         }
         if (field.optional) presence.push(!absent);
         if (field.nullable) nulls.push(!absent && v === null);
-      });
+      }
       writeBitmap(w, presence);
       writeBitmap(w, nulls);
       // columns advance in declared field order, matching the §6.1 walk exactly
       let fieldColumn = column;
-      node.fields.forEach((field, i) => {
+      for (let i = 0; i < node.fields.length; i++) {
+        const field = node.fields[i]!;
         const v = snapshot[i];
         const base = fieldColumn;
         fieldColumn += columnCount(field.type);
-        if (v === undefined) return;
-        if (v === null && field.nullable) return;
-        encodeNode(w, field.type, v, `${path}.${field.name}`, depth + 1, ctx, base);
-      });
+        if (v === undefined) continue;
+        if (v === null && field.nullable) continue;
+        if (field.type.kind === "bytes") encodeBytes(w, v, path, depth + 1, ctx, field.name);
+        else encodeNode(w, field.type, v, `${path}.${field.name}`, depth + 1, ctx, base);
+      }
       return;
     }
   }

@@ -46,6 +46,8 @@ export type ErrorCode =
   | "options";
 
 const createdErrors = new WeakMap<HyperflyError, ErrorCode>();
+const createdMessages = new WeakMap<HyperflyError, string>();
+const isError = (Error as { isError?: (value: unknown) => boolean }).isError;
 
 /** Base error carrying a stable failure code (wire-v0 §9). */
 export class HyperflyError extends Error {
@@ -58,6 +60,7 @@ export class HyperflyError extends Error {
     this.name = new.target.name;
     this.code = code;
     createdErrors.set(this, code);
+    createdMessages.set(this, message);
   }
 }
 
@@ -76,14 +79,20 @@ export function isInstance<T>(value: unknown, type: abstract new (...args: never
   }
 }
 
-/** The message of a caught value, or `fallback` when it is not an Error or string or cannot be read. */
+/**
+ * Never inspect an unbranded object's properties or prototype. Error.isError rejects
+ * proxies without traps; where unavailable, only library errors and strings retain messages.
+ * Native errors expose only an own string data property, never a user-defined getter.
+ */
 export function messageOf(value: unknown, fallback: string): string {
-  try {
-    if (value instanceof Error) return String(value.message);
-  } catch {
-    return fallback;
+  if (typeof value === "string") return value;
+  const message = createdMessages.get(value as HyperflyError);
+  if (message !== undefined) return message;
+  if (isError?.(value)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, "message");
+    if (descriptor && typeof descriptor.value === "string") return descriptor.value;
   }
-  return typeof value === "string" ? value : fallback;
+  return fallback;
 }
 
 /** Failure to encode a value under the schema, plan or limits (wire-v0 §9). */

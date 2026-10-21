@@ -35,6 +35,14 @@ export class Writer {
     this.len += length;
   }
 
+  /** Write a byte value shorter than 128 bytes with its single-byte ULEB prefix. */
+  shortBytes(data: Uint8Array, length: number): void {
+    this.ensure(length + 1);
+    this.buf[this.len] = length;
+    copyBytes(this.buf, data, this.len + 1);
+    this.len += length + 1;
+  }
+
   f64le(value: number): void {
     this.ensure(8);
     this.view.setFloat64(this.len, value, true);

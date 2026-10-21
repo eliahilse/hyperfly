@@ -7,6 +7,16 @@ import { DecodeError, FingerprintMismatchError, hasErrorCode, HyperflyError } fr
 import { validateIR, withinStack, type IRNode } from "./ir.js";
 import { DEFAULT_LIMITS, Reader, type Limits } from "./reader.js";
 import { Writer } from "./writer.js";
+import { plainBytes } from "./typed-array.js";
+
+/** Unreadable host buffers fail before wire parsing; §9 reserves `type` for encoding. */
+function decodeInput(bytes: Uint8Array): Uint8Array {
+  try {
+    return plainBytes(bytes);
+  } catch (cause) {
+    throw new DecodeError("header", "input bytes buffer is detached or out of bounds", { cause });
+  }
+}
 
 /** Envelope magic bytes `0x68 0x66` (wire-v0 §2). */
 export const MAGIC = new Uint8Array([0x68, 0x66]);
@@ -215,7 +225,7 @@ export function compileIR<T = unknown>(input: IRNode, options: CompileOptions = 
     return body;
   };
 
-  const decodeBody = (bytes: Uint8Array): T => {
+  const decodePlainBody = (bytes: Uint8Array): T => {
     const r = new Reader(bytes, limits);
     const value = decodeNode(r, ir, "$", 0, columnar, pack.inflate, profileIndex);
     r.expectEnd();
@@ -229,7 +239,9 @@ export function compileIR<T = unknown>(input: IRNode, options: CompileOptions = 
     plan,
     profile: frozenProfile,
     encodeBody,
-    decodeBody,
+    decodeBody(bytes: Uint8Array): T {
+      return decodePlainBody(decodeInput(bytes));
+    },
     encode(value: T): Uint8Array {
       const body = encodeBody(value);
       const out = new Uint8Array(HEADER_SIZE + body.length);
@@ -241,12 +253,13 @@ export function compileIR<T = unknown>(input: IRNode, options: CompileOptions = 
       return out;
     },
     decode(bytes: Uint8Array): T {
+      bytes = decodeInput(bytes);
       if (bytes.length < HEADER_SIZE) throw new DecodeError("header", "shorter than envelope header");
       if (bytes[0] !== 0x68 || bytes[1] !== 0x66) throw new DecodeError("header", "bad magic");
       if (bytes[2] !== WIRE_VERSION) throw new DecodeError("header", `unsupported wire major ${bytes[2]}`);
       const actual = toHex(bytes.subarray(3, HEADER_SIZE));
       if (actual !== fingerprint) throw new FingerprintMismatchError(fingerprint, actual);
-      return decodeBody(bytes.subarray(HEADER_SIZE));
+      return decodePlainBody(bytes.subarray(HEADER_SIZE));
     },
   });
 }

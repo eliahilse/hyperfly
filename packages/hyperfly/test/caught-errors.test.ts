@@ -85,3 +85,31 @@ test("caught Hyperfly error classification never inspects proxies or forged prot
     expect(prototypeReads).toBe(0);
   }
 });
+
+function trapCountingProxy() {
+  let traps = 0;
+  const trap = () => { traps++; throw new Error("caught values must not be inspected"); };
+  const proxy = new Proxy(new HyperflyError("validation", "hostile"), {
+    get: trap, getPrototypeOf: trap, getOwnPropertyDescriptor: trap,
+  });
+  return { proxy, traps: () => traps };
+}
+
+test.each(entries)("%s never invokes caught proxy traps", (_, code, run) => {
+  const hostile = trapCountingProxy();
+  expect(() => run(hostile.proxy)).toThrow(expect.objectContaining({ code, cause: hostile.proxy }));
+  expect(hostile.traps()).toBe(0);
+});
+
+test.each(["encode", "encodeBody", "decode", "decodeBody"] as const)("Zod %s never invokes caught proxy traps", (method) => {
+  const hostile = trapCountingProxy();
+  const schema = z.string();
+  const codec = compile(schema, { validate: true });
+  const plain = compileIR({ kind: "string" });
+  schema.parse = () => { throw hostile.proxy; };
+  expect(() => {
+    if (method === "encode" || method === "encodeBody") codec[method]("value");
+    else codec[method](method === "decode" ? plain.encode("value") : plain.encodeBody("value"));
+  }).toThrow(expect.objectContaining({ code: "validation", cause: hostile.proxy }));
+  expect(hostile.traps()).toBe(0);
+});

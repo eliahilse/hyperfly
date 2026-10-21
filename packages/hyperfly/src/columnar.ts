@@ -1,10 +1,10 @@
 import { decodeNode, enterArray, type Inflate } from "./decode.js";
-import { chargeBytes, checkAmplification, chargeItems, encodeNode, isStructValue, typeAcceptsNull, utf8Bytes, writeBitmap, type EncodeCtx } from "./encode.js";
+import { chargeBytes, checkAmplification, chargeItems, encodeBytes, encodeNode, isStructValue, typeAcceptsNull, utf8Bytes, writeBitmap, type EncodeCtx } from "./encode.js";
 import { DecodeError, EncodeError } from "./errors.js";
 import { literalBytes, utf8Length, utf8Lengths, type IRField, type IRNode } from "./ir.js";
 import type { GrammarToken, ProfileIndex } from "./profile.js";
 import type { Reader } from "./reader.js";
-import { byteLengthOf, copyBytes, isUint8Array } from "./typed-array.js";
+import { byteLengthOf, checkEmptyBytes, copyBytes, isUint8Array } from "./typed-array.js";
 import { INT_MAX, INT_MIN, readUleb, ulebLen, unzigzag, writeUleb, zigzag } from "./varint.js";
 import { Writer } from "./writer.js";
 
@@ -805,6 +805,13 @@ function encodeStringColumn(
       throw new EncodeError("packed", `${path}: deflate hook must return a Uint8Array`);
     }
     packedLength = byteLengthOf(packed);
+    if (packedLength === 0) {
+      try {
+        checkEmptyBytes(packed);
+      } catch (cause) {
+        throw new EncodeError("packed", `${path}: deflate hook bytes buffer is detached or out of bounds`, { cause });
+      }
+    }
     packedCost =
       bytes.reduce((n, value) => n + ulebLen(BigInt(value.length)), 0) +
       ulebLen(BigInt(packedLength)) +
@@ -1358,6 +1365,11 @@ export function encodeColumnarArray(
         break;
       case "enum":
         encodeEnumColumn(w, field.type, participating, fieldPath, ctx);
+        break;
+      case "bytes":
+        for (let i = 0; i < participating.length; i++) {
+          encodeBytes(w, participating[i], fieldPath, depth + 2, ctx, i);
+        }
         break;
       default:
         for (let i = 0; i < participating.length; i++) {
