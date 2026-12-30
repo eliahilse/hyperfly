@@ -1,281 +1,226 @@
 import { DecodeError } from "./errors.js";
 import type { IRNode } from "./ir.js";
 import type { Limits } from "./limits.js";
-import { defsOf, fail, Fault, utf8Size, within } from "./pooled-schema.js";
+import { compile, fail, Fault, layoutOf, resolver, utf8Size, within } from "./pooled-schema.js";
 
-/** Reads one value at a depth. A union hands its variant's struct the object that already holds the tag. */
-type Read = (depth: number, out?: Record<string, unknown>) => unknown;
-
-const utf8 = /* @__PURE__ */ new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+type Struct = Record<string, unknown>;
+/** Reads one value at a depth. A union tells its variant the tag and its value, the first field of the object. */
+type Read = (depth: number, tag?: string, name?: string) => unknown;
 
 /**
  * Compiles a decoder of bodies of plan-pooled-v1. The IR must be valid; nothing of it is checked here.
- * `body` must be a plain Uint8Array.
+ * A body must be a plain Uint8Array.
  */
 export function pooledDecoder(ir: IRNode, limits: Limits): (body: Uint8Array) => unknown {
-  const { maxDepth } = limits;
-  const defs = defsOf(ir);
-  const refs = new Map<string, Read>();
+  const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   // the bytes of the value alone, so that a read past them gives undefined
   let b: Uint8Array;
   let view: DataView;
   let p = 0;
   let end = 0;
-  // the converted block, how much of it is introduced, and whether units and bytes differ
+  // the converted text block, how much of it is introduced, and whether its units and bytes differ
   let text = "";
   let used = 0;
   let wide = false;
-  let strings: string[] = [];
-  let sizes: number[] = [];
+  let strings: string[];
+  let sizes: number[];
   let items = 0;
   let budget = 0;
 
-  /** The value of the groups after a first byte that continues: below 2^49, so exact. */
+  /** For a byte that is not what it must be: undefined past the end, else an invalid marker. */
+  const badByte = (): never => fail(p > end ? "truncated" : "marker");
+  const skip = (size: number): number => {
+    p += size;
+    return p > end ? fail("truncated") : p - size;
+  };
+  /** The groups after a first byte that continues, as a number below 2^49. */
   const rest = (): number => {
     let x = 0;
     for (let scale = 1, i = 1; i < 8; i++, scale *= 128) {
-      const c = b[p++];
-      if (c === undefined) fail("truncated", "unexpected end of input");
+      const c = b[skip(1)]!;
       x += (c & 127) * scale;
-      if (c < 128) return c === 0 ? fail("varint", "overlong uvarint") : x;
+      if (c < 128) return c ? x : fail("varint");
     }
-    return fail("varint", "uvarint longer than 8 bytes");
+    return fail("varint");
   };
-  /** Counts, lengths and indexes. Above 2^53 the result is rounded, which no comparison with a limit can notice. */
-  const uvarint = (): number => {
+  /**
+   * A uvarint plus an offset. The sum is exact when it is a safe integer. A count, length or index above 2^53 is
+   * rounded, which no comparison with a limit can notice.
+   */
+  const uvarint = (offset = 0): number => {
     const c = b[p++]!;
-    return c < 128 ? c : rest() * 128 + (c & 127);
+    return c < 128 ? offset + c : rest() * 128 + offset + (c & 127);
   };
+  const integer = (x: number, max = Infinity): number => (Number.isSafeInteger(x) && x <= max ? x : fail("range"));
   const svarint = (): number => {
     const c = b[p++]!;
-    // half the zigzag value, so that every integer of the domain stays exact
+    // half of the zigzag value, which itself would not be exact over the whole domain
     const half = ((c & 127) >> 1) + (c < 128 ? 0 : rest() * 64);
-    const x = c & 1 ? -half - 1 : half;
-    return Number.isSafeInteger(x) ? x : fail("range", "integer outside the domain");
+    return integer(c & 1 ? -half - 1 : half);
   };
   const float64 = (): number => {
-    if (p + 8 > end) fail("truncated", "unexpected end of input");
-    const x = view.getFloat64(p, true);
-    p += 8;
-    return x - x !== 0 || Object.is(x, -0) ? fail("float", "not a canonical finite float64") : x;
+    const x = view.getFloat64(skip(8), true);
+    return x - x !== 0 || Object.is(x, -0) ? fail("float") : x;
   };
-  /** A byte that must be zero or one. */
   const flag = (): boolean => {
     const c = b[p++];
-    return c === 1 || (c !== 0 && fail(p > end ? "truncated" : "marker", "expected a byte 0 or 1"));
+    return c === 1 || (c !== 0 && badByte());
   };
   const charge = (size: number): void => {
-    if (size > budget) fail("limit", "byte budget exceeded");
+    if (size > limits.maxByteLength || size > budget) fail("limit");
     budget -= size;
   };
   const string = (): string => {
     const r = uvarint();
-    if (r & 1) {
-      const i = (r - 1) / 2;
-      if (i >= strings.length) fail("range", "repeats a string that was not introduced");
+    let i = (r - 1) / 2;
+    if (r % 2) {
+      if (i >= strings.length) fail("range");
       charge(sizes[i]!);
-      return strings[i]!;
+    } else {
+      const start = used;
+      used += r / 2;
+      if (used > text.length || (wide && text.charCodeAt(used) >> 10 === 55)) fail("range");
+      const s = text.slice(start, used);
+      const size = wide ? utf8Size(s) : r / 2;
+      charge(size);
+      i = strings.push(s) - 1;
+      sizes.push(size);
     }
-    const start = used;
-    used += r / 2;
-    if (used > text.length || (wide && (text.charCodeAt(used) & 0xfc00) === 0xdc00)) fail("range", "string leaves the text block");
-    const s = text.slice(start, used);
-    const size = wide ? utf8Size(s) : r / 2;
-    if (size > limits.maxByteLength) fail("limit", "maxByteLength exceeded");
-    charge(size);
-    strings.push(s);
-    sizes.push(size);
-    return s;
+    return strings[i]!;
   };
-  /** A count of elements or entries, each at least one byte. */
-  const enter = (count: number): number => {
-    if (count > limits.maxItems || count > end - p || (items += count) > limits.maxTotalItems) fail("limit", `${count} items`);
-    return count;
-  };
-  const deeper = (depth: number): number => (depth < maxDepth ? depth + 1 : fail("depth", `deeper than ${maxDepth}`));
-  const index = (count: number): number => {
+  /** The entry of a table at the index that comes next. */
+  const pick = <T>(table: readonly T[]): T => {
     const i = uvarint();
-    return i < count ? i : fail("range", "index out of range");
+    return i < table.length ? table[i]! : fail("range");
   };
+  /** Checks a count of elements or entries, each at least one byte. */
+  const enter = (count: number): number =>
+    count > limits.maxItems || count > end - p || (items += count) > limits.maxTotalItems ? fail("limit") : count;
+  const deeper = (depth: number): number => (depth < limits.maxDepth ? depth + 1 : fail("depth"));
 
-  const list = (read: Read, depth: number, count: number): unknown[] => {
-    const out = new Array<unknown>(enter(count));
+  const list = (read: Read, length?: number): Read => (depth) => {
+    const out = new Array<unknown>(enter(length ?? uvarint()));
     let i = 0;
     try {
-      for (; i < count; i++) out[i] = read(deeper(depth));
+      for (; i < out.length; i++) out[i] = read(deeper(depth));
     } catch (e) {
       within(e, `[${i}]`);
     }
     return out;
   };
-  const record = (read: Read, depth: number): Record<string, unknown> => {
-    const out: Record<string, unknown> = {};
+  const record = (read: Read): Read => (depth) => {
+    const out: Struct = {};
     for (let left = enter(uvarint()); left > 0; left--) {
       const key = string();
+      if (Object.hasOwn(out, key)) fail("duplicate", key);
+      // an assignment to __proto__ would set the prototype, one to an own property never does
+      if (key === "__proto__") Object.defineProperty(out, key, { configurable: true, enumerable: true, writable: true });
       try {
-        if (Object.hasOwn(out, key)) fail("duplicate", "repeated key");
-        const value = read(deeper(depth));
-        // assigning to __proto__ would set the prototype instead of an entry
-        if (key === "__proto__") Object.defineProperty(out, key, { value, configurable: true, enumerable: true, writable: true });
-        else out[key] = value;
+        out[key] = read(deeper(depth));
       } catch (e) {
         within(e, `.${key}`);
       }
     }
     return out;
   };
-  const json: Read = (depth) => {
-    switch (b[p++]) {
-      case 0: return null;
-      case 1: return false;
-      case 2: return true;
-      case 3: return svarint();
-      case 4: {
-        const x = float64();
-        return Number.isSafeInteger(x) ? fail("float", "integer written as float64") : x;
-      }
-      case 5: return string();
-      case 6: return list(json, depth, uvarint());
-      case 7: return record(json, depth);
-      default: return fail(p > end ? "truncated" : "marker", "unknown JSON type");
-    }
+  const jsonFloat = (): number => {
+    const x = float64();
+    return Number.isSafeInteger(x) ? fail("float") : x;
   };
+  const json: Read = (depth) => (jsonReads[b[p++]!] ?? badByte)(depth);
+  const jsonReads: Read[] = [() => null, () => false, () => true, svarint, jsonFloat, string, list(json), record(json)];
 
-  const compile = (node: IRNode): Read => {
-    switch (node.kind) {
-      case "bool": return flag;
-      case "float64": return float64;
-      case "string": return string;
-      case "json": return json;
-      case "defs": return compile(node.root);
-      case "literal": {
-        const { value } = node;
-        return () => value;
-      }
-      case "int": {
-        const { min, max = Infinity } = node;
-        const check = (x: number): number => (Number.isSafeInteger(x) && x <= max ? x : fail("range", `${x} out of range`));
-        if (min === undefined) return () => check(svarint());
-        return () => {
-          const c = b[p++]!;
-          // the sum of the first two terms is exact whenever the result is in the domain
-          return check(c < 128 ? min + c : rest() * 128 + min + (c & 127));
-        };
-      }
-      case "bytes": return () => {
-        const size = uvarint();
-        if (size > limits.maxByteLength) fail("limit", "maxByteLength exceeded");
-        charge(size);
-        p += size;
-        return p > end ? fail("truncated", "unexpected end of input") : b.slice(p - size, p);
+  const root = compile<Read>(ir, resolver(ir), (read) => ({
+    bool: () => flag,
+    int: ({ min, max }) => () => (min === undefined ? integer(svarint(), max) : integer(uvarint(min), max)),
+    float64: () => float64,
+    string: () => string,
+    bytes: () => () => {
+      const size = uvarint();
+      charge(size);
+      return b.slice(skip(size), p);
+    },
+    literal: ({ value }) => () => value,
+    enum: ({ members }) => () => pick(members),
+    nullable: ({ inner }) => {
+      const value = read(inner);
+      return (depth) => (flag() ? value(deeper(depth)) : null);
+    },
+    array: ({ element, length }) => list(read(element), length),
+    map: ({ value }) => record(read(value)),
+    json: () => json,
+    oneOf: ({ variants }) => {
+      const reads = variants.map(read);
+      return (depth) => pick(reads)(depth);
+    },
+    union: ({ tag, variants }) => {
+      const reads = variants.map(({ name, type }): Read => {
+        const fields = read(type);
+        return (depth) => fields(depth, tag, name);
+      });
+      return (depth) => pick(reads)(depth);
+    },
+    struct: (node) => {
+      const { visit, present, nulls, last } = layoutOf(node.fields, read);
+      // Makes plain objects, which inherit from Object.prototype like a literal. V8 leaves room for more properties in
+      // a constructed object, so adding fields one by one takes half the time.
+      const Plain = function () {} as unknown as new () => Struct;
+      Plain.prototype = Object.prototype;
+      const bitmap = (bits: number): number => {
+        const at = skip((bits + 7) >> 3);
+        return bits & 7 && b[p - 1]! >> (bits & 7) ? fail("bitmap") : at;
       };
-      case "enum": {
-        const { members } = node;
-        return () => members[index(members.length)];
-      }
-      case "nullable": {
-        const inner = compile(node.inner);
-        return (depth) => (flag() ? inner(deeper(depth)) : null);
-      }
-      case "array": {
-        const element = compile(node.element);
-        const { length } = node;
-        return (depth) => list(element, depth, length ?? uvarint());
-      }
-      case "map": {
-        const value = compile(node.value);
-        return (depth) => record(value, depth);
-      }
-      case "oneOf": {
-        const variants = node.variants.map(compile);
-        return (depth) => variants[index(variants.length)]!(depth);
-      }
-      case "union": {
-        const { tag } = node;
-        const names = node.variants.map((v) => v.name);
-        const variants = node.variants.map((v) => compile(v.type));
-        return (depth) => {
-          const i = index(names.length);
-          const out: Record<string, unknown> = {};
-          out[tag] = names[i];
-          return variants[i]!(depth, out);
-        };
-      }
-      case "ref": {
-        const { name } = node;
-        let read = refs.get(name);
-        if (!read) {
-          // uses inside the definition itself go through the finished decoder
-          refs.set(name, (depth, out) => read!(depth, out));
-          read = compile(defs.get(name)!);
-          refs.set(name, read);
-        }
-        return read;
-      }
-      case "struct": {
-        const names = node.fields.map((f) => f.name);
-        const reads = node.fields.map((f) => compile(f.type));
-        // the bit of each field in the bitmap of its flag, or -1
-        let optional = 0;
-        let nullable = 0;
-        const presentBit = node.fields.map((f) => (f.optional ? optional++ : -1));
-        const nullBit = node.fields.map((f) => (f.nullable ? nullable++ : -1));
-        const bitmap = (bits: number): number => {
-          const at = p;
-          p += (bits + 7) >> 3;
-          if (p > end) fail("truncated", "unexpected end of input");
-          if (bits & 7 && b[p - 1]! >> (bits & 7)) fail("bitmap", "nonzero bitmap padding");
-          return at;
-        };
-        return (depth, out = {}) => {
-          const present = bitmap(optional);
-          const nulls = bitmap(nullable);
-          let i = 0;
-          try {
-            for (; i < names.length; i++) {
-              const at = presentBit[i]!;
-              const nullAt = nullBit[i]!;
-              const isNull = nullAt >= 0 && (b[nulls + (nullAt >> 3)]! >> (nullAt & 7)) & 1;
-              if (at < 0 || (b[present + (at >> 3)]! >> (at & 7)) & 1) out[names[i]!] = isNull ? null : reads[i]!(deeper(depth));
-              else if (isNull) fail("bitmap", "null bit of an absent field");
+      return (depth, tag, variant) => {
+        const presentAt = bitmap(present);
+        const nullAt = bitmap(nulls);
+        const out = new Plain();
+        if (tag) out[tag] = variant;
+        let name = "";
+        try {
+          for (let i = 0; i <= last; i++) {
+            const bits = present ? b[presentAt + i]! : 0;
+            for (const f of visit(i, bits)) {
+              name = f.name;
+              if (f.null < 0) out[name] = f.run(deeper(depth));
+              else {
+                const isNull = (b[nullAt + (f.null >> 3)]! >> (f.null & 7)) & 1;
+                if (f.present < 0 || (bits >> (f.present & 7)) & 1) out[name] = isNull ? null : f.run(deeper(depth));
+                else if (isNull) fail("bitmap");
+              }
             }
-          } catch (e) {
-            within(e, `.${names[i]}`);
           }
-          return out;
-        };
-      }
-    }
-  };
-  const root = compile(ir);
+        } catch (e) {
+          within(e, `.${name}`);
+        }
+        return out;
+      };
+    },
+  }));
 
   return (body) => {
     try {
       const size = body.length - 4;
       view = new DataView(body.buffer, body.byteOffset, body.length);
-      end = size < 0 ? -1 : size - view.getUint32(size, true);
-      if (end < 0) fail("truncated", "shorter than its text block");
+      end = size < 0 ? size : size - view.getUint32(size, true);
+      if (end < 0) fail("truncated");
       try {
         text = utf8.decode(body.subarray(end, size));
       } catch {
-        fail("utf8", "invalid UTF-8");
+        fail("utf8");
       }
       b = body.subarray(0, end);
-      wide = text.length !== size - end;
+      wide = text.length < size - end;
+      strings = [];
+      sizes = [];
       p = used = items = 0;
       budget = Math.min(limits.maxTotalBytes, limits.maxByteAmplification * (body.length + 1));
       const value = root(0);
-      if (p < end || used < text.length) fail("trailing", "bytes or text left after the value");
-      return value;
+      return p < end || used < text.length ? fail("trailing") : value;
     } catch (e) {
-      if (e instanceof Fault) throw new DecodeError(e.code, `$${e.path}: ${e.message}`);
-      throw e;
+      throw e instanceof Fault ? new DecodeError(e.code, `$${e.path}: ${e.code}`) : e;
     } finally {
-      // a decoder outlives its messages: it must not keep the last one alive
-      text = "";
-      strings = [];
-      sizes = [];
-      b = view = undefined!;
+      // a decoder outlives its messages and must not keep the last one alive
+      b = view = strings = text = undefined!;
     }
   };
 }

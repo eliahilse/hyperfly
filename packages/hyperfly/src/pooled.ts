@@ -41,15 +41,14 @@ export interface PooledWriter<T = unknown> {
 }
 
 function limitsOf(options: PooledReaderOptions): Limits {
-  const limits = { ...DEFAULT_LIMITS };
+  const limits: Record<string, number> = { ...DEFAULT_LIMITS };
   for (const [key, value] of Object.entries(options.limits ?? {})) {
     if (value === undefined) continue;
-    if (!Object.hasOwn(limits, key) || !Number.isSafeInteger(value) || value < 0) {
-      throw new HyperflyError("options", `limits.${key}: unknown limit or not a non-negative safe integer`);
-    }
-    limits[key as keyof Limits] = value;
+    // a limit that is NaN or misspelled would be no limit at all
+    if (!(limits[key]! >= 0 && Number.isSafeInteger(value) && value >= 0)) throw new HyperflyError("options", `limits.${key}: invalid`);
+    limits[key] = value;
   }
-  return limits;
+  return limits as unknown as Limits;
 }
 
 /** Compiles a reader of envelopes: it checks the header and fingerprint, then decodes the complete body. */

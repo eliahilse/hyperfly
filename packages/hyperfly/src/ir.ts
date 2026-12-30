@@ -1,6 +1,6 @@
 import { HyperflyError, isInstance } from "./errors.js";
 import { checkIRNesting } from "./nesting.js";
-import { admitsNull, resolveRef, valueClass, type Defs } from "./pooled-schema.js";
+import { admitsNull, type Resolve } from "./pooled-schema.js";
 import { INT_MAX, INT_MIN } from "./varint.js";
 
 /** Constant encoded without payload bytes; numeric literals must be safe integers (wire-v0 §4.2). */
@@ -166,7 +166,8 @@ export function validateIR(node: IRNode, path = "$", plan: "row" | "columnar" | 
 
 /** What the rules of plan-pooled-v1 need beyond one node. They run once the shape of the whole IR is known to be sound. */
 interface PooledScope {
-  readonly defs: Defs;
+  readonly defs: ReadonlyMap<string, IRNode>;
+  readonly resolve: Resolve;
   /** Names the `ref` nodes of the tree being checked use. */
   refs: Set<string>;
   /** Every array element with the path of its array, for the payload rule of §5. */
@@ -180,7 +181,8 @@ interface PooledScope {
 function checkPooled(ir: IRNode, path: string): void {
   if (!isObject(ir)) fail(path, "IR node must be an object");
   const defs = new Map<string, IRNode>();
-  const scope: PooledScope = { defs, refs: new Set(), arrays: [], fields: new Map(), later: [] };
+  const resolve: Resolve = (node) => (node.kind === "ref" ? defs.get(node.name)! : node);
+  const scope: PooledScope = { defs, resolve, refs: new Set(), arrays: [], fields: new Map(), later: [] };
   if (ir.kind === "defs") checkDefs(ir, path, defs, scope);
   else checkNode(ir, path, scope);
   for (const check of scope.later) check();
@@ -235,7 +237,7 @@ type Rule = (node: IRNode, holds: () => void, onRef: (name: string, holds: () =>
  * The definitions a rule holds for: the least fixed point over their refs. Each node is visited once and refs are
  * followed by a queue, so a hostile artifact costs time linear in its size and no stack.
  */
-function solve(defs: Defs, rule: Rule): Set<string> {
+function solve(defs: ReadonlyMap<string, IRNode>, rule: Rule): Set<string> {
   const found = new Set<string>();
   const waiting = new Map<string, (() => void)[]>();
   const onRef = (name: string, holds: () => void): void => {
@@ -302,6 +304,31 @@ const payloadWhen: Rule = (node, holds, onRef) => {
   }
 };
 
+/** The class of host values a node other than a `ref` encodes, or undefined for one without (plan-pooled-v1 §4.2). */
+export function valueClass(node: IRNode): string | undefined {
+  switch (node.kind) {
+    case "bool":
+      return "boolean";
+    case "int":
+    case "float64":
+      return "number";
+    case "enum":
+      return "string";
+    case "literal":
+      return node.value === null ? undefined : typeof node.value;
+    case "string":
+    case "bytes":
+    case "array":
+      return node.kind;
+    case "struct":
+    case "union":
+    case "map":
+      return "object";
+    default:
+      return undefined;
+  }
+}
+
 function checkNode(node: IRNode, path: string, scope?: PooledScope): void {
   if (!isObject(node)) fail(path, "IR node must be an object");
   const keys = scope ? POOLED_KEYS : NODE_KEYS;
@@ -360,7 +387,7 @@ function checkNode(node: IRNode, path: string, scope?: PooledScope): void {
         fail(path, "nullable(literal null) has two encodings for null");
       }
       scope?.later.push(() => {
-        if (admitsNull(node.inner, scope.defs)) fail(path, "nullable over a type that admits null has two encodings for null");
+        if (admitsNull(node.inner, scope.resolve)) fail(path, "nullable over a type that admits null has two encodings for null");
       });
       checkNode(node.inner, `${path}?`, scope);
       return;
@@ -396,7 +423,7 @@ function checkNode(node: IRNode, path: string, scope?: PooledScope): void {
         }
         if (f.nullable) {
           scope?.later.push(() => {
-            if (admitsNull(f.type, scope.defs)) fail(`${path}.${f.name}`, "nullable flag over a type that admits null has two encodings for null");
+            if (admitsNull(f.type, scope.resolve)) fail(`${path}.${f.name}`, "nullable flag over a type that admits null has two encodings for null");
           });
         }
         checkNode(f.type, `${path}.${f.name}`, scope);
@@ -413,7 +440,7 @@ function checkNode(node: IRNode, path: string, scope?: PooledScope): void {
       for (const { name, type } of node.variants) {
         checkNode(type, `${path}<${name}>`, scope);
         scope!.later.push(() => {
-          const fields = scope!.fields.get(resolveRef(type, scope!.defs));
+          const fields = scope!.fields.get(scope!.resolve(type));
           if (!fields) fail(`${path}<${name}>`, "union variants must be structs");
           if (fields.has(tag)) fail(`${path}<${name}>`, `field "${tag}" is the tag of the union`);
         });
@@ -428,7 +455,7 @@ function checkNode(node: IRNode, path: string, scope?: PooledScope): void {
       scope!.later.push(() => {
         const seen = new Set<string>();
         for (const v of variants) {
-          const type = valueClass(v, scope!.defs);
+          const type = valueClass(scope!.resolve(v));
           if (!type) fail(path, "oneOf variants must be told apart by the host type of the value");
           if (seen.has(type)) fail(path, `oneOf has two variants for a value of type ${type}`);
           seen.add(type);

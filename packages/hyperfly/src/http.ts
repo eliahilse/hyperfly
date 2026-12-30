@@ -1,9 +1,9 @@
 import { isPlanLayout } from "./canonical.js";
 import { checkedOptions, compileIR, HEADER_SIZE, MAGIC, WIRE_VERSION, type Codec, type PackHooks } from "./codec.js";
 import { DecodeError, EncodeError, FingerprintMismatchError, HyperflyError, isInstance, messageOf } from "./errors.js";
-import type { IRNode } from "./ir.js";
+import { valueClass, type IRNode } from "./ir.js";
 import { MAX_ARTIFACT_NESTING } from "./nesting.js";
-import { defsOf, resolveRef, valueClass } from "./pooled-schema.js";
+import { resolver } from "./pooled-schema.js";
 import type { Profile, SharedProfile } from "./profile.js";
 import type { Limits } from "./limits.js";
 import type { CodecRegistry } from "./registry.js";
@@ -222,7 +222,7 @@ function checkFreeJson(value: unknown): void {
 function jsonDecoder(codec: Codec): JsonDecoder {
   const cached = jsonDecoders.get(codec);
   if (cached) return cached;
-  const defs = defsOf(codec.ir);
+  const resolve = resolver(codec.ir);
   const compiled = new Map<IRNode, JsonDecoder>();
   /** Compiles a node that may contain itself once; uses inside it call the finished decoder. */
   function shared(node: IRNode, make: () => JsonDecoder): JsonDecoder {
@@ -239,14 +239,14 @@ function jsonDecoder(codec: Codec): JsonDecoder {
       case "defs":
         return decoder(node.root);
       case "ref": {
-        const target = resolveRef(node, defs);
+        const target = resolve(node);
         return target.kind === "union" ? decoder(target) : shared(target, () => decoder(target));
       }
       case "union":
         return shared(node, () => {
           // the tag is a field of the JSON object, so a variant is its struct with a constant in front
           const variants = new Map(node.variants.map(({ name, type }) => {
-            const { fields } = resolveRef(type, defs) as Extract<IRNode, { kind: "struct" }>;
+            const { fields } = resolve(type) as Extract<IRNode, { kind: "struct" }>;
             return [name, decoder({ kind: "struct", fields: [{ name: node.tag, type: { kind: "literal", value: name } }, ...fields] })];
           }));
           return (value) => {
@@ -258,7 +258,7 @@ function jsonDecoder(codec: Codec): JsonDecoder {
         });
       case "oneOf": {
         const variants = new Map(node.variants.map((variant) => {
-          const type = valueClass(variant, defs);
+          const type = valueClass(resolve(variant));
           return [type === "bytes" ? "string" : type as string, decoder(variant)];
         }));
         return (value) => {

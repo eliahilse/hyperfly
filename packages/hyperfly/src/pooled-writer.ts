@@ -1,9 +1,7 @@
 import { EncodeError } from "./errors.js";
-import type { IRField, IRNode } from "./ir.js";
+import type { IRNode } from "./ir.js";
 import type { Limits } from "./limits.js";
-import { admitsNull, defsOf, fail, Fault, resolveRef, utf8Size, valueClass, within } from "./pooled-schema.js";
-import { isStructValue } from "./struct-value.js";
-import { byteLengthOf, checkEmptyBytes, copyBytes, isUint8Array } from "./typed-array.js";
+import { admitsNull, compile, fail, Fault, layoutOf, resolver, utf8Size, within, type Field } from "./pooled-schema.js";
 
 /** What an encoder does with values that `JSON.stringify` would let pass. */
 export interface PooledWriteOptions {
@@ -15,23 +13,35 @@ export interface PooledWriteOptions {
   unknownFields?: "ignore" | "error";
 }
 
-/** Writes one value at a depth. A union tells its variant's struct which field is the tag. */
+type Struct = Record<string, unknown>;
+/** Writes one value at a depth. A union tells its variant which field is the tag. */
 type Write = (value: unknown, depth: number, tag?: string) => void;
 
-/** Free bytes every child finds: more than anything written between two checks. */
+/** Free bytes every child finds: more than is ever written between two checks. */
 const SLACK = 64;
 
-/** Thrown when an object's keys are not in schema order; its struct takes the exact path from then on. */
-const RESTART = {};
+const OBJECT = "[object Object]";
+const BYTES = "[object Uint8Array]";
+/** The types a `oneOf` tells apart, as `typeOf` gives them (plan-pooled-v1 §4.2); every other kind is an object. */
+const TYPES: Partial<Record<IRNode["kind"], string>> = {
+  bool: "boolean",
+  int: "number",
+  float64: "number",
+  string: "string",
+  enum: "string",
+  bytes: BYTES,
+  array: "[object Array]",
+};
 
+/** `typeof`, and for objects their tag: Map, Date, typed arrays and boxed primitives are no struct values. */
+const typeOf = (x: unknown): string => (typeof x === "object" ? Object.prototype.toString.call(x) : typeof x);
+
+/** Whether x is a number other than the finite ones. */
 const isNonFinite = (x: unknown): boolean => typeof x === "number" && x - x !== 0;
 
 /**
  * Compiles an encoder of bodies of plan-pooled-v1. The IR must be valid; nothing of it is checked here.
  * `use` gets `head` and the body in one view, which is only valid until it returns.
- *
- * An object is streamed while its keys come in schema order, so that absent fields cost nothing. That does not show
- * errors in the order of the specification, so a value that fails is written once more on the exact path, which does.
  */
 export function pooledEncoder(
   ir: IRNode,
@@ -39,95 +49,84 @@ export function pooledEncoder(
   options: PooledWriteOptions,
   head: Uint8Array,
 ): <R>(value: unknown, use: (message: Uint8Array) => R) => R {
-  const { maxDepth, maxByteLength } = limits;
-  const { nonFiniteAsNull, nullAsAbsent } = options;
-  const strict = options.unknownFields === "error";
-  const defs = defsOf(ir);
-  const refs = new Map<string, Write>();
+  const { nonFiniteAsNull = false, nullAsAbsent, unknownFields } = options;
+  const resolve = resolver(ir);
   let b = new Uint8Array(1024);
   let view = new DataView(b.buffer);
   let n = 0;
-  let strings = new Map<unknown, number>();
-  let sizes: number[] = [];
+  let strings: Map<unknown, number>;
+  let sizes: number[];
   let text = "";
   let textSize = 0;
   let items = 0;
   let bytes = 0;
-  let exact = false;
   let busy = false;
-  /** No enumerable property on Object.prototype, so for-in over a plain object yields own properties only. */
+  /** No enumerable property on Object.prototype, so for-in over a plain object yields its own properties only. */
   let clean = true;
 
   /** Makes room for `size` bytes and the slack behind them. */
   const room = (size: number): void => {
-    if (n + size + SLACK <= b.length) return;
-    const grown = new Uint8Array(Math.max(b.length * 2, n + size + SLACK));
-    grown.set(b);
-    b = grown;
-    view = new DataView(b.buffer);
+    if (n + size + SLACK > b.length) {
+      const grown = new Uint8Array((n + size + SLACK) * 2);
+      grown.set(b);
+      b = grown;
+      view = new DataView(b.buffer);
+    }
   };
   const uvarint = (x: number): void => {
-    for (; x > 127; x = x > 0x7fffffff ? Math.floor(x / 128) : x >> 7) b[n++] = (x & 127) | 128;
+    for (; x > 127; x = Math.floor(x / 128)) b[n++] = (x & 127) | 128;
     b[n++] = x;
+  };
+  /** A uvarint in two parts, `high * 128 + low`, for sums that a number does not hold exactly. */
+  const uvarintOf = (high: number, low: number): void => {
+    b[n++] = high ? low | 128 : low;
+    if (high) uvarint(high);
   };
   const svarint = (x: number): void => {
     const sign = x < 0 ? 1 : 0;
-    // half the zigzag value: twice of it would not be exact over the whole domain
     const half = sign ? -x - 1 : x;
-    if (half < 64) b[n++] = (half << 1) | sign;
-    else {
-      b[n++] = ((half & 63) << 1) | sign | 128;
-      uvarint(Math.floor(half / 64));
-    }
+    uvarintOf(Math.floor(half / 64), ((half & 63) << 1) | sign);
   };
   const float64: Write = (x) => {
-    if (typeof x !== "number") fail("type", "expected number");
-    if (isNonFinite(x)) fail("float", "float64 must be finite");
+    if (typeof x !== "number") fail("type");
+    if (isNonFinite(x)) fail("float");
     // adding zero turns -0 into 0
     view.setFloat64(n, x + 0, true);
     n += 8;
   };
   const charge = (size: number): void => {
-    if ((bytes += size) > limits.maxTotalBytes) fail("limit", "maxTotalBytes exceeded");
+    if (size > limits.maxByteLength || (bytes += size) > limits.maxTotalBytes) fail("limit");
   };
   const string: Write = (x) => {
     const known = strings.get(x);
     if (known !== undefined) {
       charge(sizes[known]!);
       uvarint(known * 2 + 1);
-      return;
+    } else {
+      if (typeof x !== "string") fail("type");
+      const size = utf8Size(x);
+      if (size < 0) fail("utf8");
+      charge(size);
+      strings.set(x, sizes.length);
+      sizes.push(size);
+      text += x;
+      textSize += size;
+      uvarint(x.length * 2);
     }
-    if (typeof x !== "string") fail("type", "expected string");
-    const size = utf8Size(x);
-    if (size < 0) fail("utf8", "lone surrogate");
-    if (size > maxByteLength) fail("limit", "maxByteLength exceeded");
-    charge(size);
-    strings.set(x, sizes.length);
-    sizes.push(size);
-    text += x;
-    textSize += size;
-    uvarint(x.length * 2);
   };
-  const deeper = (depth: number): number => (depth < maxDepth ? depth + 1 : fail("depth", `deeper than ${maxDepth}`));
-  const checkItems = (count: number): void => {
-    if (count > limits.maxItems) fail("limit", `${count} items exceed maxItems`);
-  };
-  const chargeItems = (count: number): void => {
-    if ((items += count) > limits.maxTotalItems) fail("limit", "maxTotalItems exceeded");
-  };
-  const isPlain = (x: unknown): x is Record<string, unknown> => {
-    if (typeof x !== "object" || x === null) return false;
-    const prototype: unknown = Object.getPrototypeOf(x);
-    return prototype === null || (prototype === Object.prototype && clean);
-  };
-
-  const list = (x: unknown, depth: number, write: Write, length?: number): void => {
-    if (!Array.isArray(x)) fail("type", "expected array");
-    const count = x.length;
-    checkItems(count);
-    if (length !== undefined && count !== length) fail("type", `expected ${length} elements, got ${count}`);
-    chargeItems(count);
+  /** Charges a count of elements or entries, which must be `length` when that is given, and else is written. */
+  const enter = (count: number, length?: number): void => {
+    if (count > limits.maxItems) fail("limit");
+    if (count !== (length ?? count)) fail("type");
+    if ((items += count) > limits.maxTotalItems) fail("limit");
     if (length === undefined) uvarint(count);
+  };
+  const deeper = (depth: number): number => (depth < limits.maxDepth ? depth + 1 : fail("depth"));
+
+  const list = (write: Write, length?: number): Write => (x, depth) => {
+    if (!Array.isArray(x)) fail("type");
+    const count = x.length;
+    enter(count, length);
     let i = 0;
     try {
       for (; i < count; i++) {
@@ -138,13 +137,11 @@ export function pooledEncoder(
       within(e, `[${i}]`);
     }
   };
-  /** The entries of a map or a JSON object. An undefined value is absent, as in a struct and in JSON. */
-  const record = (x: unknown, depth: number, write: Write): void => {
-    if (!isStructValue(x)) fail("type", "expected an object with string keys");
-    const entries = Object.entries(x).filter((entry) => entry[1] !== undefined);
-    checkItems(entries.length);
-    chargeItems(entries.length);
-    uvarint(entries.length);
+  /** The entries of a map or a JSON object. An undefined value is an absent one, as in a struct and in JSON. */
+  const record = (write: Write): Write => (x, depth) => {
+    if (typeOf(x) !== OBJECT) fail("type");
+    const entries = Object.entries(x as Struct).filter((entry) => entry[1] !== undefined);
+    enter(entries.length);
     for (const [key, value] of entries) {
       room(0);
       try {
@@ -156,274 +153,192 @@ export function pooledEncoder(
     }
   };
   const json: Write = (x, depth) => {
+    const type = typeof x;
     if (x === null) b[n++] = 0;
-    else if (typeof x === "boolean") b[n++] = x ? 2 : 1;
-    else if (Number.isSafeInteger(x)) {
-      b[n++] = 3;
-      svarint(x as number);
-    } else if (typeof x === "number") {
-      b[n++] = 4;
-      float64(x, 0);
-    } else if (typeof x === "string") {
-      b[n++] = 5;
-      string(x, 0);
-    } else if (Array.isArray(x)) {
-      b[n++] = 6;
-      list(x, depth, json);
-    } else {
-      b[n++] = 7;
-      record(x, depth, json);
+    else if (type === "boolean") b[n++] = x ? 2 : 1;
+    else {
+      const i = type === "number" ? (Number.isSafeInteger(x) ? 3 : 4) : type === "string" ? 5 : Array.isArray(x) ? 6 : 7;
+      b[n++] = i;
+      jsonWrites[i - 3]!(x, depth);
     }
   };
+  const jsonWrites: Write[] = [svarint as Write, float64, string, list(json), record(json)];
 
-  const struct = (fields: readonly IRField[]): Write => {
-    const names = fields.map((f) => f.name);
-    const writes = fields.map((f) => compile(f.type));
-    const indexes = new Map(names.map((name, i) => [name, i]));
-    const nulls = fields.map((f) => admitsNull(f.type, defs));
-    const floats = fields.map((f) => f.nullable && resolveRef(f.type, defs).kind === "float64");
-    // the bits of both bitmaps, counted from the start of the first one; -1 for a field without the flag
-    let bits = 0;
-    const flags = (flag: "optional" | "nullable"): [number[], number[]] => {
-      bits = (bits + 7) & ~7;
-      const at = fields.map((f) => (f[flag] ? bits++ : -1));
-      return [at.map((bit) => bit >> 3), at.map((bit) => (bit < 0 ? 0 : 1 << (bit & 7)))];
-    };
-    const [presentAt, presentMask] = flags("optional");
-    const [nullAt, nullMask] = flags("nullable");
-    const size = (bits + 7) >> 3;
-    const required = fields.filter((f) => !f.optional).length;
-    // the key seen last behind each field, and its index: objects of one kind have their keys in one order
-    const nextKey = [...names, ""];
-    const nextIndex = names.map((_, i) => i);
-    let unordered = false;
+  const root = compile<Write>(ir, resolve, (write) => ({
+    bool: () => (x) => {
+      if (typeof x !== "boolean") fail("type");
+      b[n++] = x ? 1 : 0;
+    },
+    int: ({ min, max }) => (x) => {
+      if (!Number.isSafeInteger(x)) fail("type");
+      const value = x as number;
+      if (value < min! || value > max!) fail("range");
+      if (min === undefined) svarint(value);
+      else if (value - min < 2 ** 53) uvarint(value - min);
+      else {
+        const low = ((value % 128) - (min % 128) + 256) % 128;
+        // the difference is off by at most one here, which the division makes less than half
+        uvarintOf(Math.round((value - min - low) / 128), low);
+      }
+    },
+    float64: () => float64,
+    string: () => string,
+    bytes: () => (x) => {
+      if (typeOf(x) !== BYTES) fail("type");
+      let copy: Uint8Array;
+      try {
+        // reads the real bytes whatever a subclass overrides, and throws for a detached buffer
+        copy = new Uint8Array(x as Uint8Array);
+      } catch {
+        fail("type");
+      }
+      charge(copy.length);
+      uvarint(copy.length);
+      room(copy.length);
+      b.set(copy, n);
+      n += copy.length;
+    },
+    literal: ({ value }) => (x) => {
+      if (x !== value) fail("type");
+    },
+    enum: ({ members }) => {
+      const indexes = new Map<unknown, number>(members.map((m, i) => [m, i]));
+      return (x) => uvarint(indexes.get(x) ?? fail("type"));
+    },
+    nullable: ({ inner }) => {
+      const value = write(inner);
+      const lossy = nonFiniteAsNull && resolve(inner).kind === "float64";
+      return (x, depth) => {
+        const present = x !== null && !(lossy && isNonFinite(x));
+        b[n++] = present ? 1 : 0;
+        if (present) value(x, deeper(depth));
+      };
+    },
+    array: ({ element, length }) => list(write(element), length),
+    map: ({ value }) => record(write(value)),
+    json: () => json,
+    oneOf: ({ variants }) => {
+      const writes = variants.map(write);
+      const types = variants.map((v) => {
+        const node = resolve(v);
+        return node.kind === "literal" ? typeof node.value : (TYPES[node.kind] ?? OBJECT);
+      });
+      return (x, depth) => {
+        const i = types.indexOf(typeOf(x));
+        if (i < 0) fail("type");
+        uvarint(i);
+        writes[i]!(x, depth);
+      };
+    },
+    union: ({ tag, variants }) => {
+      const writes = variants.map((v) => write(v.type));
+      const indexes = new Map<unknown, number>(variants.map((v, i) => [v.name, i]));
+      return (x, depth) => {
+        if (typeOf(x) !== OBJECT) fail("type");
+        const name = Object.hasOwn(x as Struct, tag) ? (x as Struct)[tag] : undefined;
+        const i = indexes.get(name) ?? fail(name === undefined ? "required" : "type", tag);
+        uvarint(i);
+        writes[i]!(x, depth, tag);
+      };
+    },
+    struct: (node) => {
+      const { fields, visit, present, nulls, last } = layoutOf(node.fields, write);
+      const nullAt = (present + 7) >> 3;
+      const size = nullAt + ((nulls + 7) >> 3);
+      const byName = new Map(fields.map((f) => [f.name, f]));
+      const admits = fields.map((f) => f.null >= 0 || admitsNull(f.type, resolve));
+      const lossy = fields.map((f) => nonFiniteAsNull && f.null >= 0 && resolve(f.type).kind === "float64");
+      // the field seen last behind each one, the first one at -1 + 1: objects of one kind have their keys in one order
+      const next: (Field<Write> | undefined)[] = [...fields, undefined];
+      const mark = (at: number, bit: number): void => {
+        if (bit >= 0) b[at + (bit >> 3)]! |= 1 << (bit & 7);
+      };
 
-    /** What a field holds once the conveniences and its null rule apply: undefined when absent, null for its null bit. */
-    const settle = (i: number, y: unknown): unknown => {
-      if (y !== null) return nonFiniteAsNull && floats[i] && isNonFinite(y) ? null : y;
-      if (nullMask[i] || nulls[i]) return y;
-      return nullAsAbsent && presentMask[i] ? undefined : fail("type", "null for a field without null", `.${names[i]}`);
-    };
-    const unknown = (x: Record<string, unknown>, key: string, tag: string | undefined): void => {
-      if (key !== tag && x[key] !== undefined) fail("type", "field is not in the schema", `.${key}`);
-    };
-
-    return (x, depth, tag) => {
-      const plain = isPlain(x);
-      if (!isStructValue(x)) fail("type", "expected object");
-      if (exact || unordered) {
-        const values = new Array<unknown>(names.length);
-        for (const key in x) {
-          if (!plain && !Object.hasOwn(x, key)) continue;
-          const i = indexes.get(key);
-          if (i !== undefined) values[i] = x[key];
-          else if (strict) unknown(x, key, tag);
-        }
+      return (value, depth, tag) => {
+        if (typeOf(value) !== OBJECT) fail("type");
+        const x = value as Struct;
+        const prototype: unknown = Object.getPrototypeOf(x);
+        const plain = prototype === null || (clean && prototype === Object.prototype);
         room(size);
         const at = n;
-        n += size;
-        b.fill(0, at, n);
-        for (let i = 0; i < names.length; i++) {
-          const y = (values[i] = settle(i, values[i]));
-          if (y !== undefined) b[at + presentAt[i]!]! |= presentMask[i]!;
-          else if (!presentMask[i]) fail("required", "required field missing", `.${names[i]}`);
-          if (y === null) b[at + nullAt[i]!]! |= nullMask[i]!;
+        for (let i = 0; i < size; i++) b[n++] = 0;
+        const values = new Array<unknown>(fields.length);
+        let regular = true;
+        let missing = fields.length - present;
+        let behind = 0;
+        // an object may hold many more keys than the schema names, and few of the optional fields
+        for (const key in x) {
+          let f = next[behind];
+          if (f?.name !== key) {
+            f = byName.get(key);
+            if (!f) {
+              if (unknownFields === "error" && key !== tag && (plain || Object.hasOwn(x, key)) && x[key] !== undefined) fail("type", key);
+              continue;
+            }
+            next[behind] = f;
+          }
+          if (!plain && !Object.hasOwn(x, key)) continue;
+          let y = x[key];
+          behind = f.index + 1;
+          if (lossy[f.index] && isNonFinite(y)) y = null;
+          if (y === null && !admits[f.index]) {
+            if (nullAsAbsent && f.present >= 0) continue;
+            regular = false;
+          }
+          if (y === undefined) continue;
+          values[f.index] = y;
+          if (f.present < 0) missing--;
+          else mark(at, f.present);
+          if (y === null) mark(at + nullAt, f.null);
         }
-        for (let i = 0; i < names.length; i++) {
-          const y = values[i];
-          if (y === undefined || (y === null && nullMask[i])) continue;
-          room(0);
-          try {
-            writes[i]!(y, deeper(depth));
-          } catch (e) {
-            within(e, `.${names[i]}`);
+        if (missing || !regular) {
+          for (const f of fields) {
+            if (values[f.index] === undefined && f.present < 0) fail("required", f.name);
+            if (values[f.index] === null && !admits[f.index]) fail("type", f.name);
           }
         }
-        return;
-      }
-      room(size);
-      const at = n;
-      for (let i = 0; i < size; i++) b[n++] = 0;
-      let last = -1;
-      let missing = required;
-      for (const key in x) {
-        let i = last + 1;
-        if (nextKey[i] === key) i = nextIndex[i]!;
-        else {
-          const found = indexes.get(key);
-          if (found === undefined) {
-            if (strict && (plain || Object.hasOwn(x, key))) unknown(x, key, tag);
-            continue;
-          }
-          nextKey[i] = key;
-          nextIndex[i] = i = found;
-        }
-        if (!plain && !Object.hasOwn(x, key)) continue;
-        let y = x[key];
-        if (y === null || nonFiniteAsNull) y = settle(i, y);
-        if (y === undefined) continue;
-        if (i < last) {
-          unordered = true;
-          throw RESTART;
-        }
-        last = i;
-        const mask = presentMask[i]!;
-        if (mask) b[at + presentAt[i]!]! |= mask;
-        else missing--;
-        if (y === null && nullMask[i]) b[at + nullAt[i]!]! |= nullMask[i]!;
-        else {
-          room(0);
-          writes[i]!(y, deeper(depth));
-        }
-      }
-      if (missing) fail("required", "required field missing");
-    };
-  };
-
-  const compile = (node: IRNode): Write => {
-    switch (node.kind) {
-      case "float64": return float64;
-      case "string": return string;
-      case "json": return json;
-      case "defs": return compile(node.root);
-      case "struct": return struct(node.fields);
-      case "bool": return (x) => {
-        if (typeof x !== "boolean") fail("type", "expected boolean");
-        b[n++] = x ? 1 : 0;
-      };
-      case "literal": return (x) => {
-        if (x !== node.value) fail("type", `expected ${JSON.stringify(node.value)}`);
-      };
-      case "int": {
-        const { min, max } = node;
-        return (x) => {
-          if (!Number.isSafeInteger(x)) fail("type", "expected a safe integer");
-          const value = x as number;
-          if (value < min! || value > max!) fail("range", `${value} out of range`);
-          if (min === undefined) svarint(value);
-          else if (value - min <= Number.MAX_SAFE_INTEGER) uvarint(value - min);
-          else {
-            const offset = BigInt(value) - BigInt(min);
-            b[n++] = Number(offset & 127n) | 128;
-            uvarint(Number(offset >> 7n));
-          }
-        };
-      }
-      case "enum": {
-        const members = new Map<unknown, number>(node.members.map((m, i) => [m, i]));
-        return (x) => uvarint(members.get(x) ?? fail("type", "expected an enum member"));
-      }
-      case "bytes": return (x) => {
-        if (!isUint8Array(x)) fail("type", "expected Uint8Array");
-        const size = byteLengthOf(x);
+        let name = "";
         try {
-          if (size === 0) checkEmptyBytes(x);
-        } catch {
-          fail("type", "bytes buffer is detached or out of bounds");
-        }
-        if (size > maxByteLength) fail("limit", "maxByteLength exceeded");
-        charge(size);
-        uvarint(size);
-        room(size);
-        copyBytes(b, x, n);
-        n += size;
-      };
-      case "nullable": {
-        const inner = compile(node.inner);
-        const float = nonFiniteAsNull && resolveRef(node.inner, defs).kind === "float64";
-        return (x, depth) => {
-          if (x === null || (float && isNonFinite(x))) b[n++] = 0;
-          else {
-            b[n++] = 1;
-            inner(x, deeper(depth));
+          for (let i = 0; i <= last; i++) {
+            for (const f of visit(i, present ? b[at + i]! : 0)) {
+              const y = values[f.index];
+              if (y === undefined || (y === null && f.null >= 0)) continue;
+              name = f.name;
+              room(0);
+              f.run(y, deeper(depth));
+            }
           }
-        };
-      }
-      case "array": {
-        const element = compile(node.element);
-        return (x, depth) => list(x, depth, element, node.length);
-      }
-      case "map": {
-        const value = compile(node.value);
-        return (x, depth) => record(x, depth, value);
-      }
-      case "oneOf": {
-        const variants = node.variants.map(compile);
-        const classes = node.variants.map((v) => valueClass(v, defs));
-        return (x, depth) => {
-          const type = typeof x !== "object" ? typeof x : Array.isArray(x) ? "array" : isUint8Array(x) ? "bytes" : x && "object";
-          const i = classes.indexOf(type as string);
-          if (i < 0) fail("type", "no variant for this type of value");
-          uvarint(i);
-          variants[i]!(x, depth);
-        };
-      }
-      case "union": {
-        const { tag } = node;
-        const indexes = new Map<unknown, number>(node.variants.map((v, i) => [v.name, i]));
-        const variants = node.variants.map((v) => compile(v.type));
-        return (x, depth) => {
-          if (!isStructValue(x)) fail("type", "expected object");
-          const name = Object.hasOwn(x, tag) ? x[tag] : undefined;
-          if (name === undefined) fail("required", "missing tag", `.${tag}`);
-          const i = indexes.get(name) ?? fail("type", "names no variant", `.${tag}`);
-          uvarint(i);
-          variants[i]!(x, depth, tag);
-        };
-      }
-      case "ref": {
-        const { name } = node;
-        let write = refs.get(name);
-        if (!write) {
-          // uses inside the definition itself go through the finished encoder
-          refs.set(name, (x, depth, tag) => write!(x, depth, tag));
-          write = compile(defs.get(name)!);
-          refs.set(name, write);
+        } catch (e) {
+          within(e, `.${name}`);
         }
-        return write;
-      }
-    }
-  };
-  const root = compile(ir);
-
-  /** Starts a message over, and lets go of the strings of the last one. */
-  const reset = (): void => {
-    n = head.length;
-    strings = new Map();
-    sizes = [];
-    text = "";
-    textSize = items = bytes = 0;
-  };
+      };
+    },
+  }));
 
   return (value, use) => {
     // a getter or `use` may write another message with this encoder while its buffer is taken
     if (busy) return pooledEncoder(ir, limits, options, head)(value, use);
     busy = true;
-    exact = false;
-    clean = Object.keys(Object.prototype).length === 0;
+    clean = !Object.keys(Object.prototype).length;
+    n = head.length;
     b.set(head);
+    strings = new Map();
+    sizes = [];
+    text = "";
+    textSize = items = bytes = 0;
     try {
-      for (;;) {
-        try {
-          reset();
-          room(0);
-          root(value, 0);
-          break;
-        } catch (e) {
-          if (e !== RESTART && (exact || !(e instanceof Fault))) throw e;
-          exact = e !== RESTART;
-        }
-      }
+      root(value, 0);
       room(textSize);
-      n += new TextEncoder().encodeInto(text, b.subarray(n)).written;
-      if (textSize > 0xffffffff || bytes > limits.maxByteAmplification * (n - head.length + 5)) fail("limit", "byte budget exceeded");
+      new TextEncoder().encodeInto(text, b.subarray(n));
+      n += textSize;
+      if (textSize >= 2 ** 32 || bytes > limits.maxByteAmplification * (n + 5 - head.length)) fail("limit");
       view.setUint32(n, textSize, true);
       return use(b.subarray(0, n + 4));
     } catch (e) {
-      if (e instanceof Fault) throw new EncodeError(e.code, `$${e.path}: ${e.message}`);
-      throw e;
+      throw e instanceof Fault ? new EncodeError(e.code, `$${e.path}: ${e.code}`) : e;
     } finally {
-      reset();
+      // an encoder outlives its messages and must not keep the last one alive
+      strings = text = undefined!;
       busy = false;
     }
   };
