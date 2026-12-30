@@ -1,4 +1,4 @@
-import { envelopeHeader, openEnvelope } from "./envelope.js";
+import { checkHeader, envelopeHeader } from "./envelope.js";
 import { HyperflyError } from "./errors.js";
 import type { IRNode } from "./ir.js";
 import { DEFAULT_LIMITS, type Limits } from "./limits.js";
@@ -54,9 +54,11 @@ function limitsOf(options: PooledReaderOptions): Limits {
 /** Compiles a reader of envelopes: it checks the header and fingerprint, then decodes the complete body. */
 export function pooledReader<T = unknown>(schema: PooledSchema, options: PooledReaderOptions = {}): (bytes: Uint8Array) => T {
   const decode = pooledDecoder(schema.ir as IRNode, limitsOf(options));
-  return (bytes) =>
-    // a plain view, so that bytes copied out of a Buffer are plain and independent too
-    decode(openEnvelope(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength), schema.fingerprint)) as T;
+  const header = envelopeHeader(schema.fingerprint);
+  return (bytes) => {
+    checkHeader(bytes, header);
+    return decode(bytes, header.length) as T;
+  };
 }
 
 /** Compiles a writer of envelopes. */

@@ -176,9 +176,14 @@ describe("pooled values of a host", () => {
   test("keys in any order give the bytes of schema order", () => {
     const writer = writerOf(point);
     const ordered = writer.write({ x: 1, y: 2, name: "n" });
+    const three = struct(field("a", F, optional), field("b", F, optional), field("c", F, optional));
     for (const value of [{ name: "n", y: 2, x: 1 }, { y: 2, x: 1, name: "n" }, { x: 1, name: "n", other: 1, y: 2 }]) {
       expect(writer.write(value)).toEqual(ordered);
+      // the first object out of order takes another way through a new writer
+      expect(writerOf(point).write(value)).toEqual(ordered);
     }
+    // an absent field between two present ones hides no wrong order
+    expect(writerOf(three).write({ c: 1, a: undefined, b: 2 })).toEqual(writerOf(three).write({ b: 2, c: 1 }));
     expect(writer.write({ x: 1, y: 2, name: "n" })).toEqual(ordered);
   });
 

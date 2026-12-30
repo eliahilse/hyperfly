@@ -11,20 +11,17 @@ export function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-/** Magic and wire major in hex, in front of the fingerprint. */
-const PREFIX = "686601";
-
 /** The header of every envelope written under a fingerprint of 32 hex characters. */
 export function envelopeHeader(fingerprint: string): Uint8Array {
-  return Uint8Array.from((PREFIX + fingerprint).match(/../g)!, (byte) => parseInt(byte, 16));
+  return Uint8Array.from(`686601${fingerprint}`.match(/../g)!, (byte) => parseInt(byte, 16));
 }
 
-/** Checks the header of an envelope against the fingerprint and returns a view of its body. */
-export function openEnvelope(bytes: Uint8Array, fingerprint: string): Uint8Array {
-  const header = toHex(bytes.subarray(0, HEADER_SIZE));
-  if (bytes.length < HEADER_SIZE) throw new DecodeError("header", "shorter than envelope header");
-  if (!header.startsWith(PREFIX)) throw new DecodeError("header", "bad magic or wire major");
-  const actual = header.slice(PREFIX.length);
-  if (actual !== fingerprint) throw new FingerprintMismatchError(fingerprint, actual);
-  return bytes.subarray(HEADER_SIZE);
+/** Checks that an envelope starts with the header of its codec. */
+export function checkHeader(bytes: Uint8Array, header: Uint8Array): void {
+  for (let i = 0; i < HEADER_SIZE; i++) {
+    if (bytes[i] === header[i]) continue;
+    if (bytes.length < HEADER_SIZE) throw new DecodeError("header", "shorter than envelope header");
+    if (i < 3) throw new DecodeError("header", "bad magic or wire major");
+    throw new FingerprintMismatchError(toHex(header.subarray(3)), toHex(bytes.subarray(3, HEADER_SIZE)));
+  }
 }

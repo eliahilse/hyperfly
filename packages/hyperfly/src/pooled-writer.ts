@@ -51,15 +51,20 @@ export function pooledEncoder(
 ): <R>(value: unknown, use: (message: Uint8Array) => R) => R {
   const { nonFiniteAsNull = false, nullAsAbsent, unknownFields } = options;
   const resolve = resolver(ir);
+  const utf8 = new TextEncoder();
+  // starts with `head`, which stays there
   let b = new Uint8Array(1024);
+  b.set(head);
   let view = new DataView(b.buffer);
   let n = 0;
-  let strings: Map<unknown, number>;
-  let sizes: number[];
+  let strings = new Map<unknown, number>();
+  let sizes: number[] = [];
   let text = "";
   let textSize = 0;
   let items = 0;
   let bytes = 0;
+  /** Whether every struct collects its fields before it writes one, as the order of checks in the specification asks. */
+  let exact = false;
   let busy = false;
   /** No enumerable property on Object.prototype, so for-in over a plain object yields its own properties only. */
   let clean = true;
@@ -250,6 +255,8 @@ export function pooledEncoder(
       const lossy = fields.map((f) => nonFiniteAsNull && f.null >= 0 && resolve(f.type).kind === "float64");
       // the field seen last behind each one, the first one at -1 + 1: objects of one kind have their keys in one order
       const next: (Field<Write> | undefined)[] = [...fields, undefined];
+      /** Until an object of this struct has its keys in another order than the schema. */
+      let ordered = true;
       const mark = (at: number, bit: number): void => {
         if (bit >= 0) b[at + (bit >> 3)]! |= 1 << (bit & 7);
       };
@@ -262,10 +269,13 @@ export function pooledEncoder(
         room(size);
         const at = n;
         for (let i = 0; i < size; i++) b[n++] = 0;
-        const values = new Array<unknown>(fields.length);
+        // Fields are written as they are met while keys come in schema order: a wide struct with few of its fields costs
+        // half as much this way. Whatever does not fit fails here, and the message is written again in the exact way.
+        const values = ordered && !exact ? undefined : new Array<unknown>(fields.length);
         let regular = true;
         let missing = fields.length - present;
         let behind = 0;
+        let written = 0;
         // an object may hold many more keys than the schema names, and few of the optional fields
         for (const key in x) {
           let f = next[behind];
@@ -286,11 +296,18 @@ export function pooledEncoder(
             regular = false;
           }
           if (y === undefined) continue;
-          values[f.index] = y;
+          if (f.index < written) ordered = false;
+          written = f.index;
           if (f.present < 0) missing--;
           else mark(at, f.present);
           if (y === null) mark(at + nullAt, f.null);
+          if (values) values[f.index] = y;
+          else if (y !== null || f.null < 0) {
+            room(0);
+            f.run(y, deeper(depth));
+          }
         }
+        if (!values) return missing || !regular || !ordered ? fail("type") : undefined;
         if (missing || !regular) {
           for (const f of fields) {
             if (values[f.index] === undefined && f.present < 0) fail("required", f.name);
@@ -315,30 +332,46 @@ export function pooledEncoder(
     },
   }));
 
+  /** Forgets a message: an encoder outlives its messages and must not keep the last one alive. */
+  const reset = (): void => {
+    n = head.length;
+    items = bytes = 0;
+    if (sizes.length) {
+      strings = new Map();
+      sizes = [];
+      text = "";
+      textSize = 0;
+    }
+  };
+  reset();
+
   return (value, use) => {
     // a getter or `use` may write another message with this encoder while its buffer is taken
     if (busy) return pooledEncoder(ir, limits, options, head)(value, use);
     busy = true;
+    exact = false;
     clean = !Object.keys(Object.prototype).length;
-    n = head.length;
-    b.set(head);
-    strings = new Map();
-    sizes = [];
-    text = "";
-    textSize = items = bytes = 0;
     try {
-      root(value, 0);
-      room(textSize);
-      new TextEncoder().encodeInto(text, b.subarray(n));
-      n += textSize;
+      try {
+        root(value, 0);
+      } catch (e) {
+        if (!(e instanceof Fault)) throw e;
+        reset();
+        exact = true;
+        root(value, 0);
+      }
+      if (textSize) {
+        room(textSize);
+        utf8.encodeInto(text, b.subarray(n));
+        n += textSize;
+      }
       if (textSize >= 2 ** 32 || bytes > limits.maxByteAmplification * (n + 5 - head.length)) fail("limit");
       view.setUint32(n, textSize, true);
       return use(b.subarray(0, n + 4));
     } catch (e) {
       throw e instanceof Fault ? new EncodeError(e.code, `$${e.path}: ${e.code}`) : e;
     } finally {
-      // an encoder outlives its messages and must not keep the last one alive
-      strings = text = undefined!;
+      reset();
       busy = false;
     }
   };

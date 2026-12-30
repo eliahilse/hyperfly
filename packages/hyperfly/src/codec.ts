@@ -3,7 +3,7 @@ import { defaultPackHooks } from "./pack.js";
 import { checkedProfile, indexProfile, type Profile } from "./profile.js";
 import { decodeNode } from "./decode.js";
 import { checkByteBudget, checkItemBudget, encodeNode, type EncodeCtx } from "./encode.js";
-import { envelopeHeader, HEADER_SIZE, openEnvelope, toHex } from "./envelope.js";
+import { checkHeader, envelopeHeader, HEADER_SIZE, toHex } from "./envelope.js";
 import { DecodeError, hasErrorCode, HyperflyError } from "./errors.js";
 import { validateIR, withinStack, type IRNode } from "./ir.js";
 import { DEFAULT_LIMITS, type Limits } from "./limits.js";
@@ -231,7 +231,7 @@ export function compileIR<T = unknown>(input: IRNode, options: CompileOptions = 
   };
 
   const decodePlainBody = (bytes: Uint8Array): T => {
-    if (pooled) return pooled.decode(bytes) as T;
+    if (pooled) return pooled.decode(bytes, 0) as T;
     const r = new Reader(bytes, limits);
     const value = decodeNode(r, ir, "$", 0, columnar, pack.inflate, profileIndex);
     r.expectEnd();
@@ -257,7 +257,9 @@ export function compileIR<T = unknown>(input: IRNode, options: CompileOptions = 
       return out;
     },
     decode(bytes: Uint8Array): T {
-      return decodePlainBody(openEnvelope(decodeInput(bytes), fingerprint));
+      bytes = decodeInput(bytes);
+      checkHeader(bytes, header);
+      return decodePlainBody(bytes.subarray(HEADER_SIZE));
     },
   });
 }
