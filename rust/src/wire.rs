@@ -95,6 +95,15 @@ impl Error {
         }
     }
 
+    /// The error as seen from the enclosing value: `segment` leads from there to where it happened.
+    pub(crate) fn within(mut self, segment: &str) -> Error {
+        self.message = match self.message.strip_prefix('$') {
+            Some(rest) => format!("${segment}{rest}"),
+            None => format!("${segment}: {}", self.message),
+        };
+        self
+    }
+
     pub(crate) fn fingerprint(expected: &str, actual: String) -> Error {
         Error {
             code: ErrorCode::Fingerprint,

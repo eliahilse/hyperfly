@@ -156,3 +156,46 @@ fn counts_and_references_compare_all_wire_bits() {
         assert_eq!(codec.decode_body(&body).unwrap_err().code(), code);
     }
 }
+
+#[test]
+fn errors_name_the_place_in_the_value() {
+    let row = Node::Struct(vec![Field {
+        name: "n".into(),
+        ty: Node::Int {
+            min: Some(0),
+            max: Some(9),
+        },
+        optional: false,
+        nullable: false,
+    }]);
+    let codec = pooled(Node::Map(Box::new(Node::Array {
+        element: Box::new(row),
+        length: None,
+    })));
+    let value = |n: Value| {
+        let row = |n| Value::Object(vec![("n".into(), n)]);
+        Value::Object(vec![(
+            "a b".into(),
+            Value::Array(vec![row(Value::Int(1)), row(n)]),
+        )])
+    };
+    let encode = codec
+        .encode_body(&value(Value::Str("x".into())))
+        .unwrap_err();
+    assert_eq!(encode.code(), ErrorCode::Type);
+    assert!(
+        encode.message().starts_with(r#"$["a b"][1].n: "#),
+        "{encode}"
+    );
+    let mut body = codec.encode_body(&value(Value::Int(9))).unwrap();
+    let last = body.iter().rposition(|b| *b == 9).unwrap();
+    body[last] = 10;
+    let decode = codec.decode_body(&body).unwrap_err();
+    assert_eq!(decode.code(), ErrorCode::Range);
+    assert!(
+        decode.message().starts_with(r#"$["a b"][1].n: "#),
+        "{decode}"
+    );
+    let root = pooled(Node::Bool).encode_body(&Value::Null).unwrap_err();
+    assert!(root.message().starts_with("$: "), "{root}");
+}

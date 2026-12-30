@@ -39,7 +39,7 @@ pub(super) fn encode(codec: &Codec, value: &Value) -> Result<Vec<u8>> {
         strings: Vec::new(),
         block_len: 0,
     };
-    enc.node(&codec.ir, value, 0)?;
+    enc.node(&codec.ir, value, 0).map_err(|e| e.within(""))?;
     enc.out.reserve(enc.block_len as usize);
     for text in enc.strings {
         enc.out.extend_from_slice(text.as_bytes());
@@ -98,8 +98,9 @@ impl<'v> Encoder<'_, 'v> {
         depth: u64,
     ) -> Result<()> {
         self.count(items.len(), fixed)?;
-        for item in items {
-            self.node(element, item, depth + 1)?;
+        for (i, item) in items.iter().enumerate() {
+            self.node(element, item, depth + 1)
+                .map_err(|e| e.within(&format!("[{i}]")))?;
         }
         Ok(())
     }
@@ -112,7 +113,8 @@ impl<'v> Encoder<'_, 'v> {
             if !seen.insert(key) {
                 return err(ErrorCode::Duplicate, "duplicate object key");
             }
-            self.node(ty, value, depth + 1)?;
+            self.node(ty, value, depth + 1)
+                .map_err(|e| e.within(&format!("[{key:?}]")))?;
         }
         Ok(())
     }
@@ -142,7 +144,9 @@ impl<'v> Encoder<'_, 'v> {
             match value.get(&f.name) {
                 None => {}
                 Some(Value::Null) if f.nullable => {}
-                Some(item) => self.node(&f.ty, item, depth + 1)?,
+                Some(item) => self
+                    .node(&f.ty, item, depth + 1)
+                    .map_err(|e| e.within(&format!(".{}", f.name)))?,
             }
         }
         Ok(())
@@ -296,7 +300,7 @@ pub(super) fn decode(codec: &Codec, body: &[u8]) -> Result<Value> {
         ascii: text.is_ascii(),
         strings: Vec::new(),
     };
-    let value = dec.node(&codec.ir, 0)?;
+    let value = dec.node(&codec.ir, 0).map_err(|e| e.within(""))?;
     dec.reader.expect_end()?;
     if !dec.text.is_empty() {
         return err(ErrorCode::Trailing, "unused string block text");
@@ -381,8 +385,9 @@ impl<'b> Decoder<'_, 'b> {
     fn array(&mut self, element: &Node, fixed: Option<u64>, depth: u64) -> Result<Value> {
         let count = self.count(fixed)?;
         let mut items = Vec::with_capacity(count.min(4096));
-        for _ in 0..count {
-            items.push(self.node(element, depth + 1)?);
+        for i in 0..count {
+            let item = self.node(element, depth + 1);
+            items.push(item.map_err(|e| e.within(&format!("[{i}]")))?);
         }
         Ok(Value::Array(items))
     }
@@ -396,7 +401,9 @@ impl<'b> Decoder<'_, 'b> {
             if !seen.insert(key) {
                 return err(ErrorCode::Duplicate, "duplicate object key");
             }
-            let value = self.node(ty, depth + 1)?;
+            let value = self
+                .node(ty, depth + 1)
+                .map_err(|e| e.within(&format!("[{key:?}]")))?;
             entries.push((key.to_owned(), value));
         }
         Ok(Value::Object(entries))
@@ -423,7 +430,8 @@ impl<'b> Decoder<'_, 'b> {
             let value = if null {
                 Value::Null
             } else {
-                self.node(&f.ty, depth + 1)?
+                self.node(&f.ty, depth + 1)
+                    .map_err(|e| e.within(&format!(".{}", f.name)))?
             };
             entries.push((f.name.clone(), value));
         }
