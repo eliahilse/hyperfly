@@ -5,6 +5,7 @@ INT_MAX delimit safe integers; MAGIC, WIRE_VERSION and HEADER_SIZE describe the 
 """
 
 from .registry import CodecRegistry
+from ._artifact import load_artifact
 from ._codec import HEADER_SIZE, MAGIC, WIRE_VERSION, Codec, PackHooks, compile_ir
 from ._ir import fingerprint_of, serialize_artifact, serialize_node, validate_ir, validate_profile
 from ._train import train
@@ -38,6 +39,7 @@ __all__ = [
     "WIRE_VERSION",
     "compile_ir",
     "fingerprint_of",
+    "load_artifact",
     "serialize_artifact",
     "serialize_node",
     "train",
