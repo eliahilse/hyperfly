@@ -91,6 +91,50 @@ only admits `None`. An int field or int literal also accepts an integral float s
 as `1.0` and decodes it as an int. The integer domain is checked before the bounds, so
 `11.0` against `"max": 10` fails with `range` and `1.5` with `type`.
 
+## Pooled documents
+
+Use `plan="pooled"` with raw IR when strings repeat across nested records. Each
+distinct string, including a map key, is written once per body. The decoder shares
+the resulting string across references. Pooled v1 is a prerelease layout.
+
+```python
+from hyperfly import compile_ir, load_artifact
+
+ir = {
+    "kind": "defs",
+    "defs": [{"name": "section", "type": {
+        "kind": "struct",
+        "fields": [
+            {"name": "title", "type": {"kind": "string"}},
+            {"name": "labels", "type": {"kind": "map", "value": {"kind": "string"}}},
+            {"name": "children", "type": {"kind": "array", "element": {"kind": "ref", "name": "section"}}},
+        ],
+    }}],
+    "root": {"kind": "ref", "name": "section"},
+}
+codec = compile_ir(ir, plan="pooled")
+page = {"title": "Notes", "labels": {"heading": "Notes"}, "children": []}
+reader = load_artifact(codec.artifact, codec.fingerprint)
+assert reader.decode(codec.encode(page)) == page
+```
+
+`defs` declares named types at the root and `ref` uses them. Every definition
+must be reachable and have a finite value. Arrays require elements that carry
+a payload. Use a `dict` for `map` (any string key), `struct` and tagged `union`
+records, and a `list` for an array. A `union` selects a struct by its string
+tag. A `oneOf` selects by Python value class. For example, an `int` and a
+`string` can be alternatives, while `bytes` and `string` would be ambiguous in
+JSON fallback. Bytes use canonical padded base64 throughout fallback bodies.
+
+A `json` node accepts JSON values including `None`. Use a Python `float` for
+numbers outside the safe integer domain. A JSON fallback reader converts
+numbers at these nodes to binary64. Pooled codecs take no profile. The
+Pydantic adapter continues to support row and columnar plans.
+
+For discovery, pass the response text or UTF-8 bytes and the fingerprint you
+requested to `load_artifact`. It compiles the parsed schema and verifies the
+fingerprint of its canonical artifact before returning a codec.
+
 ## Pydantic types
 
 `compile` and `to_ir` map annotations as follows:
@@ -242,8 +286,8 @@ from a codec the registry does not hold, with the envelope's fingerprint as `val
 JSON bodies, here and in `decode_request`, are converted and checked against the
 registry's first codec: booleans, ints (integral numbers, within bounds), finite
 float64 numbers, strings, enum members, literals, canonical padded base64 into
-`bytes`, `null` only where nullable or a `null` literal (`Literal[None]`), fixed array
-lengths and required fields. Unknown keys are dropped and results stay plain, even
+`bytes`, `null` where nullable, a `null` literal or a pooled `json` node, fixed array
+lengths and required fields. Unknown struct keys are dropped and results stay plain, even
 for a validating codec. A mismatch raises `DecodeError` code `json` with the path
 (400 `malformed-json` from `decode_request`). An empty registry returns the parsed
 JSON unchanged.
@@ -255,9 +299,10 @@ Names outside each module's `__all__`, and underscore modules, are private.
 `hyperfly`
 - `Codec`: compiled codec, generic in its value type; `encode`, `decode`, `encode_body`, `decode_body`, `fingerprint`, `artifact`, `plan`, `ir`, `profile`
 - `compile_ir(ir, *, plan, limits, pack, profile)`: compile an IR schema; `Codec(ir, ...)` takes the same keyword options
+- `load_artifact(text, fingerprint, *, limits, pack)` compiles and verifies discovery JSON
 - `CodecRegistry`: codecs by fingerprint; `add`, `remove`, `get`, `select`, `artifact`, `fingerprints`
 - `train(ir, samples, *, min_occurrences, max_entries)`: a columnar profile, or `None`
-- `validate_ir(ir)`, `validate_profile(ir, profile)`: raise code `ir` on invalid input
+- `validate_ir(ir, *, plan)`, `validate_profile(ir, profile)`: raise code `ir` on invalid input
 - `serialize_node(node)`, `serialize_artifact(ir, layout, profile)`: canonical JSON
 - `fingerprint_of(artifact)`: the 16 fingerprint bytes of canonical artifact JSON
 - `Limits`, `DEFAULT_LIMITS`: resource bounds and their defaults
@@ -302,10 +347,20 @@ route that legitimately ships denser payloads raises them on both peers.
 | `max_total_bytes` | 2^26 | decoded bytes of every string and bytes value in one body, counting literals, enum members and dictionary, grammar and derived values |
 | `max_byte_amplification` | 64 | those decoded bytes per body byte: at most `max_byte_amplification` × (body length + 1) |
 
+Under `pooled`, maps and JSON containers count toward depth and item limits.
+Each count must fit the remaining value bytes at one byte per item or entry.
+Only `max_total_items` bounds the aggregate item count, and `max_amplification`
+has no effect. Every string use counts toward the byte budget at its UTF-8
+length, including repeated keys. Literals, enum members and tags are exempt.
+The byte amplification calculation includes the string block and footer.
+
 Schemas and profiles need no stack sizing: one whose artifact nests up to the
 512-level limit compiles, validates and trains without depending on Python's
 recursion limit, and a deeper one fails with `ir`. Value nesting is bounded by
-`max_depth` and reported as `depth`. Values are decoded recursively: on Python 3.10
+`max_depth` and reported as `depth`. The pooled codec uses one
+recursive call per enclosing container or nullable. Transparent nodes such
+as `ref`, `oneOf` and `union` use no additional depth. Row and columnar
+values are decoded recursively: on Python 3.10
 or 3.11, under the default recursion limit of 1000, a value nested more than about
 490 levels deep fails with `depth` even when `max_depth` allows it, and sooner when
 the call starts deep in the stack; `sys.setrecursionlimit` raises it. `to_ir` walks
@@ -320,11 +375,15 @@ stays reachable through `__cause__`.
 
 | Class | Codes |
 | --- | --- |
-| `EncodeError` | `type`, `range`, `float`, `utf8`, `required`, `depth`, `limit`, `validation`, `json` |
-| `DecodeError` | `header`, `truncated`, `trailing`, `varint`, `bitmap`, `marker`, `float`, `utf8`, `range`, `depth`, `limit`, `packed`, `unsupported`, `json`, `validation` |
+| `EncodeError` | `type`, `range`, `float`, `utf8`, `required`, `duplicate`, `depth`, `limit`, `validation`, `json` |
+| `DecodeError` | `header`, `truncated`, `trailing`, `varint`, `bitmap`, `marker`, `float`, `utf8`, `range`, `duplicate`, `depth`, `limit`, `packed`, `unsupported`, `json`, `validation` |
 | `FingerprintMismatchError` (a `DecodeError`) | `fingerprint` |
 | `UnsupportedSchemaError` | `unsupported` |
-| `HyperflyError` | `ir`, `options` |
+| `HyperflyError` | `ir`, `options`, `artifact`, `fingerprint` |
+
+`duplicate` means a pooled map or JSON object repeated a key. On artifact
+loading, malformed text gives `artifact`, invalid content gives `ir`, and an
+invalid or mismatched fingerprint gives `fingerprint`.
 
 `json` is a JSON body that `decode_response` or `decode_request` cannot parse (the
 `json.JSONDecodeError`, `UnicodeDecodeError` or `RecursionError` is its `__cause__`)
@@ -335,7 +394,7 @@ fallback value `encode_for` cannot serialize. `validation` is a pydantic
 `options` is a malformed compile option, raised by `compile_ir`, `Codec` and the
 pydantic `compile` before the schema is read: a `limits` that is neither `None` nor a
 `Limits`, or has a field that is not an integer from 0 to 2^53 - 1; a `plan` other
-than `"row"` or `"columnar"`; a `pack` other than `None`, `False` or a mapping whose
+than `"row"`, `"columnar"` or (for raw IR) `"pooled"`; a `pack` other than `None`, `False` or a mapping whose
 `deflate` and `inflate` are each a callable, `None` or absent; a `validate` other than
 `True` or `False`; or an option that raises when read (the error is its `__cause__`).
 Each option is read once. `train` raises it before reading the schema for samples
@@ -359,8 +418,8 @@ semantic versioning.
 
 ## Differences from the TypeScript package
 
-- No counterparts to `loadArtifact` and `fetchArtifact` yet; they are planned for a
-  1.x release. A Python client compiles the codec from its own model or registers one.
+- Use your HTTP client to fetch discovery text and pass it to `load_artifact`.
+  Python has no built-in `fetchArtifact` counterpart.
 - No Fetch API helpers (`respond`, `discovery`), since Python has no single request
   type; `negotiate`, `encode_for` and `serve_artifact` cover the same ground.
 - Option names are snake_case: `max_depth` for `maxDepth`, `min_occurrences` for
@@ -379,6 +438,7 @@ pip install ./python[test] && pytest python/tests -q
 
 - [wire v0](https://github.com/eliahilse/hyperfly/blob/main/spec/wire-v0.md)
 - [columnar v5](https://github.com/eliahilse/hyperfly/blob/main/spec/plan-columnar-v5.md)
+- [pooled v1](https://github.com/eliahilse/hyperfly/blob/main/spec/plan-pooled-v1.md)
 - [negotiation v1](https://github.com/eliahilse/hyperfly/blob/main/spec/negotiation-v1.md)
 
 ## License
