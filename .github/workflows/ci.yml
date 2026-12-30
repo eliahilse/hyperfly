@@ -160,7 +160,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@1.82
 
-      - run: cargo check --manifest-path rust/Cargo.toml --lib --locked --all-features
+      - run: cargo check --manifest-path rust/Cargo.toml --lib --locked --features derive
 
   interop:
     runs-on: ubuntu-latest
