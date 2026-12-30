@@ -8,6 +8,9 @@ use crate::wire::*;
 use std::collections::HashMap;
 use std::fmt;
 
+#[path = "pooled.rs"]
+mod pooled;
+
 /// Envelope magic bytes, `0x68 0x66` (`hf`).
 pub const MAGIC: [u8; 2] = [0x68, 0x66];
 /// Envelope wire major version, 1.
@@ -449,6 +452,8 @@ impl CompileOptions {
 #[derive(Clone)]
 pub struct Codec {
     ir: Node,
+    definitions: HashMap<String, usize>,
+    encoder: fn(&Codec, &Value) -> Result<Vec<u8>>,
     plan: Plan,
     limits: Limits,
     pack: bool,
@@ -503,42 +508,42 @@ impl Codec {
     /// assert_eq!(codec.decode(&bytes)?, value);
     /// # Ok::<(), hyperfly_core::Error>(())
     /// ```
+    #[inline]
     pub fn compile(ir: Node, options: CompileOptions) -> Result<Codec> {
-        let CompileOptions {
-            plan,
-            limits,
-            pack,
-            profile,
-        } = options;
-        if let Err(e) = check_artifact_nesting(&ir, profile.as_ref()) {
+        if let Err(e) = check_artifact_nesting(&ir, options.profile.as_ref()) {
             dismantle(ir);
             return Err(e);
         }
-        if plan == Plan::Pooled {
-            crate::ir::validate_pooled(&ir)?;
+        // Select the body functions here so a constant pooled plan can
+        // discard the entire row and columnar implementation at link time.
+        if options.plan == Plan::Pooled {
+            if options.profile.is_some() {
+                return err(ErrorCode::Ir, "profiles apply to the columnar plan only");
+            }
+            let definitions = crate::ir::validate_pooled(&ir)?;
+            Ok(Self::new(ir, options, definitions, pooled::encode))
         } else {
-            validate(&ir, "$")?;
+            Self::compile_table(ir, options)
         }
+    }
+
+    fn compile_table(ir: Node, options: CompileOptions) -> Result<Codec> {
+        let plan = options.plan;
+        validate(&ir, "$")?;
         if plan == Plan::Columnar {
             validate_columnar_layout(&ir)?;
         }
-        if let Some(p) = &profile {
+        if let Some(p) = &options.profile {
             if plan != Plan::Columnar {
                 return err(ErrorCode::Ir, "profiles apply to the columnar plan only");
             }
             validate_profile(&ir, p)?;
         }
-        let artifact = serialize_artifact(&ir, plan, profile.as_ref());
-        let fp = fingerprint_of(&artifact);
-        let fingerprint = fp.iter().map(|b| format!("{b:02x}")).collect();
-        let mut dicts = HashMap::new();
-        let mut codes = HashMap::new();
-        let mut grammars = HashMap::new();
-        let mut derivations = HashMap::new();
-        if let Some(p) = &profile {
+        let mut codec = Self::new(ir, options, HashMap::new(), Self::encode_table);
+        if let Some(p) = &codec.profile {
             for column in &p.columns {
                 if let Some(dict) = &column.dict {
-                    dicts.insert(column.leaf, dict.clone());
+                    codec.dicts.insert(column.leaf, dict.clone());
                     let mut lookup = HashMap::with_capacity(dict.len());
                     for (index, entry) in dict.iter().enumerate() {
                         let code = u64::try_from(index)
@@ -550,30 +555,50 @@ impl Codec {
                                 )))?;
                         lookup.insert(entry.clone(), code);
                     }
-                    codes.insert(column.leaf, lookup);
+                    codec.codes.insert(column.leaf, lookup);
                 }
                 if let Some(grammar) = &column.grammar {
-                    grammars.insert(column.leaf, grammar.clone());
+                    codec.grammars.insert(column.leaf, grammar.clone());
                 }
                 if let Some(derived) = &column.derived {
-                    derivations.insert(column.leaf, derived.clone());
+                    codec.derivations.insert(column.leaf, derived.clone());
                 }
             }
         }
-        Ok(Codec {
-            ir,
+        Ok(codec)
+    }
+
+    fn new(
+        ir: Node,
+        options: CompileOptions,
+        definitions: HashMap<String, usize>,
+        encoder: fn(&Codec, &Value) -> Result<Vec<u8>>,
+    ) -> Codec {
+        let CompileOptions {
             plan,
             limits,
             pack,
             profile,
-            dicts,
-            codes,
-            grammars,
-            derivations,
+        } = options;
+        let artifact = serialize_artifact(&ir, plan, profile.as_ref());
+        let fp = fingerprint_of(&artifact);
+        let fingerprint = fp.iter().map(|b| format!("{b:02x}")).collect();
+        Codec {
+            ir,
+            definitions,
+            encoder,
+            plan,
+            limits,
+            pack,
+            profile,
+            dicts: HashMap::new(),
+            codes: HashMap::new(),
+            grammars: HashMap::new(),
+            derivations: HashMap::new(),
             artifact,
             fp,
             fingerprint,
-        })
+        }
     }
 
     /// Returns the locally derived canonical artifact JSON.
@@ -627,6 +652,10 @@ impl Codec {
     /// Returns a typed error for schema mismatches, missing required fields,
     /// out-of-range integers, non-finite floats, or exceeded resource limits.
     pub fn encode_body(&self, value: &Value) -> Result<Vec<u8>> {
+        (self.encoder)(self, value)
+    }
+
+    fn encode_table(&self, value: &Value) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         let mut budget = Budget::new(self.limits.max_total_items, self.limits.max_total_bytes);
         self.enc(&mut out, &self.ir, value, "$", 0, 0, &mut budget)?;

@@ -408,6 +408,10 @@ fn limits_codec(vector: &Json) -> Codec {
         "columnar" => Plan::Columnar,
         other => panic!("unknown plan {other}"),
     };
+    codec_with_limits(vector, plan)
+}
+
+fn codec_with_limits(vector: &Json, plan: Plan) -> Codec {
     let mut limits = Limits::default();
     if let Some(overrides) = vector.get("limits") {
         for (key, value) in overrides.as_object().unwrap() {
@@ -1207,5 +1211,40 @@ fn pooled_ir_vectors() {
             .map_err(|_| ErrorCode::Ir)
             .and_then(|ir| Codec::compile(ir, options.clone()).map_err(|e| e.code()));
         assert_eq!(result.unwrap_err().as_str(), v["error"], "{}", v["name"]);
+    }
+}
+
+#[test]
+fn pooled_encode_vectors() {
+    let file = load("pooled.json");
+    for v in file["valid"].as_array().unwrap() {
+        let name = &v["name"];
+        let codec = codec_with_limits(v, Plan::Pooled);
+        assert_eq!(codec.fingerprint(), v["fingerprint"], "{name}");
+        let bytes = codec
+            .encode_body(&value_of(&v["value"]))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(to_hex(&bytes), v["hex"], "{name}");
+    }
+    for v in file["invalidEncode"].as_array().unwrap() {
+        let codec = codec_with_limits(v, Plan::Pooled);
+        // Rust strings cannot contain a lone surrogate, even as a map key.
+        let value = &v["value"];
+        if let Some(units) = value
+            .get("$utf16")
+            .or_else(|| value["$entries"][0][0].get("$utf16"))
+        {
+            let units: Vec<_> = units
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| u16::try_from(n.as_u64().unwrap()).unwrap())
+                .collect();
+            assert!(String::from_utf16(&units).is_err());
+            assert_eq!(v["error"], "utf8");
+            continue;
+        }
+        let error = codec.encode_body(&value_of(value)).unwrap_err();
+        assert_eq!(error.code().as_str(), v["error"], "{}", v["name"]);
     }
 }
