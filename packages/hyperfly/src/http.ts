@@ -160,10 +160,25 @@ function jsonAt(cause: unknown, key: string): never {
   throw cause;
 }
 
+const jsonTypedArrayToBase64 = Object.getOwnPropertyDescriptor(Uint8Array.prototype, "toBase64")?.value as ((this: Uint8Array) => string) | undefined;
+const jsonTypedArrayBuffer = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype) as object, "buffer")!.get!;
+
 function base64(bytes: Uint8Array): string {
+  // Native encoding reads and validates the typed-array slots directly.
+  if (typeof jsonTypedArrayToBase64 === "function") return jsonTypedArrayToBase64.call(bytes);
+  // The copy constructor validates the view and copies slots without reading
+  // user-provided length, iterator, constructor, or subarray properties.
+  const copy = new Uint8Array(bytes);
+  const length = byteLengthOf(copy);
+  if (length < 32) {
+    let raw = "";
+    for (let i = 0; i < length; i++) raw += String.fromCharCode(copy[i]!);
+    return btoa(raw);
+  }
+  const buffer = jsonTypedArrayBuffer.call(copy) as ArrayBuffer;
   const chunks: string[] = [];
-  for (let start = 0; start < bytes.length; start += 0x8000) {
-    chunks.push(String.fromCharCode(...bytes.subarray(start, start + 0x8000)));
+  for (let start = 0; start < length; start += 0x8000) {
+    chunks.push(String.fromCharCode(...new Uint8Array(buffer, start, Math.min(0x8000, length - start))));
   }
   return btoa(chunks.join(""));
 }
@@ -331,28 +346,81 @@ const bufferByteLengths = [ArrayBuffer, globalThis.SharedArrayBuffer]
   .filter((type) => typeof type === "function")
   .map((type) => Object.getOwnPropertyDescriptor(type.prototype, "byteLength")!.get!);
 
-/** The intrinsic getters recognize raw storage, shared or not, from other realms without trusting its tag. */
+interface JsonIntrinsics {
+  isProxy(value: unknown): boolean;
+  isAnyArrayBuffer(value: unknown): boolean;
+}
+
+/** Slot checks that run no traps and throw nothing, where the runtime offers them (Node, Bun and Deno). */
+function jsonIntrinsics(): JsonIntrinsics | undefined {
+  try {
+    const runtime = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
+    const types = (runtime?.getBuiltinModule?.("node:util") as { types?: Partial<JsonIntrinsics> } | undefined)?.types;
+    if (typeof types?.isProxy === "function" && typeof types.isAnyArrayBuffer === "function") return types as JsonIntrinsics;
+  } catch {
+    // A runtime without them uses the checks below.
+  }
+  return undefined;
+}
+
+const jsonSlots = jsonIntrinsics();
+const TypedArray = Object.getPrototypeOf(Uint8Array) as typeof Uint8Array;
+
+/**
+ * Raw storage of any realm, shared or not. Without a slot check only the intrinsic getters can tell, and they throw
+ * for every other object, so they run only where a byteLength is visible.
+ */
 function isRawArrayBuffer(value: object): boolean {
+  if (jsonSlots) return jsonSlots.isAnyArrayBuffer(value);
   if (!("byteLength" in value)) return false;
   for (const byteLength of bufferByteLengths) {
     try {
       byteLength.call(value);
       return true;
     } catch {
-      // Not this kind of buffer.
+      // Not this kind of ArrayBuffer.
     }
   }
   return false;
 }
 
-/** A bounded preflight keeps ordinary data on the native JSON.stringify fast path. */
-function mayContainBytes(value: object, depth = 0): boolean {
-  if (depth === 128 || ArrayBuffer.isView(value) || "toJSON" in value || isRawArrayBuffer(value)) return true;
+/** For an object that is neither a view nor raw storage: whether it is a Proxy around either, of this realm. */
+function isProxiedByteStorage(value: object): boolean {
+  if (jsonSlots && !jsonSlots.isProxy(value)) return false;
+  try {
+    // an array is no byte storage, whatever prototype its Proxy claims
+    if (Array.isArray(value)) return false;
+    return value instanceof TypedArray || value instanceof ArrayBuffer || value instanceof DataView
+      || (typeof SharedArrayBuffer === "function" && value instanceof SharedArrayBuffer);
+  } catch {
+    // A Proxy that refuses to show its prototype serializes as JSON.stringify sees it.
+    return false;
+  }
+}
+
+const RAW_STORAGE = "unsupported byte storage or view; use Uint8Array";
+const PROXIED_STORAGE = "proxied byte storage or view; pass the Uint8Array itself";
+
+/**
+ * A bounded preflight keeps ordinary data on the native JSON.stringify fast path. It reports the path of a proxied
+ * byte view it meets, because a method such as Buffer.toJSON fails on the Proxy before the replacer sees it.
+ */
+function mayContainBytes(value: object, proxied: { path?: string }, depth = 0): boolean {
+  if (depth === 128 || ArrayBuffer.isView(value)) return true;
+  if (isRawArrayBuffer(value)) return true;
+  if (isProxiedByteStorage(value)) {
+    proxied.path = "";
+    return true;
+  }
+  if (jsonSlots?.isProxy(value) || "toJSON" in value) return true;
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
       const item: unknown = value[i];
       if (typeof item === "object" && item !== null) {
-        if (mayContainBytes(item, depth + 1)) return true;
+        if (mayContainBytes(item, proxied, depth + 1)) {
+          if (proxied.path !== undefined) proxied.path = `[${i}]${proxied.path}`;
+          return true;
+        }
       } else if (typeof item === "function" || typeof item === "bigint") return true;
     }
   } else {
@@ -360,7 +428,10 @@ function mayContainBytes(value: object, depth = 0): boolean {
       if (!Object.hasOwn(value, key)) continue;
       const item: unknown = (value as Record<string, unknown>)[key];
       if (typeof item === "object" && item !== null) {
-        if (mayContainBytes(item, depth + 1)) return true;
+        if (mayContainBytes(item, proxied, depth + 1)) {
+          if (proxied.path !== undefined) proxied.path = `.${key}${proxied.path}`;
+          return true;
+        }
       } else if (typeof item === "function" || typeof item === "bigint") return true;
     }
   }
@@ -370,33 +441,36 @@ function mayContainBytes(value: object, depth = 0): boolean {
 /** JSON.stringify owns traversal and toJSON behavior; bytes convert independently of the schema. */
 function jsonReplacer() {
   const parents = new WeakMap<object, { holder: object; key: string }>();
-  function unsupported(holder: object, key: string): never {
+  function fail(holder: object, key: string, message: string, cause?: unknown): never {
     let path = "";
     for (let parent = parents.get(holder); parent; parent = parents.get(holder)) {
       path = (Array.isArray(holder) ? `[${key}]` : `.${key}`) + path;
       holder = parent.holder;
       key = parent.key;
     }
-    throw new EncodeError("json", `$${path}: unsupported byte storage or view; use Uint8Array`);
+    throw new EncodeError("json", `$${path}: ${message}`, { cause });
+  }
+  /** The base64 text of a byte value, or undefined for a value JSON.stringify can represent itself. */
+  function bytesText(value: unknown, holder: object, key: string): string | undefined {
+    if (typeof value !== "object" || value === null) return undefined;
+    if (ArrayBuffer.isView(value)) {
+      if (!isUint8Array(value)) fail(holder, key, RAW_STORAGE);
+      try {
+        return base64(value);
+      } catch (cause) {
+        fail(holder, key, "detached or out-of-bounds Uint8Array", cause);
+      }
+    }
+    if (isRawArrayBuffer(value)) fail(holder, key, RAW_STORAGE);
+    if (isProxiedByteStorage(value)) fail(holder, key, PROXIED_STORAGE);
+    return undefined;
   }
   return function (this: object, key: string, value: unknown): unknown {
     // toJSON runs first, so inspect the original as well to recognize Buffer and byte subclasses.
     const original: unknown = Reflect.get(this, key);
-    if (typeof original === "object" && original !== null && original !== value) {
-      if (ArrayBuffer.isView(original)) {
-        if (isUint8Array(original)) return base64(original);
-        unsupported(this, key);
-      }
-      if (isRawArrayBuffer(original)) unsupported(this, key);
-    }
-    if (typeof value === "object" && value !== null) {
-      if (ArrayBuffer.isView(value)) {
-        if (isUint8Array(value)) return base64(value);
-        unsupported(this, key);
-      }
-      if (isRawArrayBuffer(value)) unsupported(this, key);
-      parents.set(value, { holder: this, key });
-    }
+    const text = (original === value ? undefined : bytesText(original, this, key)) ?? bytesText(value, this, key);
+    if (text !== undefined) return text;
+    if (typeof value === "object" && value !== null) parents.set(value, { holder: this, key });
     return value;
   };
 }
@@ -416,8 +490,10 @@ function parseJson<T>(text: string, registry: CodecRegistry<T>): T {
 function jsonBody(value: unknown): string {
   let body: string | undefined;
   try {
+    const proxied: { path?: string } = {};
     const needsReplacer = typeof value === "object" && value !== null
-      ? mayContainBytes(value) : typeof value === "function" || typeof value === "bigint";
+      ? mayContainBytes(value, proxied) : typeof value === "function" || typeof value === "bigint";
+    if (proxied.path !== undefined) throw new EncodeError("json", `$${proxied.path}: ${PROXIED_STORAGE}`);
     body = needsReplacer ? JSON.stringify(value, jsonReplacer()) : JSON.stringify(value);
   } catch (cause) {
     if (isInstance(cause, EncodeError) && cause.code === "json") throw cause;
@@ -427,7 +503,11 @@ function jsonBody(value: unknown): string {
   return body;
 }
 
-/** Encode one value according to a negotiation decision; JSON bytes are schema-independent. */
+/**
+ * Encode one value according to a negotiation decision; JSON bytes are schema-independent.
+ * On the JSON fallback path an accessor property may be read more than once, so a
+ * getter should return the same value every time.
+ */
 export function encodeFor<T>(decision: Negotiation<T>, value: NoInfer<T>, options: EncodeOptions = {}): Encoded {
   if (decision.kind === "hyperfly") {
     try {
@@ -735,6 +815,8 @@ export interface RespondOptions extends NegotiateOptions, EncodeOptions {
  * Answer one request with `value`, in binary when the client can read it. Fetch-API
  * glue: one function covers Hono, Cloudflare Workers, Bun.serve, Deno and Next route
  * handlers, because they all speak Request and Response.
+ * On the JSON fallback path an accessor property may be read more than once, so a
+ * getter should return the same value every time.
  */
 export function respond<T>(
   request: Request,
