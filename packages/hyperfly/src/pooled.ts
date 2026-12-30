@@ -18,6 +18,8 @@ export interface PooledSchema {
   readonly ir: object;
   /** The fingerprint of the pooled artifact of that IR, 32 hex characters; anything else is code `fingerprint`. */
   readonly fingerprint: string;
+  /** The plan of a codec. One of another plan is code `options`: its fingerprint stands for other bytes. */
+  readonly plan?: string;
 }
 
 /** Options of `pooledReader`. */
@@ -53,10 +55,15 @@ function limitsOf(options: PooledReaderOptions): Limits {
   return limits as unknown as Limits;
 }
 
+function headerOf({ plan = "pooled", fingerprint }: PooledSchema): Uint8Array {
+  if (plan !== "pooled") throw new HyperflyError("options", `schema: has plan ${plan}, not pooled`);
+  return envelopeHeader(fingerprint);
+}
+
 /** Compiles a reader of envelopes: it checks the header and fingerprint, then decodes the complete body. */
 export function pooledReader<T = unknown>(schema: PooledSchema, options: PooledReaderOptions = {}): (bytes: Uint8Array) => T {
   const decode = pooledDecoder(schema.ir as IRNode, limitsOf(options));
-  const header = envelopeHeader(schema.fingerprint);
+  const header = headerOf(schema);
   return (bytes) => {
     checkHeader(bytes, header);
     return decode(bytes, header.length) as T;
@@ -65,7 +72,7 @@ export function pooledReader<T = unknown>(schema: PooledSchema, options: PooledR
 
 /** Compiles a writer of envelopes. */
 export function pooledWriter<T = unknown>(schema: PooledSchema, options: PooledWriterOptions = {}): PooledWriter<T> {
-  const encode = pooledEncoder(schema.ir as IRNode, limitsOf(options), options, envelopeHeader(schema.fingerprint));
+  const encode = pooledEncoder(schema.ir as IRNode, limitsOf(options), options, headerOf(schema));
   return {
     write: (value) => encode(value, (message) => message.slice()),
     writeInto: (value, alloc) => encode(value, (message) => {

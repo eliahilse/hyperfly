@@ -113,3 +113,15 @@ export function within(error: unknown, step: string): never {
   if (error instanceof Fault) error.path = step + error.path;
   throw error;
 }
+
+/**
+ * Whether a caught value is the engine's own report of a full call stack: a RangeError in V8 and JSC, an InternalError in
+ * SpiderMonkey. Only the text tells it from an error of the same class that a getter throws.
+ */
+export function isStackOverflow(error: unknown): boolean {
+  try {
+    return /^(Maximum call stack|too much recursion)/.test((error as Error).message);
+  } catch {
+    return false;
+  }
+}

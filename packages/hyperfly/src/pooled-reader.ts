@@ -1,7 +1,7 @@
 import { DecodeError } from "./errors.js";
 import type { IRNode } from "./ir.js";
 import type { Limits } from "./limits.js";
-import { compile, fail, Fault, layoutOf, resolver, utf8Size, within } from "./pooled-schema.js";
+import { compile, fail, Fault, isStackOverflow, layoutOf, resolver, utf8Size, within } from "./pooled-schema.js";
 
 type Struct = Record<string, unknown>;
 /** Reads one value at a depth. A union tells its variant the tag and its value, the first field of the object. */
@@ -232,8 +232,8 @@ export function pooledDecoder(ir: IRNode, limits: Limits): (bytes: Uint8Array, s
       return p < end || used < text.length ? fail("trailing") : value;
     } catch (e) {
       if (e instanceof Fault) throw new DecodeError(e.code, `$${e.path}: ${e.code}`);
-      // only a call stack too small for a raised maxDepth gives a RangeError here, and any body can ask for that
-      throw e instanceof RangeError ? new DecodeError("depth", "$: nesting exceeds the call stack") : e;
+      // any body can ask for more of the call stack than a raised maxDepth finds there
+      throw isStackOverflow(e) ? new DecodeError("depth", "$: depth") : e;
     } finally {
       // a decoder outlives its messages and must not keep the last one alive
       b = view = undefined!;
