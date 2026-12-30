@@ -289,7 +289,7 @@ impl<'t> Record<'t> {
     /// The field table, for a constant.
     pub fn table(&self) -> TokenStream {
         let (lib, parts, count) = (&self.target.lib, self.parts(), self.count());
-        quote!(&#lib::Table::new(&#lib::entries::<#count>(#parts), #parts))
+        quote!(&#lib::Table::new(const { &#lib::entries::<#count>(#parts) }, #parts))
     }
 
     fn travelling(&self) -> impl Iterator<Item = &Member> {
