@@ -126,17 +126,19 @@ export function pooledEncoder(
     if ((items += count) > limits.maxTotalItems) fail("limit");
     if (length === undefined) uvarint(count);
   };
-  const deeper = (depth: number): number => (depth < limits.maxDepth ? depth + 1 : fail("depth"));
+  /** The depth of a child, or zero where there may be none: that is an error once a child is reached, and not before. */
+  const below = (depth: number): number => (depth < limits.maxDepth ? depth + 1 : 0);
 
   const list = (write: Write, length?: number): Write => (x, depth) => {
     if (!Array.isArray(x)) fail("type");
     const count = x.length;
+    const child = below(depth);
     enter(count, length);
     let i = 0;
     try {
       for (; i < count; i++) {
         room(0);
-        write(x[i], deeper(depth));
+        write(x[i], child || fail("depth"));
       }
     } catch (e) {
       within(e, `[${i}]`);
@@ -146,12 +148,13 @@ export function pooledEncoder(
   const record = (write: Write): Write => (x, depth) => {
     if (typeOf(x) !== OBJECT) fail("type");
     const entries = Object.entries(x as Struct).filter((entry) => entry[1] !== undefined);
+    const child = below(depth);
     enter(entries.length);
     for (const [key, value] of entries) {
       room(0);
       try {
         string(key, 0);
-        write(value, deeper(depth));
+        write(value, child || fail("depth"));
       } catch (e) {
         within(e, `.${key}`);
       }
@@ -216,7 +219,7 @@ export function pooledEncoder(
       return (x, depth) => {
         const present = x !== null && !(lossy && isNonFinite(x));
         b[n++] = present ? 1 : 0;
-        if (present) value(x, deeper(depth));
+        if (present) value(x, below(depth) || fail("depth"));
       };
     },
     array: ({ element, length }) => list(write(element), length),
@@ -264,6 +267,7 @@ export function pooledEncoder(
       return (value, depth, tag) => {
         if (typeOf(value) !== OBJECT) fail("type");
         const x = value as Struct;
+        const child = below(depth);
         const prototype: unknown = Object.getPrototypeOf(x);
         const plain = prototype === null || (clean && prototype === Object.prototype);
         room(size);
@@ -304,7 +308,7 @@ export function pooledEncoder(
           if (values) values[f.index] = y;
           else if (y !== null || f.null < 0) {
             room(0);
-            f.run(y, deeper(depth));
+            f.run(y, child || fail("depth"));
           }
         }
         if (!values) return missing || !regular || !ordered ? fail("type") : undefined;
@@ -322,7 +326,7 @@ export function pooledEncoder(
               if (y === undefined || (y === null && f.null >= 0)) continue;
               name = f.name;
               room(0);
-              f.run(y, deeper(depth));
+              f.run(y, child || fail("depth"));
             }
           }
         } catch (e) {

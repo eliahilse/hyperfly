@@ -35,6 +35,17 @@ plus one byte per entry, and JSON-serialized grammar sizes. It excludes the full
 artifact overhead. The reported request break-even uses this estimate and the
 rounded average byte savings over unprofiled columnar Hyperfly.
 
+## Pooled plan
+
+`src/pooled.ts` compares `hyperfly/pooled` with JSON on nested data, in Bun and in Node
+(`bun run bench:pooled`): drawn pages whose records have about 60 optional fields with few of
+them present, the same pages under a schema that needs a third of the fields, and answers of
+under 200 bytes. JSON arms go from object to bytes and back, as between two parts of one program.
+Times are the best of many rounds with every codec warm.
+
+`JSON.stringify` is faster while a text stays within Latin-1, above all in Bun, so the pages
+come in both forms.
+
 ## Limits
 
 Timings are in-process on one machine, with fixed contender order. The reported

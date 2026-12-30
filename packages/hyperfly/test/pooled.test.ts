@@ -258,6 +258,18 @@ describe("pooled errors", () => {
     expect(() => pooledReader(schema, { limits: { maxDepth: 0 } })(bytes)).toThrow(failure("depth"));
     expect(() => pooledWriter(schema, { limits: { maxDepth: 0 } }).write(["ab"])).toThrow(failure("depth"));
   });
+
+  test("a body deeper than the call stack is depth, however high maxDepth is", () => {
+    const depth = 3_000_000;
+    const body = new Uint8Array(19 + depth * 2 + 5);
+    const schema = schemaOf({ kind: "json" });
+    body.set(Uint8Array.from(`686601${schema.fingerprint}`.match(/../g)!, (byte) => parseInt(byte, 16)));
+    // arrays of one array, down to a null
+    for (let i = 0; i < depth; i++) body.set([6, 1], 19 + i * 2);
+    const read = pooledReader(schema, { limits: { maxDepth: Number.MAX_SAFE_INTEGER } });
+    expect(() => read(body)).toThrow(failure("depth"));
+    expect(read(pooledWriter(schema).write([[null]]))).toEqual([[null]]);
+  });
 });
 
 describe("pooled writer options", () => {

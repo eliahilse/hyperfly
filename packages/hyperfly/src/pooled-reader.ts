@@ -102,19 +102,22 @@ export function pooledDecoder(ir: IRNode, limits: Limits): (bytes: Uint8Array, s
   /** Checks a count of elements or entries, each at least one byte. */
   const enter = (count: number): number =>
     count > limits.maxItems || count > end - p || (items += count) > limits.maxTotalItems ? fail("limit") : count;
-  const deeper = (depth: number): number => (depth < limits.maxDepth ? depth + 1 : fail("depth"));
+  /** The depth of a child, or zero where there may be none: that is an error once a child is reached, and not before. */
+  const below = (depth: number): number => (depth < limits.maxDepth ? depth + 1 : 0);
 
   const list = (read: Read, length?: number): Read => (depth) => {
+    const child = below(depth);
     const out = new Array<unknown>(enter(length ?? uvarint()));
     let i = 0;
     try {
-      for (; i < out.length; i++) out[i] = read(deeper(depth));
+      for (; i < out.length; i++) out[i] = read(child || fail("depth"));
     } catch (e) {
       within(e, `[${i}]`);
     }
     return out;
   };
   const record = (read: Read): Read => (depth) => {
+    const child = below(depth);
     const out: Struct = {};
     for (let left = enter(uvarint()); left > 0; left--) {
       const key = string();
@@ -122,7 +125,7 @@ export function pooledDecoder(ir: IRNode, limits: Limits): (bytes: Uint8Array, s
       // an assignment to __proto__ would set the prototype, one to an own property never does
       if (key === "__proto__") Object.defineProperty(out, key, { configurable: true, enumerable: true, writable: true });
       try {
-        out[key] = read(deeper(depth));
+        out[key] = read(child || fail("depth"));
       } catch (e) {
         within(e, `.${key}`);
       }
@@ -151,7 +154,7 @@ export function pooledDecoder(ir: IRNode, limits: Limits): (bytes: Uint8Array, s
     enum: ({ members }) => () => pick(members),
     nullable: ({ inner }) => {
       const value = read(inner);
-      return (depth) => (flag() ? value(deeper(depth)) : null);
+      return (depth) => (flag() ? value(below(depth) || fail("depth")) : null);
     },
     array: ({ element, length }) => list(read(element), length),
     map: ({ value }) => record(read(value)),
@@ -178,6 +181,7 @@ export function pooledDecoder(ir: IRNode, limits: Limits): (bytes: Uint8Array, s
         return bits & 7 && b[p - 1]! >> (bits & 7) ? fail("bitmap") : at;
       };
       return (depth, tag, variant) => {
+        const child = below(depth);
         const presentAt = bitmap(present);
         const nullAt = bitmap(nulls);
         const out = new Plain();
@@ -188,10 +192,10 @@ export function pooledDecoder(ir: IRNode, limits: Limits): (bytes: Uint8Array, s
             const bits = present ? b[presentAt + i]! : 0;
             for (const f of visit(i, bits)) {
               name = f.name;
-              if (f.null < 0) out[name] = f.run(deeper(depth));
+              if (f.null < 0) out[name] = f.run(child || fail("depth"));
               else {
                 const isNull = (b[nullAt + (f.null >> 3)]! >> (f.null & 7)) & 1;
-                if (f.present < 0 || (bits >> (f.present & 7)) & 1) out[name] = isNull ? null : f.run(deeper(depth));
+                if (f.present < 0 || (bits >> (f.present & 7)) & 1) out[name] = isNull ? null : f.run(child || fail("depth"));
                 else if (isNull) fail("bitmap");
               }
             }
@@ -226,7 +230,9 @@ export function pooledDecoder(ir: IRNode, limits: Limits): (bytes: Uint8Array, s
       const value = root(0);
       return p < end || used < text.length ? fail("trailing") : value;
     } catch (e) {
-      throw e instanceof Fault ? new DecodeError(e.code, `$${e.path}: ${e.code}`) : e;
+      if (e instanceof Fault) throw new DecodeError(e.code, `$${e.path}: ${e.code}`);
+      // only a call stack too small for a raised maxDepth gives a RangeError here, and any body can ask for that
+      throw e instanceof RangeError ? new DecodeError("depth", "$: nesting exceeds the call stack") : e;
     } finally {
       // a decoder outlives its messages and must not keep the last one alive
       b = view = undefined!;

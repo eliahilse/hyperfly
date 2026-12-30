@@ -5,6 +5,7 @@
   "private": true,
   "scripts": {
     "bench": "bun src/run.ts",
+    "bench:pooled": "bun src/pooled.ts && node src/pooled.ts",
     "check-types": "tsc --noEmit",
     "lint": "eslint --max-warnings 0"
   },
