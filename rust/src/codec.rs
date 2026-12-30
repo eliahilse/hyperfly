@@ -424,18 +424,21 @@ impl CompileOptions {
     }
 
     /// Sets the body layout.
+    #[inline(always)]
     pub fn with_plan(mut self, plan: Plan) -> Self {
         self.plan = plan;
         self
     }
 
     /// Sets the encoding and decoding bounds.
+    #[inline(always)]
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
     }
 
     /// Enables or disables packed string columns.
+    #[inline(always)]
     pub fn with_pack(mut self, pack: bool) -> Self {
         self.pack = pack;
         self
@@ -509,32 +512,42 @@ impl Codec {
     /// assert_eq!(codec.decode(&bytes)?, value);
     /// # Ok::<(), hyperfly_core::Error>(())
     /// ```
-    #[inline]
+    #[inline(always)]
     pub fn compile(ir: Node, options: CompileOptions) -> Result<Codec> {
-        if let Err(e) = check_artifact_nesting(&ir, options.profile.as_ref()) {
-            dismantle(ir);
-            return Err(e);
-        }
-        // Select the body functions here so a constant pooled plan can
-        // discard the entire row and columnar implementation at link time.
+        // Keep this dispatch in the caller so a constant pooled plan can
+        // discard all row and columnar body functions without LTO.
         if options.plan == Plan::Pooled {
-            if options.profile.is_some() {
-                return err(ErrorCode::Ir, "profiles apply to the columnar plan only");
-            }
-            let definitions = crate::ir::validate_pooled(&ir)?;
-            Ok(Self::new(
-                ir,
-                options,
-                definitions,
-                pooled::encode,
-                pooled::decode,
-            ))
+            Self::compile_pooled(ir, options)
         } else {
             Self::compile_table(ir, options)
         }
     }
 
+    fn bounded(ir: Node, profile: Option<&Profile>) -> Result<Node> {
+        if let Err(e) = check_artifact_nesting(&ir, profile) {
+            dismantle(ir);
+            return Err(e);
+        }
+        Ok(ir)
+    }
+
+    fn compile_pooled(ir: Node, options: CompileOptions) -> Result<Codec> {
+        let ir = Self::bounded(ir, options.profile.as_ref())?;
+        if options.profile.is_some() {
+            return err(ErrorCode::Ir, "profiles apply to the columnar plan only");
+        }
+        let definitions = crate::ir::validate_pooled(&ir)?;
+        Ok(Self::new(
+            ir,
+            options,
+            definitions,
+            pooled::encode,
+            pooled::decode,
+        ))
+    }
+
     fn compile_table(ir: Node, options: CompileOptions) -> Result<Codec> {
+        let ir = Self::bounded(ir, options.profile.as_ref())?;
         let plan = options.plan;
         validate(&ir, "$")?;
         if plan == Plan::Columnar {
