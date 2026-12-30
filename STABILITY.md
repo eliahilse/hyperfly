@@ -1,7 +1,8 @@
 # Stability and versioning
 
 Each package follows Semantic Versioning independently: `hyperfly` on npm,
-`hyperfly` on PyPI and `hyperfly-core` on crates.io. They release from one
+`hyperfly` on PyPI and `hyperfly-core` on crates.io, where `hyperfly-derive`
+always carries the version of `hyperfly-core`. They release from one
 repository through Changesets. Their versions do not have to match.
 
 ## Public API

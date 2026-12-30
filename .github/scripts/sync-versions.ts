@@ -50,6 +50,13 @@ export function setLockVersion(source: string, name: string, version: string): s
   return source.replace(pattern, `$1${version}$2`)
 }
 
+/** the exact version a Cargo.toml requires of a sibling crate, replaced */
+export function setExactDependency(source: string, name: string, version: string): string {
+  const pattern = new RegExp(`^(${name}\\s*=\\s*\\{[^}\\n]*\\bversion\\s*=\\s*"=)[^"]+(")`, "m")
+  if (!pattern.test(source)) throw new Error(`no exact version of ${name}`)
+  return source.replace(pattern, `$1${version}$2`)
+}
+
 type Target = { file: string; update: (source: string, version: string) => string }
 
 const targets: { manifest: string; files: Target[] }[] = [
@@ -60,8 +67,9 @@ const targets: { manifest: string; files: Target[] }[] = [
   {
     manifest: "rust/package.json",
     files: [
-      { file: "rust/Cargo.toml", update: (source, version) => setTomlVersion(source, "package", version) },
-      { file: "rust/Cargo.lock", update: (source, version) => setLockVersion(source, "hyperfly-core", version) },
+      { file: "rust/Cargo.toml", update: (source, version) => setExactDependency(setTomlVersion(source, "package", version), "hyperfly-derive", version) },
+      { file: "rust/derive/Cargo.toml", update: (source, version) => setTomlVersion(source, "package", version) },
+      { file: "rust/Cargo.lock", update: (source, version) => setLockVersion(setLockVersion(source, "hyperfly-core", version), "hyperfly-derive", version) },
     ],
   },
 ]

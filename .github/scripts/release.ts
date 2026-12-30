@@ -4,8 +4,8 @@
 //   pypi-preflight   python/ when its sdist or wheel is not on PyPI: build both into python/dist, twine check
 //   pypi-tag         before the PyPI upload: tag this commit, since PyPI records no commit to tag later
 //   pypi-release     after the PyPI upload: confirm both files are visible, then create the GitHub release
-//   crates-preflight rust/ when its version is not on crates.io: cargo publish --dry-run
-//   crates-publish   the same crate: cargo publish, then tag and create a GitHub release
+//   crates-preflight the crates of rust/ whose version is not on crates.io: cargo publish --dry-run
+//   crates-publish   the same crates, dependencies first: cargo publish, then tag and create a GitHub release
 //   changesets       whether .changeset holds a changeset that releases something (empty ones release nothing)
 // Steps write their results to $GITHUB_OUTPUT. A version is pending while it is unpublished, untagged or without its
 // GitHub release, so a rerun finishes what an earlier run left. Tags go on the commit the registry says the version
@@ -331,15 +331,37 @@ const RUST_MANIFEST = "rust/Cargo.toml"
 
 type Crate = { name: string; version: string; published: boolean }
 
-async function rustCrate(): Promise<Crate> {
-  const metadata = JSON.parse(await $`cargo metadata --manifest-path ${RUST_MANIFEST} --no-deps --format-version 1 --locked`.quiet().text())
+type Metadata = { packages: { name: string; version: string; publish: string[] | null; dependencies: { name: string; path?: string }[] }[] }
+
+/** the publishable crates of a workspace, each after the workspace crates it depends on */
+export function publishOrder(metadata: Metadata): { name: string; version: string }[] {
   // publish = false shows as an empty list; null means any registry
-  const crates = metadata.packages.filter((pkg: { publish: string[] | null }) => pkg.publish === null || pkg.publish.includes("crates-io"))
-  if (crates.length !== 1) throw new Error(`${RUST_MANIFEST}: expected one publishable crate, found ${crates.length}`)
-  const { name, version } = crates[0]
+  const crates = metadata.packages.filter(pkg => pkg.publish === null || pkg.publish.includes("crates-io"))
+  const ordered: typeof crates = []
+  const visit = (crate: (typeof crates)[number], path: string[]) => {
+    if (ordered.includes(crate)) return
+    if (path.includes(crate.name)) throw new Error(`crates depend on each other: ${[...path, crate.name].join(" -> ")}`)
+    for (const dependency of crate.dependencies) {
+      const local = dependency.path === undefined ? undefined : crates.find(other => other.name === dependency.name)
+      if (local) visit(local, [...path, crate.name])
+    }
+    ordered.push(crate)
+  }
+  for (const crate of crates) visit(crate, [])
+  return ordered.map(({ name, version }) => ({ name, version }))
+}
+
+async function rustCrates(): Promise<Crate[]> {
+  const metadata = JSON.parse(await $`cargo metadata --manifest-path ${RUST_MANIFEST} --no-deps --format-version 1 --locked`.quiet().text())
+  const crates = publishOrder(metadata)
+  if (!crates.length) throw new Error(`${RUST_MANIFEST}: no publishable crate`)
   const manifest = await Bun.file(join(root, "rust/package.json")).json()
-  if (manifest.version !== version) throw new Error(`${RUST_MANIFEST} is at ${version}, rust/package.json at ${manifest.version}: run bun .github/scripts/sync-versions.ts`)
-  return { name, version, published: await exists(`crates.io ${name}`, `https://crates.io/api/v1/crates/${name}/${version}`) }
+  const states: Crate[] = []
+  for (const { name, version } of crates) {
+    if (manifest.version !== version) throw new Error(`${name} is at ${version}, rust/package.json at ${manifest.version}: run bun .github/scripts/sync-versions.ts`)
+    states.push({ name, version, published: await exists(`crates.io ${name}`, `https://crates.io/api/v1/crates/${name}/${version}`) })
+  }
+  return states
 }
 
 /** the commit cargo recorded in the published .crate */
@@ -355,35 +377,40 @@ async function crateCommit(crate: Crate, tag: string) {
 }
 
 async function cratesPreflight() {
-  const crate = await rustCrate()
-  const tag = `${crate.name}@${crate.version}`
-  const pending = !crate.published || (await unfinished(tag))
-  if (pending && !crate.published) {
-    await $`cargo publish --dry-run --locked --manifest-path ${RUST_MANIFEST}`
-    await summary(`- crates: ${tag} ready`)
-  } else if (pending) {
-    await summary(`- crates: ${tag} is published but its tag or GitHub release is missing`)
-  } else {
-    await summary("- crates: nothing to publish")
+  const crates = await rustCrates()
+  const missing = crates.filter(crate => !crate.published)
+  // together, so a crate resolves against the unpublished version of its sibling
+  if (missing.length) await $`cargo publish --dry-run --locked --manifest-path ${RUST_MANIFEST} ${missing.flatMap(crate => ["-p", crate.name])}`
+  let pending = missing.length
+  for (const crate of crates) {
+    const tag = `${crate.name}@${crate.version}`
+    if (!crate.published) await summary(`- crates: ${tag} ready`)
+    else if (await unfinished(tag)) {
+      pending++
+      await summary(`- crates: ${tag} is published but its tag or GitHub release is missing`)
+    }
   }
-  await output("crates", pending ? "1" : "0")
-  await output("upload", crate.published ? "false" : "true")
+  if (!pending) await summary("- crates: nothing to publish")
+  await output("crates", String(pending))
+  await output("upload", missing.length ? "true" : "false")
 }
 
 async function cratesPublish() {
-  const crate = await rustCrate()
-  const tag = `${crate.name}@${crate.version}`
-  if (crate.published && !(await unfinished(tag))) return summary("- crates: nothing to publish")
   const commit = await head()
-  let ours = false
-  if (!crate.published) {
-    if (!Bun.env.CARGO_REGISTRY_TOKEN) throw new Error("CARGO_REGISTRY_TOKEN is unset")
-    // cargo waits until the version is available on the index before it returns
-    await $`cargo publish --locked --manifest-path ${RUST_MANIFEST}`
-    ours = true
-    await summary(`- crates: published ${tag}`)
+  let pending = 0
+  for (const crate of await rustCrates()) {
+    const tag = `${crate.name}@${crate.version}`
+    if (crate.published && !(await unfinished(tag))) continue
+    pending++
+    if (!crate.published) {
+      if (!Bun.env.CARGO_REGISTRY_TOKEN) throw new Error("CARGO_REGISTRY_TOKEN is unset")
+      // cargo waits until the version is available on the index before it returns, so the next crate can depend on it
+      await $`cargo publish --locked --manifest-path ${RUST_MANIFEST} -p ${crate.name}`
+      await summary(`- crates: published ${tag}`)
+    }
+    await tagAndRelease(tag, async () => (crate.published ? crateCommit(crate, tag) : commit), crate.version, await notes("rust", crate.version, tag))
   }
-  await tagAndRelease(tag, async () => (ours ? commit : crateCommit(crate, tag)), crate.version, await notes("rust", crate.version, tag))
+  if (!pending) await summary("- crates: nothing to publish")
 }
 
 async function changesets() {

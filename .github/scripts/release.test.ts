@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { changelogSection, distTag, needsRelease, publishedCommit, pythonDists, releaseFlags, repositoryMatches, vcsInfoCommit, withGitHead } from "./release"
+import { changelogSection, distTag, needsRelease, publishedCommit, pythonDists, releaseFlags, repositoryMatches, vcsInfoCommit, withGitHead, publishOrder } from "./release"
 
 const sha = "0123456789abcdef0123456789abcdef01234567"
 
@@ -62,5 +62,19 @@ describe("changelogSection", () => {
   test("returns undefined for a missing or empty section", () => {
     expect(changelogSection(changelog, "1.0.0")).toBeUndefined()
     expect(changelogSection("## 1.0.0\n\n## 0.9.0\n- x\n", "1.0.0")).toBeUndefined()
+  })
+})
+
+describe("publishOrder", () => {
+  const crate = (name: string, dependencies: { name: string; path?: string }[] = [], publish: string[] | null = null) => ({ name, version: "1.0.0", publish, dependencies })
+  const names = (packages: ReturnType<typeof crate>[]) => publishOrder({ packages }).map(({ name }) => name)
+  test("puts a crate after the workspace crates it depends on", () => {
+    expect(names([crate("core", [{ name: "sha2" }, { name: "derive", path: "/r/derive" }]), crate("derive")])).toEqual(["derive", "core"])
+  })
+  test("ignores registry crates of the same name and unpublished members", () => {
+    expect(names([crate("core", [{ name: "derive" }, { name: "tools", path: "/r/tools" }]), crate("derive"), crate("tools", [], [])])).toEqual(["core", "derive"])
+  })
+  test("refuses a cycle", () => {
+    expect(() => names([crate("a", [{ name: "b", path: "/b" }]), crate("b", [{ name: "a", path: "/a" }])])).toThrow("a -> b -> a")
   })
 })
