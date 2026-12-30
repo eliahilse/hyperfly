@@ -167,6 +167,36 @@ describe("pooled values of a host", () => {
     }
   });
 
+  test("a proxy that is revoked or throws when asked for its type is type at every node", () => {
+    const trap = () => { throw new Error("trap"); };
+    const revoked = (target: object): unknown => {
+      const { proxy, revoke } = Proxy.revocable(target, {});
+      revoke();
+      return proxy;
+    };
+    const one = struct(field("x", F, optional));
+    const nodes: IRNode[] = [
+      one, F, S, { kind: "bytes" }, { kind: "json" }, { kind: "map", value: F }, { kind: "array", element: F }, { kind: "enum", members: ["a"] },
+      { kind: "union", tag: "k", variants: [{ name: "a", type: one }] }, { kind: "oneOf", variants: [one, { kind: "array", element: F }] },
+    ];
+    for (const node of nodes) {
+      const writer = writerOf(node);
+      const field = writerOf(struct({ name: "f", type: node }));
+      for (const make of [() => revoked({}), () => revoked([]), () => new Proxy({ x: 1 }, { get: trap })]) {
+        expect(() => writer.write(make())).toThrow(failure("type", "$:"));
+        expect(() => field.write({ f: make() })).toThrow(failure("type", "$.f:"));
+      }
+    }
+    expect(() => writerOf(one).write(new Proxy({ x: 1 }, { getPrototypeOf: trap }))).toThrow(failure("type"));
+    expect(trip(one, new Proxy({ x: 1 }, {}))).toEqual({ x: 1 });
+  });
+
+  test("an array is no struct, whatever tag it claims", () => {
+    const array = Object.assign([1], { x: 1, [Symbol.toStringTag]: "Object" });
+    expect(() => writerOf(point).write(array)).toThrow(failure("type"));
+    expect(trip({ kind: "array", element: F }, array)).toEqual([1]);
+  });
+
   test("an undefined entry of a map or JSON object is absent, an undefined element is not", () => {
     expect(Object.keys(trip({ kind: "map", value: F }, { a: undefined, b: 1 }) as object)).toEqual(["b"]);
     expect(Object.keys(trip({ kind: "json" }, { a: undefined, b: 1 }) as object)).toEqual(["b"]);
@@ -240,8 +270,26 @@ describe("pooled errors", () => {
 
   test("an error of a getter is not replaced", () => {
     const error = new RangeError("mine");
-    expect(() => writerOf(S).write).not.toThrow();
-    expect(() => writerOf(struct(field("x", F))).write({ get x() { throw error; } })).toThrow(error);
+    const writer = writerOf(struct(field("x", F)));
+    let caught: unknown;
+    try {
+      writer.write({ get x() { throw error; } });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBe(error);
+    expect(writer.write({ x: 1 })).toEqual(writerOf(struct(field("x", F))).write({ x: 1 }));
+  });
+
+  test("a fingerprint that is not 32 hex characters fails when a reader or writer is built", () => {
+    const { ir, fingerprint } = schemaOf(S);
+    for (const wrong of ["z".repeat(32), "", fingerprint.slice(1), `${fingerprint}0`, `${fingerprint}\n`, ` ${fingerprint.slice(1)}`, undefined as unknown as string]) {
+      expect(() => pooledReader({ ir, fingerprint: wrong })).toThrow(failure("fingerprint"));
+      expect(() => pooledWriter({ ir, fingerprint: wrong })).toThrow(failure("fingerprint"));
+    }
+    // either case, as loadArtifact takes it
+    const upper = { ir, fingerprint: fingerprint.toUpperCase() };
+    expect(pooledReader(upper)(pooledWriter({ ir, fingerprint }).write("a"))).toBe("a");
   });
 
   test("limits are checked, and hold in both directions", () => {
@@ -323,6 +371,23 @@ describe("pooled buffers", () => {
     expect([...memory.subarray(10, 10 + written)]).toEqual([...expected]);
     expect([memory[9], memory[10 + written]]).toEqual([255, 255]);
     expect(() => writer.writeInto(1, () => { throw new Error("not reached"); })).toThrow(failure("type"));
+  });
+
+  test("writeInto fills a WebAssembly memory that grows to make room", () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const writer = writerOf(S);
+    const read = pooledReader(schemaOf(S));
+    for (const value of ["first", "x".repeat(100_000), "last"]) {
+      const before = memory.buffer;
+      let ptr = 0;
+      const size = writer.writeInto(value, (size) => {
+        // every message gets new pages, so the buffer from before is detached
+        ptr = memory.grow(Math.ceil(size / 65_536)) * 65_536;
+        return new Uint8Array(memory.buffer, ptr, size);
+      });
+      expect(before.byteLength).toBe(0);
+      expect(read(new Uint8Array(memory.buffer, ptr, size))).toBe(value);
+    }
   });
 
   test("messages pass through memory that threads share", () => {
