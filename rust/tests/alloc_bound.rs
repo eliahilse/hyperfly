@@ -75,6 +75,7 @@ fn string_row(s: String) -> Value {
     Value::Array(vec![Value::Object(vec![("s".into(), Value::Str(s))])])
 }
 
+#[cfg(feature = "deflate")]
 #[test]
 fn packed_inflate_bounds_allocation_and_preserves_validation() {
     let _guard = ALLOCATION_TEST.lock().unwrap();
@@ -204,4 +205,37 @@ fn grammar_budget_fails_before_rendering() {
     let peak = PEAK.load(Ordering::SeqCst).saturating_sub(baseline);
     assert_eq!(result.unwrap_err().code(), ErrorCode::Limit);
     assert!(peak < 512 * 1024, "decode allocated {peak} bytes");
+}
+
+#[cfg(not(feature = "deflate"))]
+#[test]
+fn packing_requested_without_deflate() {
+    let _guard = ALLOCATION_TEST.lock().unwrap();
+    let ir = Node::Array {
+        element: Box::new(Node::Struct(vec![Field {
+            name: "s".into(),
+            ty: Node::Str,
+            optional: false,
+            nullable: false,
+        }])),
+        length: None,
+    };
+    let codec = Codec::compile(
+        ir,
+        CompileOptions::new()
+            .with_plan(Plan::Columnar)
+            .with_pack(true),
+    )
+    .unwrap();
+    let encoded = codec.encode_body(&string_row("x".repeat(4096))).unwrap();
+    assert_eq!(encoded[1], 0);
+    for (length, code) in [(1, ErrorCode::Unsupported), (1 << 26, ErrorCode::Limit)] {
+        assert_eq!(
+            codec
+                .decode_body(&packed_body(length, &[]))
+                .unwrap_err()
+                .code(),
+            code
+        );
+    }
 }

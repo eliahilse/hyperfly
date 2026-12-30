@@ -395,7 +395,7 @@ pub struct CompileOptions {
     /// Bounds for encoding and decoding; default [`Limits::default`].
     pub limits: Limits,
     /// Enables DEFLATE string-column candidates and acceptance of packed input,
-    /// independently of profile modes; default true. False rejects packed input with
+    /// when built with the default `deflate` feature. Defaults to true. False rejects packed input with
     /// [`ErrorCode::Unsupported`]. Packing does not change the fingerprint.
     pub pack: bool,
     /// Decode-critical profile; default `None`. Profiles apply only to
@@ -2656,7 +2656,7 @@ fn enc_string_column(
     path: &str,
     limits: &Limits,
     budget: &mut Budget,
-    pack: bool,
+    _pack: bool,
     codes_index: Option<&HashMap<String, u64>>,
     grammar: Option<&[GrammarToken]>,
     derivation: Option<&Derivation>,
@@ -2704,7 +2704,8 @@ fn enc_string_column(
         candidates.push((0x01, payload));
     }
 
-    if pack {
+    #[cfg(feature = "deflate")]
+    if _pack {
         let total = values.iter().try_fold(0u64, |sum, value| {
             let len = u64::try_from(value.len()).map_err(|_| {
                 Error::new(
@@ -2824,6 +2825,7 @@ fn enc_string_column(
 
 /// Inflate a raw-DEFLATE blob, requiring it to consume the entire input and produce
 /// exactly `expected` bytes — rejects truncation, over-long output, and trailing bytes.
+#[cfg(feature = "deflate")]
 fn inflate_exact(blob: &[u8], expected: usize) -> std::result::Result<Vec<u8>, ()> {
     use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
     use miniz_oxide::inflate::TINFLStatus;
@@ -2945,7 +2947,7 @@ fn dec_string_column(
     ordinal_base: usize,
     path: &str,
     limits: &Limits,
-    pack: bool,
+    _pack: bool,
     dict: Option<&[String]>,
     grammar: Option<&[GrammarToken]>,
     derivation: Option<&Derivation>,
@@ -3218,12 +3220,24 @@ fn dec_string_column(
         })?);
     }
     r.charge_bytes(total, path)?;
-    if !pack {
-        return err(
-            ErrorCode::Unsupported,
-            format!("{path}: packed string column requires an inflate hook"),
-        );
+    #[cfg(feature = "deflate")]
+    if _pack {
+        return decode_packed(r, limits, path, total, lengths);
     }
+    err(
+        ErrorCode::Unsupported,
+        format!("{path}: packed string column requires an inflate hook"),
+    )
+}
+
+#[cfg(feature = "deflate")]
+fn decode_packed(
+    r: &mut Reader,
+    limits: &Limits,
+    path: &str,
+    total: u64,
+    mut lengths: Vec<usize>,
+) -> Result<StrColumn> {
     let blob_len = read_uleb(r)?;
     if blob_len > limits.max_byte_length {
         return err(

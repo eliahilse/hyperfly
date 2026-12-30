@@ -264,7 +264,12 @@ fn run_invalid_decode(file: &Json, plan: Plan) {
             .code()
             .as_str()
             .to_owned();
-        assert_eq!(errcode, v["error"].as_str().unwrap(), "{name}");
+        let expected = v["error"].as_str().unwrap();
+        if !cfg!(feature = "deflate") && expected == "packed" {
+            assert_eq!(errcode, "unsupported", "{name}");
+        } else {
+            assert_eq!(errcode, expected, "{name}");
+        }
     }
 }
 
@@ -301,11 +306,25 @@ fn columnar_vectors() {
     run_invalid_encode(&file, Plan::Columnar);
     for v in file["packedDecode"].as_array().unwrap() {
         let codec = compile(&v["ir"], Plan::Columnar);
+        if !cfg!(feature = "deflate") {
+            assert_unsupported(&codec, v);
+            continue;
+        }
         let decoded = codec
             .decode_body(&from_hex(v["hex"].as_str().unwrap()))
             .unwrap();
         assert!(deep_eq(&decoded, &value_of(&v["value"])), "{}", v["name"]);
     }
+}
+
+fn assert_unsupported(codec: &Codec, vector: &Json) {
+    let body = from_hex(vector["hex"].as_str().unwrap());
+    assert_eq!(
+        codec.decode_body(&body).unwrap_err().code(),
+        ErrorCode::Unsupported,
+        "{}",
+        vector["name"]
+    );
 }
 
 fn limits_codec(vector: &Json) -> Codec {
@@ -371,6 +390,14 @@ fn run_limit_vectors(file: &Json) {
         for vector in vectors.as_array().unwrap() {
             let name = vector["name"].as_str().unwrap();
             let codec = limits_codec(vector);
+            // Without inflate, the decoder stops before the blob length.
+            if !cfg!(feature = "deflate")
+                && (section == "packedDecode"
+                    || name == "packed-blob-length-over-max-byte-length-before-read")
+            {
+                assert_unsupported(&codec, vector);
+                continue;
+            }
             match section {
                 "valid" => {
                     let value = value_of(&vector["value"]);
@@ -517,6 +544,13 @@ fn packed_string_column_before_truncated_int_column() {
     assert_eq!(body[1], 0x02);
     body.extend_from_slice(&[0x00, 0x02, 0x04]);
     let value = value_of(&serde_json::json!([{"s": "hi", "n": 1}, {"s": "yo", "n": 2}]));
+    if !cfg!(feature = "deflate") {
+        assert_eq!(
+            codec.decode_body(&body).unwrap_err().code(),
+            ErrorCode::Unsupported
+        );
+        return;
+    }
     assert!(deep_eq(&codec.decode_body(&body).unwrap(), &value));
     *body.last_mut().unwrap() = 0x80;
     assert_eq!(
@@ -530,6 +564,15 @@ fn packed_string_column_validates_each_utf8_slice() {
     let file = load("columnar.json");
     let codec = compile(&file["packedDecode"][0]["ir"], Plan::Columnar);
     let valid = from_hex("0202000207010200fdffc3a9");
+    if !cfg!(feature = "deflate") {
+        for body in [valid, from_hex("0202010107010200fdffc3a9")] {
+            assert_eq!(
+                codec.decode_body(&body).unwrap_err().code(),
+                ErrorCode::Unsupported
+            );
+        }
+        return;
+    }
     let value = value_of(&serde_json::json!([{"s": ""}, {"s": "é"}]));
     assert!(deep_eq(&codec.decode_body(&valid).unwrap(), &value));
     let invalid = from_hex("0202010107010200fdffc3a9");
