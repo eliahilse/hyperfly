@@ -1,6 +1,6 @@
 //! `#[derive(Typed)]` on an enum.
 
-use crate::attrs::{Attrs, Rule};
+use crate::attrs::{Attrs, Place, Rule};
 use crate::record::{check_name, Access, Record};
 use crate::Target;
 use proc_macro2::{Literal, TokenStream};
@@ -36,6 +36,16 @@ const VARIANT: usize = 1 << 16;
 
 pub fn expand(target: &Target, data: DataEnum) -> Result<TokenStream> {
     let attrs = &target.attrs;
+    attrs.check_place(Place::Enum, &format!("the enum `{}`", target.ident))?;
+    if let (Some(tag), true) = (&attrs.tag, attrs.untagged) {
+        return Err(Error::new_spanned(
+            tag,
+            format!(
+                "serde attributes `tag` and `untagged` on the enum `{}` exclude each other",
+                target.ident
+            ),
+        ));
+    }
     let mut variants = Vec::new();
     let mut skipped = Vec::new();
     for variant in &data.variants {
@@ -45,13 +55,19 @@ pub fn expand(target: &Target, data: DataEnum) -> Result<TokenStream> {
             skipped.push(ident);
             continue;
         }
-        own.check(&format!("variant `{ident}`"))?;
+        let item = format!("variant `{ident}`");
+        own.check(&item)?;
         if own.untagged {
             return Err(Error::new_spanned(
                 variant,
                 "hyperfly has no enum with only some variants tagged",
             ));
         }
+        let place = match variant.fields {
+            Fields::Named(_) => Place::Record,
+            _ => Place::Variant,
+        };
+        own.check_place(place, &item)?;
         let plain = ident.unraw().to_string();
         let name = match (&own.rename, attrs.rename_all) {
             (Some(name), _) => name.clone(),

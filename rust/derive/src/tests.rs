@@ -123,6 +123,65 @@ fn enums_need_a_form_the_schema_has() {
 }
 
 #[test]
+fn an_attribute_without_a_meaning_is_refused_by_name() {
+    let on = |attribute: &str, item: &str| {
+        let key = attribute
+            .trim_start_matches("serde(")
+            .trim_start_matches("hyperfly(");
+        let key: String = key
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let message = refused(&item.replace("@", &format!("#[{attribute}]")));
+        assert!(message.contains(&format!("`{key}`")), "{message}");
+    };
+    let data = r#"@ #[serde(tag = "kind")] enum E { A(X), B { x: u8 } }"#;
+    for attribute in [
+        "serde(untagged)",
+        "serde(transparent)",
+        "serde(default)",
+        r#"serde(default = "path")"#,
+        "serde(flatten)",
+        "hyperfly(only(x))",
+        r#"hyperfly(blank = "path")"#,
+        "hyperfly(skip)",
+    ] {
+        on(attribute, data);
+    }
+    let message = refused(&data.replace('@', "#[serde(untagged)]"));
+    assert!(
+        message.contains("`tag` and `untagged` on the enum `E`"),
+        "{message}"
+    );
+    let message = refused(&data.replace('@', "#[serde(default)]"));
+    assert!(message.contains("on the enum `E`"), "{message}");
+    for attribute in [
+        "serde(untagged)",
+        r#"serde(rename_all_fields = "camelCase")"#,
+        r#"hyperfly(blank = "path")"#,
+        "hyperfly(null_if_not_finite)",
+    ] {
+        on(attribute, "@ struct S { a: u8 }");
+    }
+    on("serde(default)", "@ struct S(u8);");
+    on(
+        "hyperfly(only(a))",
+        "@ #[serde(transparent)] struct S { a: u8 }",
+    );
+    for attribute in ["serde(tag = \"t\")", "serde(untagged)", "hyperfly(only(a))"] {
+        on(attribute, "struct S { @ a: u8 }");
+        on(attribute, "struct S(@ u8);");
+    }
+    let variant = r#"#[serde(tag = "kind")] enum E { @ A(X), B }"#;
+    for attribute in ["serde(default)", "hyperfly(only(x))", "hyperfly(skip)"] {
+        on(attribute, variant);
+    }
+    // A type that travels as another one keeps the form it has in JSON to itself.
+    accepted(r#"#[serde(tag = "t", from = "X", into = "X")] enum E { A(X) }"#);
+    accepted(r#"#[serde(default)] #[hyperfly(via = "X", blank = "path")] struct S { a: u8 }"#);
+}
+
+#[test]
 fn structs_need_named_fields() {
     assert!(refused("struct S;").contains("without fields"));
     assert!(refused("struct S(u8, u8);").contains("several unnamed fields"));

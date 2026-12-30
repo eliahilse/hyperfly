@@ -22,6 +22,96 @@ pub struct Refusal {
     pub reason: &'static str,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Family {
+    Serde,
+    Hyperfly,
+}
+
+/// Where attributes stand, with those that mean something there.
+#[derive(Clone, Copy)]
+pub enum Place {
+    /// A struct with named fields.
+    Struct,
+    /// A struct that is its only field.
+    Wrapper,
+    Enum,
+    /// A type that travels as another one: its own form does not matter.
+    Converted,
+    /// A variant with named fields.
+    Record,
+    /// Any other variant.
+    Variant,
+    Field,
+}
+
+impl Place {
+    /// The attributes of serde and those of hyperfly.
+    fn allowed(self) -> (&'static [&'static str], &'static [&'static str]) {
+        const BOTH: &[&str] = &["bound", "crate", "ignore_serde"];
+        match self {
+            Place::Struct => (
+                &[
+                    "rename",
+                    "rename_all",
+                    "default",
+                    "deny_unknown_fields",
+                    "bound",
+                    "crate",
+                    "expecting",
+                ],
+                &["bound", "crate", "ignore_serde", "only"],
+            ),
+            Place::Wrapper => (
+                &[
+                    "rename",
+                    "rename_all",
+                    "transparent",
+                    "deny_unknown_fields",
+                    "bound",
+                    "crate",
+                    "expecting",
+                ],
+                BOTH,
+            ),
+            Place::Enum => (
+                &[
+                    "rename",
+                    "rename_all",
+                    "rename_all_fields",
+                    "tag",
+                    "untagged",
+                    "deny_unknown_fields",
+                    "bound",
+                    "crate",
+                    "expecting",
+                ],
+                BOTH,
+            ),
+            Place::Converted => (&[], &["bound", "crate", "ignore_serde", "via", "blank"]),
+            Place::Record => (
+                &["rename", "rename_all", "skip", "other", "bound"],
+                &["blank", "ignore_serde", "only"],
+            ),
+            Place::Variant => (
+                &["rename", "rename_all", "skip", "other", "bound"],
+                &["blank", "ignore_serde"],
+            ),
+            Place::Field => (
+                &[
+                    "rename",
+                    "default",
+                    "flatten",
+                    "skip",
+                    "skip_serializing_if",
+                    "bound",
+                ],
+                &["blank", "ignore_serde", "null_if_not_finite", "skip", "via"],
+            ),
+        }
+    }
+}
+
 /// How serde turns a Rust name into a JSON name.
 #[derive(Clone, Copy)]
 pub enum Rule {
@@ -130,6 +220,8 @@ pub struct Attrs {
     pub from: Option<(Type, bool)>,
     pub into: Option<Type>,
     pub refusals: Vec<Refusal>,
+    /// The attributes that were given, for [`Attrs::check_place`].
+    given: Vec<(Family, Span, String)>,
 
     pub ignore_serde: bool,
     pub krate: Option<Path>,
@@ -208,6 +300,8 @@ impl Attrs {
             Some(key) => key.to_string(),
             None => return Err(meta.error("not a serde attribute")),
         };
+        let place = (Family::Serde, meta.path.span(), key.clone());
+        self.given.push(place);
         let reason = match key.as_str() {
             "rename" => {
                 self.rename = Some(both_ways(meta)?.value());
@@ -279,6 +373,8 @@ impl Attrs {
             "borrow" | "remote" | "getter" => "has no counterpart in hyperfly",
             _ => "is not known to hyperfly",
         };
+        // Its own message says more than that it is out of place.
+        self.given.pop();
         self.refusals.push(Refusal {
             span: meta.path.span(),
             key,
@@ -289,6 +385,10 @@ impl Attrs {
 
     fn hyperfly(&mut self, meta: &ParseNestedMeta) -> Result<()> {
         let key = meta.path.get_ident().map(Ident::to_string);
+        if let Some(key) = &key {
+            self.given
+                .push((Family::Hyperfly, meta.path.span(), key.clone()));
+        }
         match key.as_deref() {
             Some("ignore_serde") => self.ignore_serde = true,
             Some("crate") => self.krate = Some(parsed(meta)?),
@@ -313,6 +413,26 @@ impl Attrs {
                     "expected `skip`, `only`, `via`, `null_if_not_finite`, `ignore_serde`, \
                      `blank`, `bound` or `crate`",
                 ))
+            }
+        }
+        Ok(())
+    }
+
+    /// Reports the first attribute that means nothing where it stands. serde refuses its own ones
+    /// as well, but only when the type derives its traits too.
+    pub fn check_place(&self, place: Place, item: &str) -> Result<()> {
+        let (serde, hyperfly) = place.allowed();
+        let converted = matches!(place, Place::Converted);
+        for (family, span, key) in &self.given {
+            let (name, allowed, waved) = match family {
+                Family::Serde => ("serde", serde, converted || self.ignore_serde),
+                Family::Hyperfly => ("hyperfly", hyperfly, false),
+            };
+            if !waved && !allowed.contains(&key.as_str()) {
+                return Err(Error::new(
+                    *span,
+                    format!("{name} attribute `{key}` has no meaning on {item}"),
+                ));
             }
         }
         Ok(())

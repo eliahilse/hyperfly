@@ -1,6 +1,6 @@
 //! The fields of a struct or of a struct variant.
 
-use crate::attrs::{Attrs, Fallback, Rule};
+use crate::attrs::{Attrs, Fallback, Place, Rule};
 use crate::Target;
 use proc_macro2::{Literal, TokenStream, TokenTree};
 use quote::{format_ident, quote, ToTokens};
@@ -121,6 +121,7 @@ impl<'t> Record<'t> {
                 return Err(Error::new_spanned(field, "expected a named field"));
             };
             let attrs = Attrs::parse(&field.attrs)?;
+            attrs.check_place(Place::Field, &format!("field `{ident}`"))?;
             let plain = ident.unraw().to_string();
             let name = match (&attrs.rename, rule) {
                 (Some(name), _) => name.clone(),
