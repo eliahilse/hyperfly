@@ -59,17 +59,40 @@ pub const fn holds(names: &[&str], name: &str) -> bool {
     false
 }
 
-/// Whether a flattened field of this name is taken: by a field of the struct itself, wherever it
-/// stands, or by a struct flattened before it. serde hands out names in the same order.
-pub const fn taken(parts: &[Part], at: usize, name: &str) -> bool {
+/// Whether the struct itself has a field of this name, wherever it stands. serde fills that one
+/// and leaves a flattened field of the same name empty.
+pub const fn taken(parts: &[Part], name: &str) -> bool {
     let mut i = 0;
     while i < parts.len() {
-        let hit = match &parts[i] {
-            Part::Field(own, _) | Part::Hidden(own) => same(own, name),
-            Part::Flat(names, _) => i < at && holds(names, name),
-        };
-        if hit {
-            return true;
+        if let Part::Field(own, _) | Part::Hidden(own) = &parts[i] {
+            if same(own, name) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether two flattened structs have a free name in common. Which of them serde fills depends on
+/// what else is flattened inside them, so there is nothing to agree on.
+const fn shared(parts: &[Part]) -> bool {
+    let mut i = 0;
+    while i < parts.len() {
+        if let Part::Flat(names, _) = &parts[i] {
+            let mut k = 0;
+            while k < names.len() {
+                let mut j = 0;
+                while j < i && !taken(parts, names[k]) {
+                    if let Part::Flat(before, _) = &parts[j] {
+                        if holds(before, names[k]) {
+                            return true;
+                        }
+                    }
+                    j += 1;
+                }
+                k += 1;
+            }
         }
         i += 1;
     }
@@ -86,7 +109,7 @@ pub const fn count(parts: &[Part]) -> usize {
             Part::Flat(names, _) => {
                 let mut k = 0;
                 while k < names.len() {
-                    if !taken(parts, i, names[k]) {
+                    if !taken(parts, names[k]) {
                         n += 1;
                     }
                     k += 1;
@@ -112,7 +135,7 @@ pub const fn names<const N: usize>(parts: &[Part]) -> [&'static str; N] {
             Part::Flat(names, _) => {
                 let mut k = 0;
                 while k < names.len() {
-                    if !taken(parts, i, names[k]) {
+                    if !taken(parts, names[k]) {
                         out[n] = names[k];
                         n += 1;
                     }
@@ -142,7 +165,7 @@ pub const fn entries<const N: usize>(parts: &[Part]) -> [u16; N] {
             Part::Flat(names, table) => {
                 let mut k = 0;
                 while k < names.len() {
-                    if !taken(parts, i, names[k]) {
+                    if !taken(parts, names[k]) {
                         out[n] = table.entries[k] + base as u16;
                         n += 1;
                     }
@@ -179,6 +202,10 @@ impl Table {
             i += 1;
         }
         assert!(span <= INDEX as usize, "a struct has more than 8191 fields");
+        assert!(
+            !shared(parts),
+            "two flattened structs have a field of the same name; leave one out with `#[hyperfly(only(…))]`"
+        );
         i = 0;
         while i < entries.len() {
             optional += (entries[i] & OPTIONAL != 0) as usize;

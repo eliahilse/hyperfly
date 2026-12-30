@@ -57,23 +57,36 @@ impl Block {
         }
     }
 
-    /// The reference to `text`, which joins the block when it is new.
-    fn reference(&mut self, text: &str) -> u64 {
-        if self.strings.len() * 2 >= self.slots.len() {
+    /// The number of `text` among the strings, or `None` after adding it to the table.
+    fn known(&mut self, text: &[u8]) -> Option<usize> {
+        let count = self.strings.len();
+        // A small message is done before a table would pay for itself.
+        if count < 8 {
+            return (0..count).find(|&number| self.string(number) == text);
+        }
+        if count * 2 >= self.slots.len() {
             self.slots = vec![0; (self.slots.len() * 2).max(64)];
-            for number in 0..self.strings.len() {
+            for number in 0..count {
                 let at = self.slot(self.string(number));
                 self.slots[at] = number as u32 + 1;
             }
         }
-        let at = self.slot(text.as_bytes());
+        let at = self.slot(text);
         if self.slots[at] != 0 {
-            return u64::from(self.slots[at] - 1) * 2 + 1;
+            return Some(self.slots[at] as usize - 1);
+        }
+        self.slots[at] = count as u32 + 1;
+        None
+    }
+
+    /// The reference to `text`, which joins the block when it is new.
+    fn reference(&mut self, text: &str) -> u64 {
+        if let Some(number) = self.known(text.as_bytes()) {
+            return number as u64 * 2 + 1;
         }
         let start = self.text.len();
         self.text.extend_from_slice(text.as_bytes());
         self.strings.push((start, self.text.len()));
-        self.slots[at] = self.strings.len() as u32;
         // One unit per scalar value, two above U+FFFF, counted at the bytes that begin one.
         let units = text
             .bytes()
@@ -308,8 +321,10 @@ impl Writer<'_> {
 }
 
 /// Appends the body of `value` to `out`.
-pub(crate) fn write(value: Ref<'_>, limits: &Limits, out: Vec<u8>) -> Result<Vec<u8>, ErrorCode> {
+pub(crate) fn write(value: Ref<'_>, limits: &Limits, mut out: Vec<u8>) -> Result<Vec<u8>, ErrorCode> {
     let header = out.len();
+    // Most answers of a program are small; one allocation holds them.
+    out.reserve(128);
     let mut writer = Writer {
         out,
         block: Block::default(),

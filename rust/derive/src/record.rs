@@ -321,7 +321,7 @@ impl<'t> Record<'t> {
             let (wire, ty) = (self.wire(member), &member.ty);
             match member.role {
                 Role::Travels => Some(quote!(shapes.field::<#wire>(&mut fields, parts, #at);)),
-                Role::Flat => Some(quote!(shapes.flat::<#ty>(&mut fields, parts, #at);)),
+                Role::Flat => Some(quote!(shapes.flat::<#ty>(&mut fields, parts);)),
                 _ => None,
             }
         });

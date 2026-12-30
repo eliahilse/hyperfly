@@ -230,11 +230,11 @@ impl Shapes {
         }
     }
 
-    /// Appends the fields of the flattened struct at `at` that `parts` leaves free.
-    pub fn flat<T: Fields>(&mut self, fields: &mut Vec<Field>, parts: &[Part], at: usize) {
+    /// Appends the fields of a flattened struct whose names `parts` leaves free.
+    pub fn flat<T: Fields>(&mut self, fields: &mut Vec<Field>, parts: &[Part]) {
         let free = T::fields(self)
             .into_iter()
-            .filter(|field| !super::table::taken(parts, at, &field.name));
+            .filter(|field| !super::table::taken(parts, &field.name));
         fields.extend(free);
     }
 }
