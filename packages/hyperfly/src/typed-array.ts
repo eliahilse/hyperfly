@@ -1,11 +1,13 @@
 /** The intrinsic getters see a value's internal slots, so neither a subclass nor another realm can misreport it. */
 const TYPED_ARRAY_PROTOTYPE = Object.getPrototypeOf(Uint8Array.prototype) as object;
-const typedArrayTag = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTOTYPE, Symbol.toStringTag)!.get!;
-const typedArrayByteLength = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTOTYPE, "byteLength")!.get!;
-const typedArrayBuffer = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTOTYPE, "buffer")!.get!;
-const typedArrayByteOffset = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTOTYPE, "byteOffset")!.get!;
-const typedArraySet = Uint8Array.prototype.set;
-const empty = new Uint8Array(0);
+const intrinsicGetter = (name: PropertyKey) => Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTOTYPE, name)!.get!;
+// marked pure so that a bundle holds only the getters it uses
+const typedArrayTag = /* @__PURE__ */ intrinsicGetter(Symbol.toStringTag);
+const typedArrayByteLength = /* @__PURE__ */ intrinsicGetter("byteLength");
+const typedArrayBuffer = /* @__PURE__ */ intrinsicGetter("buffer");
+const typedArrayByteOffset = /* @__PURE__ */ intrinsicGetter("byteOffset");
+const typedArraySet = /* @__PURE__ */ (() => Uint8Array.prototype.set)();
+const empty = /* @__PURE__ */ new Uint8Array(0);
 
 /** Whether `value` is a Uint8Array of any realm, subclasses included. */
 export function isUint8Array(value: unknown): value is Uint8Array {

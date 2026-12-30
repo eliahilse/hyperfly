@@ -2,6 +2,7 @@ import { EncodeError } from "./errors.js";
 import type { IRNode } from "./ir.js";
 import type { Limits } from "./limits.js";
 import { admitsNull, compile, fail, Fault, layoutOf, resolver, utf8Size, within, type Field } from "./pooled-schema.js";
+import { isUint8Array } from "./typed-array.js";
 
 /** What an encoder does with values that `JSON.stringify` would let pass. */
 export interface PooledWriteOptions {
@@ -22,8 +23,8 @@ const SLACK = 64;
 
 const OBJECT = "[object Object]";
 const ARRAY = "[object Array]";
-const BYTES = "[object Uint8Array]";
-/** The types a `oneOf` tells apart, as `typeOf` gives them (plan-pooled-v1 §4.2); every other kind is an object. */
+const BYTES = "bytes";
+/** The types a `oneOf` tells apart: `BYTES`, or what `typeOf` gives (plan-pooled-v1 §4.2). Every other kind is an object. */
 const TYPES: Partial<Record<IRNode["kind"], string>> = {
   bool: "boolean",
   int: "number",
@@ -214,11 +215,11 @@ export function pooledEncoder(
     float64: () => float64,
     string: () => string,
     bytes: () => (x) => {
-      if (typeOf(x) !== BYTES) fail("type");
+      if (!isUint8Array(x)) fail("type");
       let copy: Uint8Array;
       try {
         // reads the real bytes whatever a subclass overrides, and throws for a detached buffer
-        copy = new Uint8Array(x as Uint8Array);
+        copy = new Uint8Array(x);
       } catch {
         fail("type");
       }
@@ -254,7 +255,7 @@ export function pooledEncoder(
         return node.kind === "literal" ? typeof node.value : (TYPES[node.kind] ?? OBJECT);
       });
       return (x, depth) => {
-        const i = types.indexOf(typeOf(x));
+        const i = types.indexOf(isUint8Array(x) ? BYTES : typeOf(x));
         if (i < 0) fail("type");
         uvarint(i);
         writes[i]!(x, depth);

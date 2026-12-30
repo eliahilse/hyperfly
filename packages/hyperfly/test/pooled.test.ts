@@ -222,6 +222,13 @@ describe("pooled values of a host", () => {
     const B: IRNode = { kind: "bytes" };
     const bytes = trip(B, new Lying([1, 2, 3])) as Uint8Array;
     expect(bytes).toEqual(new Uint8Array([1, 2, 3]));
+    class Tagged extends Uint8Array { override get [Symbol.toStringTag]() { return "Mine" as never; } }
+    const either: IRNode = { kind: "oneOf", variants: [B, struct(field("x", F, optional))] };
+    for (const node of [B, either]) {
+      expect(trip(node, new Tagged([1, 2]))).toEqual(new Uint8Array([1, 2]));
+      // an object that only claims to be one would be written as no bytes at all
+      expect(() => writerOf(node).write({ [Symbol.toStringTag]: "Uint8Array" })).toThrow(failure("type"));
+    }
     const detached = new Uint8Array(4);
     structuredClone(detached.buffer, { transfer: [detached.buffer] });
     for (const value of [detached, new Uint16Array(2), [1], new ArrayBuffer(1)]) expect(() => writerOf(B).write(value)).toThrow(failure("type"));
