@@ -325,6 +325,26 @@ describe("pooled buffers", () => {
     expect(() => writer.writeInto(1, () => { throw new Error("not reached"); })).toThrow(failure("type"));
   });
 
+  test("messages pass through memory that threads share", () => {
+    const ir = struct(field("text", S), field("bytes", { kind: "bytes" }));
+    const memory = new Uint8Array(new SharedArrayBuffer(256));
+    const value = { text: "longer than a dozen characters", bytes: new Uint8Array([1, 2]) };
+    const size = writerOf(ir).writeInto(value, (n) => memory.subarray(8, 8 + n));
+    // browsers refuse to convert text from a shared buffer
+    const decode = TextDecoder.prototype.decode;
+    TextDecoder.prototype.decode = function (input, options) {
+      if ((input as Uint8Array).buffer instanceof SharedArrayBuffer) throw new TypeError("shared");
+      return decode.call(this, input, options);
+    };
+    try {
+      const decoded = pooledReader<typeof value>(schemaOf(ir))(memory.subarray(8, 8 + size));
+      expect(decoded).toEqual(value);
+      expect(decoded.bytes.buffer).toBeInstanceOf(ArrayBuffer);
+    } finally {
+      TextDecoder.prototype.decode = decode;
+    }
+  });
+
   test("a message written while another one is under way does not disturb it", () => {
     const ir = struct(field("a", S), field("b", S), field("c", S));
     const writer = writerOf(ir);

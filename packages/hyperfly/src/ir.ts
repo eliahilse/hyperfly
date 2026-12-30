@@ -1,3 +1,4 @@
+import type { PlanLayout } from "./canonical.js";
 import { HyperflyError, isInstance } from "./errors.js";
 import { checkIRNesting } from "./nesting.js";
 import { admitsNull, type Resolve } from "./pooled-schema.js";
@@ -159,7 +160,7 @@ function checkKeys(value: object, allowed: readonly string[], path: string): voi
  * Validates closed IR shapes, portable names, bounds and artifact nesting; throws code `ir` (wire-v0 §4).
  * The kinds of plan-pooled-v1 §4 are valid only with `plan` `pooled`, which adds the rules of its §5. Default: `row`.
  */
-export function validateIR(node: IRNode, path = "$", plan: "row" | "columnar" | "pooled" = "row"): void {
+export function validateIR(node: IRNode, path = "$", plan: PlanLayout = "row"): void {
   checkIRNesting(node);
   withinStack(() => (plan === "pooled" ? checkPooled(node, path) : checkNode(node, path)));
 }

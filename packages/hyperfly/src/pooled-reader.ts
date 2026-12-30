@@ -218,7 +218,8 @@ export function pooledDecoder(ir: IRNode, limits: Limits): (bytes: Uint8Array, s
       if (size < SHORT) for (let i = end; i < last && bytes[i]! < 128; i++) text += String.fromCharCode(bytes[i]!);
       if (text.length < size) {
         try {
-          text = utf8.decode(bytes.subarray(end, last));
+          // a copy, because browsers do not convert text straight from memory that threads share
+          text = utf8.decode(bytes.slice(end, last));
         } catch {
           fail("utf8");
         }
