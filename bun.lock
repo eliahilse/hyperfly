@@ -70,7 +70,7 @@
     },
     "packages/hyperfly": {
       "name": "hyperfly",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "devDependencies": {
         "@repo/eslint-config": "*",
         "@repo/typescript-config": "*",
@@ -116,7 +116,7 @@
     },
     "python": {
       "name": "@hyperfly/python",
-      "version": "1.0.0",
+      "version": "1.0.1",
     },
     "rust": {
       "name": "@hyperfly/rust",

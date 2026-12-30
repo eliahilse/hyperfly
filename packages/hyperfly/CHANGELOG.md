@@ -1,5 +1,12 @@
 # hyperfly
 
+## 1.0.1
+
+### Patch Changes
+
+- fc6bbf8: Encode the bytes a `Uint8Array` subclass really holds and report detached buffers with coded errors. Decoded bytes are always independent `Uint8Array` copies, including when the input is a Node `Buffer`.
+- df8ccdd: JSON fallback handles proxy `toJSON` hooks when runtime detection is available and reports invalid byte storage with value paths. Byte encoding ignores overridden typed-array properties so subclasses produce the bytes they contain.
+
 ## 1.0.0
 
 ### Major Changes
