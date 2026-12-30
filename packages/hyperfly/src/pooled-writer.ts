@@ -1,7 +1,7 @@
 import { EncodeError } from "./errors.js";
 import type { IRNode } from "./ir.js";
 import type { Limits } from "./limits.js";
-import { admitsNull, compile, fail, Fault, layoutOf, resolver, utf8Size, within, type Field } from "./pooled-schema.js";
+import { admitsNull, compile, fail, Fault, isStackOverflow, layoutOf, resolver, utf8Size, within, type Field } from "./pooled-schema.js";
 import { isUint8Array } from "./typed-array.js";
 
 /** What an encoder does with values that `JSON.stringify` would let pass. */
@@ -155,6 +155,8 @@ export function pooledEncoder(
     if (typeOf(value) !== ARRAY) fail("type");
     const x = value as unknown[];
     const count = x.length;
+    // a proxy can report anything
+    if (count !== count >>> 0) fail("type");
     const child = below(depth);
     enter(count, length);
     let i = 0;
@@ -195,7 +197,7 @@ export function pooledEncoder(
   };
   const jsonWrites: Write[] = [svarint as Write, float64, string, list(json), record(json)];
 
-  const root = compile<Write>(ir, resolve, (write) => ({
+  const write = compile<Write>(ir, resolve, (write) => ({
     bool: () => (x) => {
       if (typeof x !== "boolean") fail("type");
       b[n++] = x ? 1 : 0;
@@ -266,7 +268,8 @@ export function pooledEncoder(
       const indexes = new Map<unknown, number>(variants.map((v, i) => [v.name, i]));
       return (x, depth) => {
         if (typeOf(x) !== OBJECT) fail("type");
-        const name = Object.hasOwn(x as Struct, tag) ? (x as Struct)[tag] : undefined;
+        // a field like any other: own, enumerable and read once
+        const name = Object.prototype.propertyIsEnumerable.call(x, tag) ? (x as Struct)[tag] : undefined;
         const i = indexes.get(name) ?? fail(name === undefined ? "required" : "type", tag);
         uvarint(i);
         writes[i]!(x, depth, tag);
@@ -358,6 +361,14 @@ export function pooledEncoder(
     },
   }));
 
+  /** Writes the value alone. A value can need more of the call stack than a raised maxDepth finds there. */
+  const root = (value: unknown): void => {
+    try {
+      write(value, 0);
+    } catch (e) {
+      throw isStackOverflow(e) ? new Fault("depth", "") : e;
+    }
+  };
   /** Forgets a message: an encoder outlives its messages and must not keep the last one alive. */
   const reset = (): void => {
     n = head.length;
@@ -379,12 +390,12 @@ export function pooledEncoder(
     clean = !Object.keys(Object.prototype).length;
     try {
       try {
-        root(value, 0);
+        root(value);
       } catch (e) {
         if (!(e instanceof Fault)) throw e;
         reset();
         exact = true;
-        root(value, 0);
+        root(value);
       }
       if (textSize) {
         room(textSize);
