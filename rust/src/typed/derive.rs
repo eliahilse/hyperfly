@@ -218,23 +218,33 @@ impl<T: Typed> PickBlank<T> for Pick<T> {
 }
 
 impl Shapes {
-    /// Appends the travelling field number `at` of `parts`.
+    /// Appends the travelling field number `at` of `parts`, unless a struct this one is flattened
+    /// into has a field of that name. The type of such a field is not looked at either: it would
+    /// count as used, and a schema may not define what nothing reaches.
     pub fn field<T: Typed>(&mut self, fields: &mut Vec<Field>, parts: &[Part], at: usize) {
-        if let Part::Field(name, flags) = &parts[at] {
-            fields.push(Field {
-                name: (*name).to_owned(),
-                ty: T::field_node(self),
-                optional: flags & OPTIONAL != 0,
-                nullable: flags & NULLABLE != 0,
-            });
+        let Part::Field(name, flags) = &parts[at] else {
+            return;
+        };
+        if self.taken.contains(name) {
+            return;
         }
+        // The names are taken in this struct only, not in the types of its fields.
+        let taken = std::mem::take(&mut self.taken);
+        let ty = T::field_node(self);
+        self.taken = taken;
+        fields.push(Field {
+            name: (*name).to_owned(),
+            ty,
+            optional: flags & OPTIONAL != 0,
+            nullable: flags & NULLABLE != 0,
+        });
     }
 
-    /// Appends the fields of a flattened struct whose names `parts` leaves free.
+    /// Appends the fields of a struct flattened into the one of `parts`.
     pub fn flat<T: Fields>(&mut self, fields: &mut Vec<Field>, parts: &[Part]) {
-        let free = T::fields(self)
-            .into_iter()
-            .filter(|field| !super::table::taken(parts, &field.name));
-        fields.extend(free);
+        let before = self.taken.len();
+        self.taken.extend(parts.iter().filter_map(Part::own));
+        fields.extend(T::fields(self));
+        self.taken.truncate(before);
     }
 }
