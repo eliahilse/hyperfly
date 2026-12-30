@@ -362,6 +362,163 @@ fn flattened_fields_stand_in_place_and_give_way_to_equal_names() {
     assert_eq!(back, absent);
 }
 
+/// Contains itself, so that a schema that mentions it needs a definition of it.
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
+struct Chain {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next: Option<Box<Chain>>,
+    n: u8,
+}
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
+struct Deepest {
+    #[serde(default)]
+    hidden: Chain,
+    #[serde(default)]
+    middle: Chain,
+    depth: u8,
+}
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
+struct Middle {
+    #[serde(default)]
+    hidden: Chain,
+    /// Has the name of a field of `Deepest`, which is flattened in here.
+    middle: u8,
+    #[serde(flatten)]
+    deepest: Deepest,
+    word: String,
+}
+
+/// The names of the fields and the number of definitions, once the schema has been accepted.
+fn outline<T: Typed>() -> (Vec<String>, usize) {
+    TypedCodec::<T>::new(Limits::default()).unwrap();
+    let (root, defs) = match schema::<T>() {
+        Node::Defs { defs, root } => (*root, defs.len()),
+        root => (root, 0),
+    };
+    let Node::Struct(fields) = root else {
+        panic!("a struct")
+    };
+    (fields.into_iter().map(|field| field.name).collect(), defs)
+}
+
+fn owned(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+#[test]
+fn a_field_that_gives_way_leaves_nothing_in_the_schema() {
+    #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+    struct Outer {
+        hidden: u8,
+        #[serde(flatten)]
+        middle_part: Middle,
+    }
+    // `Chain` is reached only through fields that give way: by one level and by two.
+    let names = owned(&["hidden", "middle", "depth", "word"]);
+    assert_eq!(outline::<Outer>(), (names, 0));
+    let input = json!({"hidden": 1, "middle": 2, "depth": 3, "word": "w"});
+    let value: Outer = serde_json::from_value(input).unwrap();
+    let codec = TypedCodec::<Outer>::new(Limits::default()).unwrap();
+    assert_eq!(codec.decode(&codec.encode(&value).unwrap()).unwrap(), value);
+
+    // Used once besides the hidden place, a type stays in place.
+    #[derive(Typed)]
+    #[allow(dead_code)]
+    struct Once {
+        inner: Inner,
+        #[serde(flatten)]
+        part: OncePart,
+    }
+    #[derive(Typed)]
+    #[allow(dead_code)]
+    struct OncePart {
+        inner: Inner,
+        rest: u8,
+    }
+    assert_eq!(outline::<Once>(), (owned(&["inner", "rest"]), 0));
+
+    // A name is taken in the struct that has it, not in the types of the fields.
+    #[derive(Typed)]
+    #[allow(dead_code)]
+    struct Around {
+        x: u8,
+        #[serde(flatten)]
+        part: AroundPart,
+    }
+    #[derive(Typed)]
+    #[allow(dead_code)]
+    struct AroundPart {
+        x: u8,
+        inner: Inner,
+    }
+    let Node::Struct(fields) = schema::<Around>() else {
+        panic!("a struct")
+    };
+    let inner = vec![
+        field("x", Node::Float64, false, false),
+        field("y", Node::Float64, true, false),
+    ];
+    assert_eq!(fields[1], field("inner", Node::Struct(inner), false, false));
+}
+
+#[test]
+fn a_field_that_stays_at_home_leaves_nothing_in_the_schema() {
+    #[derive(Typed)]
+    #[allow(dead_code)]
+    struct Skipping {
+        a: u8,
+        #[hyperfly(skip)]
+        mine: Chain,
+        #[serde(skip)]
+        serdes: Chain,
+        #[hyperfly(skip)]
+        #[serde(flatten)]
+        flat: Chain,
+        inner: Inner,
+        #[hyperfly(skip)]
+        again: Inner,
+    }
+    assert_eq!(outline::<Skipping>(), (owned(&["a", "inner"]), 0));
+
+    #[derive(Typed)]
+    #[hyperfly(only(a, part))]
+    #[allow(dead_code)]
+    struct Only {
+        a: u8,
+        left_out: Chain,
+        #[serde(flatten)]
+        part: OnlyPart,
+    }
+    #[derive(Typed)]
+    #[hyperfly(only(b, left_out))]
+    #[allow(dead_code)]
+    struct OnlyPart {
+        b: u8,
+        c: Chain,
+        /// Travels by itself, but the field of `Only` has the name and stays at home.
+        left_out: Chain,
+    }
+    assert_eq!(outline::<Only>(), (owned(&["a", "b"]), 0));
+
+    // The same inside a variant of an enum.
+    #[derive(Typed)]
+    #[serde(tag = "kind")]
+    #[allow(dead_code)]
+    enum Variants {
+        #[hyperfly(only(a, part))]
+        One {
+            a: u8,
+            left_out: Chain,
+            #[serde(flatten)]
+            part: OnlyPart,
+        },
+    }
+    TypedCodec::<Variants>::new(Limits::default()).unwrap();
+    assert!(matches!(schema::<Variants>(), Node::Union { .. }));
+}
+
 #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(
     tag = "kind",

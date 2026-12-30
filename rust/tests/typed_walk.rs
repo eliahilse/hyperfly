@@ -130,6 +130,35 @@ fn every_field_that_travels_counts_and_no_other() {
 }
 
 #[test]
+fn numbers_of_json_differ_by_their_value() {
+    let numbers = [
+        json!(u64::MAX),
+        json!(u64::MAX - 1),
+        json!(i64::MAX as u64 + 1),
+        json!(i64::MAX),
+        json!(i64::MAX - 1),
+        json!(-1),
+        json!(-2),
+        json!(i64::MIN),
+        json!(0),
+        json!(0.5),
+        json!(null),
+        json!(false),
+        json!(""),
+    ];
+    for (at, left) in numbers.iter().enumerate() {
+        for (other, right) in numbers.iter().enumerate() {
+            assert_eq!(same(left, right), at == other, "{left} {right}");
+            assert_eq!(hash(left) == hash(right), at == other, "{left} {right}");
+            if let (Value::Number(left), Value::Number(right)) = (left, right) {
+                assert_eq!(same(left, right), at == other, "{left} {right}");
+                assert_eq!(hash(left) == hash(right), at == other, "{left} {right}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_hash_is_the_same_in_every_run() {
     // Worked out apart from the code, so that a stored hash stays good.
     assert_eq!(hash(&String::new()), 16_513_495_126_412_556_741);

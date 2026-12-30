@@ -19,6 +19,8 @@ struct Shape {
 #[derive(Default)]
 pub struct Shapes {
     list: Vec<Shape>,
+    /// The names that the structs around a flattened one keep for themselves.
+    pub(super) taken: Vec<&'static str>,
 }
 
 impl Shapes {

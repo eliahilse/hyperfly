@@ -1,6 +1,6 @@
 //! `#[derive(Typed)]` on a struct.
 
-use crate::attrs::{Attrs, Fallback};
+use crate::attrs::{Attrs, Fallback, Place};
 use crate::record::{Access, Record};
 use crate::Target;
 use proc_macro2::TokenStream;
@@ -10,14 +10,20 @@ use syn::{DataStruct, Error, Fields, Index, Member, Result, Type};
 
 pub fn expand(target: &Target, data: DataStruct) -> Result<TokenStream> {
     let attrs = &target.attrs;
+    let plain = matches!(data.fields, Fields::Named(_)) && !attrs.transparent;
     if attrs.tag.is_some() {
         return Err(Error::new_spanned(
             &attrs.tag,
             "a struct with a tag has a constant field, which hyperfly does not write; use an enum of one variant",
         ));
     }
+    let place = match plain {
+        true => Place::Struct,
+        false => Place::Wrapper,
+    };
+    attrs.check_place(place, &format!("the struct `{}`", target.ident))?;
     match &data.fields {
-        Fields::Named(fields) if !attrs.transparent => {
+        Fields::Named(fields) if plain => {
             let record = Record::new(target, &fields.named, attrs.rename_all, attrs)?;
             Ok(named(target, &record))
         }
@@ -133,7 +139,9 @@ fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
             None => Member::Unnamed(Index::from(index)),
         };
         let attrs = Attrs::parse(&field.attrs)?;
-        attrs.check(&format!("field `{}`", member.to_token_stream()))?;
+        let item = format!("field `{}`", member.to_token_stream());
+        attrs.check_place(Place::Field, &item)?;
+        attrs.check(&item)?;
         let ty = &field.ty;
         if attrs.skip || attrs.unsent.is_some() {
             let value = match attrs.unsent.as_ref().or(attrs.fallback.as_ref()) {

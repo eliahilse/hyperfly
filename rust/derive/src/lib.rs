@@ -8,7 +8,7 @@ mod structs;
 #[cfg(test)]
 mod tests;
 
-use attrs::{Attrs, Fallback};
+use attrs::{Attrs, Fallback, Place};
 use proc_macro2::TokenStream;
 use quote::{quote, ToTokens};
 use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, Result, Type};
@@ -43,6 +43,10 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 /// - `#[hyperfly(ignore_serde)]` on a field: the attribute does not matter here.
 /// - `#[hyperfly(null_if_not_finite)]` on an `f64` or `f32` field: NaN and the infinities are
 ///   written as null. Null reads as NaN, or as `None` in an `Option`.
+///
+/// The function of a `default = "path"`, here and below, can be called when the field is there or
+/// the message turns out to be damaged: a value is made first and read over. It must be cheap and
+/// must not panic. The same goes for a `Default` that takes its place.
 ///
 /// Not every field has to travel:
 ///
@@ -124,6 +128,12 @@ fn expand(input: DeriveInput) -> Result<TokenStream> {
         attrs,
         lib,
     };
+    let converted = target.attrs.via.is_some() || target.attrs.from.is_some();
+    if converted || target.attrs.into.is_some() {
+        target
+            .attrs
+            .check_place(Place::Converted, &format!("`{}`", target.ident))?;
+    }
     if let Some(via) = &target.attrs.via {
         return Ok(convert(&target, via, false));
     }

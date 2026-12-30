@@ -32,6 +32,16 @@ pub enum Part {
     Flat(&'static [&'static str], &'static Table),
 }
 
+impl Part {
+    /// The name the struct itself has a field of.
+    pub(super) const fn own(&self) -> Option<&'static str> {
+        match self {
+            Part::Field(name, _) | Part::Hidden(name) => Some(name),
+            Part::Flat(..) => None,
+        }
+    }
+}
+
 const fn same(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
@@ -61,10 +71,10 @@ pub const fn holds(names: &[&str], name: &str) -> bool {
 
 /// Whether the struct itself has a field of this name, wherever it stands. serde fills that one
 /// and leaves a flattened field of the same name empty.
-pub const fn taken(parts: &[Part], name: &str) -> bool {
+const fn taken(parts: &[Part], name: &str) -> bool {
     let mut i = 0;
     while i < parts.len() {
-        if let Part::Field(own, _) | Part::Hidden(own) = &parts[i] {
+        if let Some(own) = parts[i].own() {
             if same(own, name) {
                 return true;
             }
