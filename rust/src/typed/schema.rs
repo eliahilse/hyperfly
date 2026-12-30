@@ -19,6 +19,8 @@ struct Shape {
 #[derive(Default)]
 pub struct Shapes {
     list: Vec<Shape>,
+    /// The wrappers that are being built, by type.
+    open: Vec<TypeId>,
     /// The names that the structs around a flattened one keep for themselves.
     pub(super) taken: Vec<&'static str>,
 }
@@ -50,6 +52,67 @@ impl Shapes {
         Node::Ref(number.to_string())
     }
 
+    /// The schema of a type that is written as another one: a newtype, or a type with a
+    /// conversion. It needs no definition of its own unless it contains itself.
+    #[doc(hidden)]
+    pub fn wrapper<T: Typed>(
+        &mut self,
+        name: &'static str,
+        build: impl FnOnce(&mut Shapes) -> Node,
+    ) -> Node {
+        let id = TypeId::of::<T>();
+        let known = |shapes: &Shapes| shapes.list.iter().position(|shape| shape.id == id);
+        if known(self).is_none() && self.open.contains(&id) {
+            self.list.push(Shape {
+                id,
+                name,
+                node: Node::Bool,
+                uses: 0,
+            });
+        }
+        if let Some(number) = known(self) {
+            self.list[number].uses += 1;
+            return Node::Ref(number.to_string());
+        }
+        self.open.push(id);
+        let node = build(self);
+        self.open.pop();
+        match known(self) {
+            None => node,
+            Some(number) => {
+                self.list[number].node = node;
+                self.list[number].uses += 1;
+                Node::Ref(number.to_string())
+            }
+        }
+    }
+
+    /// The shape a number stands for. A recursive wrapper of a struct is that struct under a
+    /// second name, and a definition may not be a mere reference to another.
+    fn target(&self, number: usize) -> usize {
+        let mut target = number;
+        // A wrapper of nothing but itself leads in a circle, which the schema check refuses.
+        for _ in 0..self.list.len() {
+            match &self.list[target].node {
+                Node::Ref(next) => target = next.parse().unwrap_or(target),
+                _ => return target,
+            }
+        }
+        number
+    }
+
+    /// Counts the uses of every second name for the shape behind it.
+    fn join(&mut self) {
+        for number in 0..self.list.len() {
+            let target = self.target(number);
+            if target != number {
+                // The name itself was one use of its target.
+                let uses = std::mem::take(&mut self.list[number].uses);
+                self.list[target].uses += uses.saturating_sub(1);
+            }
+        }
+    }
+
     /// A name for every type that becomes a definition: its own, numbered from the second type of
     /// that name on. It follows from the schema alone, not from where the types are declared.
     fn names(&self) -> Vec<Option<String>> {
@@ -75,7 +138,7 @@ impl Shapes {
         let mut one = |node: Box<Node>| Box::new(self.settle(*node, names));
         match node {
             Node::Ref(number) => {
-                let number: usize = number.parse().unwrap_or_default();
+                let number = self.target(number.parse().unwrap_or_default());
                 match &names[number] {
                     Some(name) => Node::Ref(name.clone()),
                     None => {
@@ -124,6 +187,7 @@ impl Shapes {
 pub(super) fn schema<T: Typed>() -> Node {
     let mut shapes = Shapes::default();
     let root = T::node(&mut shapes);
+    shapes.join();
     let names = shapes.names();
     let root = shapes.settle(root, &names);
     let mut defs = Vec::new();

@@ -146,8 +146,10 @@ A struct is a `struct`, an enum of plain variants an `enum`, one with
 `tag = "…"` a `union` and one with `untagged` a `oneOf`. A field with
 `skip_serializing_if` is optional, an `Option` without it optional and
 nullable, a field with `default` alone optional but always written, and every
-other field required. A type that is used more than once becomes a definition.
-The documentation of the derive lists all attributes.
+other field required. As with serde, a field that a predicate leaves out needs a
+default to be read without, unless it is an `Option`. A type that is used more
+than once becomes a definition. The documentation of the derive lists all
+attributes and where it differs from serde.
 
 Attributes the schema cannot express, such as `with`, are compile errors that
 name the field, until `#[hyperfly(via = "Type")]` converts it or

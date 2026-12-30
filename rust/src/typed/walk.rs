@@ -9,7 +9,7 @@ use super::Typed;
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Event<'a> {
-    /// A null.
+    /// A null, or something that cannot be sent, such as a skipped variant.
     Null,
     /// A boolean.
     Bool(bool),
@@ -58,22 +58,30 @@ pub fn walk<T: Typed>(value: &T, visit: &mut dyn FnMut(Event<'_>)) {
 
 fn walk_struct(value: &dyn Struct, visit: &mut dyn FnMut(Event<'_>)) {
     visit(Event::Struct);
-    for (number, field) in fields(value).enumerate() {
-        if !matches!(field, Ref::Absent) {
-            visit(Event::Field(number));
-            step(field, visit);
-        }
+    for (number, &entry) in value.table().entries.iter().enumerate() {
+        written(entry, field(value, entry), &mut |field| {
+            if !matches!(field, Ref::Absent) {
+                visit(Event::Field(number));
+                step(field, visit);
+            }
+        });
     }
     visit(Event::Close);
 }
 
-/// The fields of a struct in wire order. A null that the encoder leaves out counts as absent.
-fn fields(value: &dyn Struct) -> impl Iterator<Item = Ref<'_>> {
-    let entries = value.table().entries.iter();
-    entries.map(|entry| match value.at(usize::from(entry & INDEX)) {
-        Ref::Null if entry & NULLABLE == 0 => Ref::Absent,
-        field => field,
-    })
+/// The field of a table entry.
+fn field(value: &dyn Struct, entry: u16) -> Ref<'_> {
+    value.at(usize::from(entry & INDEX))
+}
+
+/// Calls `visit` with a field as the encoder writes it: a converted one as the type it travels as,
+/// and a null that the schema has no place for as absent.
+fn written(entry: u16, field: Ref<'_>, visit: &mut dyn FnMut(Ref<'_>)) {
+    match field {
+        Ref::Via(owner, number) => owner.with(number, &mut |field| written(entry, field, visit)),
+        Ref::Null if entry & NULLABLE == 0 => visit(Ref::Absent),
+        field => visit(field),
+    }
 }
 
 fn step(value: Ref<'_>, visit: &mut dyn FnMut(Event<'_>)) {
@@ -217,7 +225,8 @@ impl Hasher {
 }
 
 /// Whether two values would put the same on the wire, apart from the order of maps. Fields that
-/// do not travel are not compared.
+/// do not travel are not compared. A value that cannot be sent, such as a skipped variant, is the
+/// same as nothing, not even itself.
 ///
 /// ```
 /// use hyperfly_core::typed::same;
@@ -230,9 +239,15 @@ pub fn same<T: Typed>(left: &T, right: &T) -> bool {
 }
 
 fn same_struct(left: &dyn Struct, right: &dyn Struct) -> bool {
-    fields(left)
-        .zip(fields(right))
-        .all(|(left, right)| same_ref(left, right))
+    left.table().entries.iter().all(|&entry| {
+        let mut equal = false;
+        written(entry, field(left, entry), &mut |left| {
+            written(entry, field(right, entry), &mut |right| {
+                equal = same_ref(left, right);
+            });
+        });
+        equal
+    })
 }
 
 fn same_ref(left: Ref<'_>, right: Ref<'_>) -> bool {
@@ -243,7 +258,7 @@ fn same_ref(left: Ref<'_>, right: Ref<'_>) -> bool {
             equal
         }
         (left, right @ Ref::Via(..)) => same_ref(right, left),
-        (Ref::Absent, Ref::Absent) | (Ref::Null, Ref::Null) | (Ref::Unfit, Ref::Unfit) => true,
+        (Ref::Absent, Ref::Absent) | (Ref::Null, Ref::Null) => true,
         (Ref::Bool(left), Ref::Bool(right)) => left == right,
         (Ref::Unsigned(left), Ref::Unsigned(right)) => left == right,
         (Ref::Signed(left), Ref::Signed(right)) => left == right,

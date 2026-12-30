@@ -128,11 +128,24 @@ fn named(target: &Target, record: &Record) -> TokenStream {
     quote!(#typed #fields #shown #via)
 }
 
+/// Whether serde looks past a field of a transparent struct without being told.
+fn is_phantom(ty: &Type) -> bool {
+    let Type::Path(path) = ty else { return false };
+    let last = path.path.segments.last();
+    last.is_some_and(|last| last.ident == "PhantomData")
+}
+
 /// A struct of one field, which is that field in JSON.
 fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
     let lib = &target.lib;
+    if fields.len() > 1 && !target.attrs.transparent {
+        return Err(Error::new_spanned(
+            &target.ident,
+            "a struct of several unnamed fields is a list in JSON, also when only one of them is sent, and has no schema; name the fields, or add `#[serde(transparent)]`",
+        ));
+    }
     let mut inner: Option<(Member, Type)> = None;
-    let mut members = Vec::new();
+    let mut beside = Vec::new();
     for (index, field) in fields.iter().enumerate() {
         let member = match &field.ident {
             Some(ident) => Member::Named(ident.clone()),
@@ -140,30 +153,24 @@ fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
         };
         let attrs = Attrs::parse(&field.attrs)?;
         let item = format!("field `{}`", member.to_token_stream());
-        attrs.check_place(Place::Field, &item)?;
-        attrs.check(&item)?;
         let ty = &field.ty;
-        if attrs.skip || attrs.unsent.is_some() {
+        if attrs.skip || attrs.unsent.is_some() || is_phantom(ty) {
+            attrs.check_place(Place::Beside, &item)?;
             let value = match attrs.unsent.as_ref().or(attrs.fallback.as_ref()) {
                 Some(Fallback::Path(path)) => quote!(#path()),
                 _ => quote!(<#ty as ::core::default::Default>::default()),
             };
-            members.push(quote!(#member: #value));
+            beside.push(quote!(#member: #value));
             continue;
         }
-        if attrs.via.is_some() || attrs.finite {
-            return Err(Error::new_spanned(
-                field,
-                "the only field of a struct is the struct itself in JSON; put the attribute on the struct",
-            ));
-        }
+        attrs.check(&item)?;
+        attrs.check_place(Place::Inner, &item)?;
         if inner.is_some() {
             return Err(Error::new_spanned(
                 &target.ident,
-                "a struct of several unnamed fields is a list of mixed types in JSON, which has no schema; name the fields",
+                "a transparent struct is one of its fields in JSON; leave the others out with `#[serde(skip)]`",
             ));
         }
-        members.push(quote!(#member: <#ty as #lib::Typed>::blank()));
         inner = Some((member, ty.clone()));
     }
     let Some((member, ty)) = inner else {
@@ -172,6 +179,10 @@ fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
             "there is no field to send",
         ));
     };
+    // The other fields start anew with every value that is read, whatever was there before.
+    let others = !beside.is_empty();
+    let clear = others.then(|| quote!(*self = <Self as #lib::Typed>::blank();));
+    let name = target.ident.unraw().to_string();
     let ty = quote!(<#ty as #lib::Typed>);
     Ok(target.implement(
         "Typed",
@@ -180,14 +191,15 @@ fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
             const MAY_MISS: bool = #ty::MAY_MISS;
             const NULLABLE: bool = #ty::NULLABLE;
             const OWN_NULL: bool = #ty::OWN_NULL;
-            const NEEDS_BLANK: bool = #ty::NEEDS_BLANK;
+            const NEEDS_BLANK: bool = #others || #ty::NEEDS_BLANK;
             const BLANK_DEPTH: usize = 1 + #ty::BLANK_DEPTH;
 
             fn blank() -> Self {
-                Self { #(#members),* }
+                const { ::core::assert!(<Self as #lib::Typed>::BLANK_DEPTH > 0) };
+                Self { #member: #ty::blank(), #(#beside),* }
             }
             fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
-                #ty::node(shapes)
+                shapes.wrapper::<Self>(#name, #ty::node)
             }
             fn field_node(shapes: &mut #lib::Shapes) -> #lib::Node {
                 #ty::field_node(shapes)
@@ -201,6 +213,7 @@ fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
                 #ty::read_field(&mut self.#member, reader);
             }
             fn set_null(&mut self) {
+                #clear
                 #ty::set_null(&mut self.#member);
             }
             fn view(&self) -> #lib::Ref<'_> {
@@ -208,9 +221,6 @@ fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
             }
             fn view_field(&self) -> #lib::Ref<'_> {
                 #ty::view_field(&self.#member)
-            }
-            fn is_null(&self) -> bool {
-                #ty::is_null(&self.#member)
             }
             fn null() -> #lib::Ref<'static> {
                 #ty::null()

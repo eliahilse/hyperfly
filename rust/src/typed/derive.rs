@@ -1,12 +1,13 @@
 //! What the code of `#[derive(Typed)]` calls. Not part of the public API.
 
+pub use super::read::Reader;
 pub use super::read::{FieldWalk, DONE};
 pub use super::schema::Shapes;
 pub use super::table::{
-    count, entries, holds, names, Part, Table, INDEX, NULLABLE, ON_NULL, OPTIONAL,
+    count, entries, holds, names, Part, Table, INDEX, NEEDED, NULLABLE, ON_NULL, OPTIONAL,
 };
 pub use super::view::{Entries, Items, Ref, Struct, Via};
-pub use super::{Class, Fields, Reader, Typed};
+pub use super::{Class, Fields, Typed};
 pub use crate::ir::{Field, Named, Node};
 use crate::wire::ErrorCode;
 use std::marker::PhantomData;
@@ -18,8 +19,11 @@ pub enum Missing {
     Never,
     /// It has a default and is always written.
     Default,
-    /// It has a predicate that leaves it out.
+    /// It has a predicate that leaves it out, and a default.
     Skipped,
+    /// It has a predicate that leaves it out and nothing that says what it reads as then. serde
+    /// refuses to read it, unless it is an `Option`.
+    Lost,
 }
 
 /// The flags of a field of type `T`. `plain` says that a field left out reads as the blank value
@@ -27,10 +31,14 @@ pub enum Missing {
 pub const fn flags<T: Typed>(missing: Missing, plain: bool, finite: bool) -> u16 {
     let optional = !matches!(missing, Missing::Never) || T::MAY_MISS;
     // Where a missing field reads as `None`, a `None` its predicate keeps can stay out as well.
-    let null = T::NULLABLE && !(plain && matches!(missing, Missing::Skipped));
+    let skipped = matches!(missing, Missing::Skipped | Missing::Lost);
+    let null = T::NULLABLE && !(plain && skipped);
     let mut flags = 0;
     if optional {
         flags |= OPTIONAL;
+    }
+    if matches!(missing, Missing::Lost) && !T::MAY_MISS {
+        flags |= NEEDED;
     }
     if null || finite {
         flags |= NULLABLE;

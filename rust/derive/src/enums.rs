@@ -77,6 +77,10 @@ pub fn expand(target: &Target, data: DataEnum) -> Result<TokenStream> {
         let content = match &variant.fields {
             Fields::Unit => Content::Unit,
             Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
+                let inner = Attrs::parse(&fields.unnamed[0].attrs)?;
+                let item = format!("the field of variant `{}`", variant.ident);
+                inner.check(&item)?;
+                inner.check_place(Place::Inner, &item)?;
                 Content::Newtype(Box::new(fields.unnamed[0].ty.clone()))
             }
             Fields::Unnamed(fields) => {

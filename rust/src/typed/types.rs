@@ -187,9 +187,6 @@ impl<T: Typed> Typed for Box<T> {
     fn view_field(&self) -> Ref<'_> {
         T::view_field(self)
     }
-    fn is_null(&self) -> bool {
-        T::is_null(self)
-    }
     fn null() -> Ref<'static> {
         T::null()
     }
@@ -214,7 +211,13 @@ impl<T: Fields> Fields for Box<T> {
 /// serde makes of it.
 impl<T: Typed> Typed for Option<T> {
     const CLASS: Class = Class::None;
-    const MAY_MISS: bool = true;
+    const MAY_MISS: bool = {
+        assert!(
+            !T::MAY_MISS,
+            "an option of an option has two nulls, which are one in JSON"
+        );
+        true
+    };
     const NULLABLE: bool = !T::OWN_NULL;
     const OWN_NULL: bool = T::OWN_NULL;
 
@@ -222,12 +225,7 @@ impl<T: Typed> Typed for Option<T> {
         None
     }
     fn node(shapes: &mut Shapes) -> Node {
-        const {
-            assert!(
-                !T::NULLABLE,
-                "an option of an option has two nulls and one JSON form"
-            )
-        }
+        const { assert!(Self::MAY_MISS) };
         match T::OWN_NULL {
             true => T::node(shapes),
             false => Node::Nullable(Box::new(T::node(shapes))),
@@ -240,6 +238,7 @@ impl<T: Typed> Typed for Option<T> {
         *self = None;
     }
     fn read(&mut self, reader: &mut Reader<'_>) {
+        const { assert!(Self::MAY_MISS) };
         if T::OWN_NULL {
             return self.read_field(reader);
         }
@@ -253,14 +252,17 @@ impl<T: Typed> Typed for Option<T> {
     }
     #[inline(never)]
     fn read_field(&mut self, reader: &mut Reader<'_>) {
-        if T::NEEDS_BLANK {
+        if T::OWN_NULL && reader.null() {
+            *self = None;
+        } else if T::NEEDS_BLANK {
             // A struct is read where it stays, which saves moving it.
             self.insert(T::blank()).read(reader);
         } else {
-            *self = Some(T::take(reader)).filter(|value| !value.is_null());
+            *self = Some(T::take(reader));
         }
     }
     fn view(&self) -> Ref<'_> {
+        const { assert!(Self::MAY_MISS) };
         match self {
             Some(_) if !T::OWN_NULL => Ref::Some(self),
             _ => self.view_field(),
@@ -299,10 +301,8 @@ impl<T: Typed> Typed for Vec<T> {
     fn read(&mut self, reader: &mut Reader<'_>) {
         self.clear();
         let count = reader.items();
-        if self
-            .try_reserve_exact(reader.room(count, size_of::<T>()))
-            .is_err()
-        {
+        let room = reader.room(count, size_of::<T>());
+        if self.try_reserve_exact(room).is_err() {
             reader.fail(ErrorCode::Limit);
         }
         for _ in 0..count {

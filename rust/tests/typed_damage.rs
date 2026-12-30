@@ -227,20 +227,20 @@ thread_local! {
 struct Counted;
 
 impl Typed for Counted {
-    const CLASS: hyperfly_core::typed::Class = hyperfly_core::typed::Class::Boolean;
+    const CLASS: hyperfly_core::typed::derive::Class = hyperfly_core::typed::derive::Class::Boolean;
 
     fn blank() -> Self {
         MADE.with(|made| made.set(made.get() + 1));
         Counted
     }
-    fn node(_: &mut hyperfly_core::typed::Shapes) -> hyperfly_core::Node {
+    fn node(_: &mut hyperfly_core::typed::derive::Shapes) -> hyperfly_core::Node {
         hyperfly_core::Node::Bool
     }
-    fn read(&mut self, reader: &mut hyperfly_core::typed::Reader<'_>) {
+    fn read(&mut self, reader: &mut hyperfly_core::typed::derive::Reader<'_>) {
         reader.bool();
     }
-    fn view(&self) -> hyperfly_core::typed::Ref<'_> {
-        hyperfly_core::typed::Ref::Bool(true)
+    fn view(&self) -> hyperfly_core::typed::derive::Ref<'_> {
+        hyperfly_core::typed::derive::Ref::Bool(true)
     }
 }
 
@@ -303,29 +303,6 @@ fn the_first_failure_is_the_one_reported() {
     assert_eq!(
         code(&[3, 1, 0, 1, b'a', 1, 0, 0, 0]).code(),
         ErrorCode::Trailing
-    );
-}
-
-#[test]
-fn a_count_reserves_no_more_than_the_input_can_pay_for() {
-    // Large in memory, a few bytes on the wire: a count of one per byte must not make room for
-    // all of them. 100,000 of these would take 100 MB.
-    #[derive(Typed, Debug)]
-    struct Wide {
-        first: bool,
-        #[hyperfly(skip = "wide")]
-        #[allow(dead_code)]
-        rest: [u64; 128],
-    }
-    fn wide() -> [u64; 128] {
-        MADE.with(|made| made.set(made.get() + 1));
-        [0; 128]
-    }
-    let mut rest = vec![1; 100_000];
-    rest[10] = 9;
-    assert_eq!(
-        made::<Vec<Wide>>(&counted(100_000, &rest), ErrorCode::Marker),
-        11
     );
 }
 

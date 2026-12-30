@@ -11,6 +11,7 @@ mod tests;
 use attrs::{Attrs, Fallback, Place};
 use proc_macro2::TokenStream;
 use quote::{quote, ToTokens};
+use syn::ext::IdentExt;
 use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, Result, Type};
 
 /// Derives [`Typed`](https://docs.rs/hyperfly-core/latest/hyperfly_core/typed/trait.Typed.html)
@@ -30,6 +31,13 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 /// | `Option` without it | optional and nullable | null for `None` |
 /// | with `default` alone | optional | always there |
 /// | any other | required | always there |
+///
+/// A field that its predicate has left out reads as its serde default, or as `None` when it is an
+/// `Option`. Without either, a message that lacks the field cannot be read: the error is
+/// `required`, where serde says that the field is missing, and `#[serde(default)]` is the remedy.
+/// That refusal belongs to the Rust type and not to the format. The message is valid under the
+/// schema, and a peer or a [`Codec`](https://docs.rs/hyperfly-core/latest/hyperfly_core/struct.Codec.html)
+/// reads it.
 ///
 /// `rename`, `rename_all`, `rename_all_fields`, `flatten`, `skip`, and `try_from` or `from` with
 /// `into` mean what they mean to serde. A schema is closed, so nothing unknown can arrive:
@@ -54,6 +62,16 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 ///   field there, else its `Default`, else a blank value.
 ///   `#[hyperfly(skip = "path")]` calls a function for it.
 /// - `#[hyperfly(only(a, b))]` on a struct or variant leaves out all fields but these.
+///
+/// What serde and this derive do not have in common, apart from what the format itself decides:
+///
+/// - A `None` that its predicate would write, in a field that reads as `None` when it is missing,
+///   is left out instead of being written as null. Both read the same.
+/// - A field whose type is a struct of one unnamed `Option` may be missing, like the `Option`.
+/// - An `f32` is sent as the number it is. JSON text rounds it to fewer digits, so a peer reads
+///   0.10000000149011612 here where it reads 0.1 there.
+/// - A map that repeats a key is an error, and so is an `Option` of an `Option`, which has two
+///   nulls and one JSON form. The latter does not compile.
 ///
 /// The rest is rarely needed:
 ///
@@ -169,31 +187,43 @@ fn expand(input: DeriveInput) -> Result<TokenStream> {
 /// A type that travels as another one.
 fn convert(target: &Target, via: &Type, infallible: bool) -> TokenStream {
     let lib = &target.lib;
-    let blank = match &target.attrs.blank {
-        Some(Fallback::Path(path)) => quote!(#path()),
-        None if infallible => {
-            quote!(<Self as ::core::convert::From<#via>>::from(<#via as #lib::Typed>::blank()))
-        }
-        _ => quote!(<Self as ::core::default::Default>::default()),
+    let name = target.ident.unraw().to_string();
+    let (blank, depth) = match &target.attrs.blank {
+        Some(Fallback::Path(path)) => (quote!(#path()), quote!(1)),
+        None if infallible => (
+            quote!(<Self as ::core::convert::From<#via>>::from(<#via as #lib::Typed>::blank())),
+            quote!(1 + <#via as #lib::Typed>::BLANK_DEPTH),
+        ),
+        _ => (
+            quote!(<Self as ::core::default::Default>::default()),
+            quote!(1),
+        ),
     };
     let typed = target.implement(
         "Typed",
         quote! {
             const CLASS: #lib::Class = <#via as #lib::Typed>::CLASS;
             const OWN_NULL: bool = <#via as #lib::Typed>::OWN_NULL;
+            const BLANK_DEPTH: usize = #depth;
 
             fn blank() -> Self {
-                const { #lib::assert_via::<#via>() };
+                const {
+                    #lib::assert_via::<#via>();
+                    ::core::assert!(<Self as #lib::Typed>::BLANK_DEPTH > 0);
+                };
                 #blank
             }
             fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
-                <#via as #lib::Typed>::node(shapes)
+                shapes.wrapper::<Self>(#name, <#via as #lib::Typed>::node)
             }
             fn read(&mut self, reader: &mut #lib::Reader<'_>) {
                 #lib::read_via::<Self, #via>(self, reader);
             }
             fn view(&self) -> #lib::Ref<'_> {
                 #lib::Ref::Via(self, 0)
+            }
+            fn null() -> #lib::Ref<'static> {
+                <#via as #lib::Typed>::null()
             }
         },
     );

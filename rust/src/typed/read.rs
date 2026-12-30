@@ -4,8 +4,12 @@
 //! blank value and every loop ends; the codec looks at the failure once, after the value. The
 //! generated code therefore holds no error handling at all.
 
-use super::table::{Table, INDEX, NULLABLE, ON_NULL, OPTIONAL};
+use super::table::{Table, INDEX, NEEDED, NULLABLE, ON_NULL, OPTIONAL};
 use crate::wire::{ErrorCode, Limits, INT_MAX, INT_MIN};
+
+/// How many bytes of memory lists reserve ahead for each byte of a message. Values are larger in
+/// memory than on the wire; a page of BetterOffice takes about 20 times its message.
+const ROOM: usize = 32;
 
 /// The input of [`Typed::read`](super::Typed::read).
 pub struct Reader<'a> {
@@ -21,6 +25,8 @@ pub struct Reader<'a> {
     depth: u32,
     items: u64,
     bytes: u64,
+    /// The bytes that lists may still reserve before they have elements to fill them.
+    room: usize,
     limits: &'a Limits,
     size: usize,
     failure: Option<(ErrorCode, usize)>,
@@ -52,6 +58,7 @@ impl<'a> Reader<'a> {
             depth: 0,
             items: limits.max_total_items,
             bytes: limits.byte_budget(body.len()),
+            room: body.len().saturating_mul(ROOM),
             limits,
             size: 0,
             failure: None,
@@ -222,7 +229,7 @@ impl<'a> Reader<'a> {
             self.fail(ErrorCode::Range);
             return "";
         };
-        self.charge(text.len(), reference & 1 == 0);
+        self.charge(text.len() as u64, reference & 1 == 0);
         text
     }
 
@@ -253,8 +260,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Charges the bytes of a value; one that is new to the body is held to `maxByteLength`.
-    fn charge(&mut self, size: usize, new: bool) {
-        let size = size as u64;
+    fn charge(&mut self, size: u64, new: bool) {
         if (new && size > self.limits.max_byte_length) || size > self.bytes {
             self.fail(ErrorCode::Limit);
         } else {
@@ -264,12 +270,13 @@ impl<'a> Reader<'a> {
 
     /// A `bytes` value.
     pub fn bytes(&mut self) -> &'a [u8] {
-        let size = usize::try_from(self.uvarint()).unwrap_or(usize::MAX);
+        let size = self.uvarint();
         self.charge(size, true);
         if self.failed() {
             return &[];
         }
-        self.take(size)
+        // What a 32-bit host cannot address is not there either.
+        self.take(usize::try_from(size).unwrap_or(usize::MAX))
     }
 
     /// The index of an enum member or a variant, below `count`.
@@ -281,6 +288,18 @@ impl<'a> Reader<'a> {
             return 0;
         }
         index as u32
+    }
+
+    /// Whether the next node, a `json`, is null; the null is then read.
+    #[inline(never)]
+    pub fn null(&mut self) -> bool {
+        match self.rest {
+            [0, rest @ ..] => {
+                self.rest = rest;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The marker of a nullable: whether a value follows. Then [`Self::leave`] ends it.
@@ -317,12 +336,16 @@ impl<'a> Reader<'a> {
         self.depth -= 1;
     }
 
-    /// How many of `count` announced elements of `size` bytes to make room for. A count is only
-    /// known to be payable at one byte each, which for large elements would reserve many times
-    /// the input, and WebAssembly never gives memory back.
+    /// How many of the `count` elements a list has announced to make room for, at `size` bytes
+    /// each: as many as the message can pay for. A count is only known to be payable at one byte
+    /// each, while an element can be large, and the lists around this one have made their room
+    /// already. So all of them share [`ROOM`] bytes for each one of the message, and grow as they
+    /// fill after that: WebAssembly never gives memory back.
     #[inline(never)]
-    pub fn room(&self, count: usize, size: usize) -> usize {
-        count.min(self.rest.len() / (size / 8 + 1) + 1)
+    pub fn room(&mut self, count: usize, size: usize) -> usize {
+        let count = count.min(self.room / size.max(1));
+        self.room -= count * size;
+        count
     }
 
     fn bitmap(&mut self, flags: usize) -> &'a [u8] {
@@ -352,31 +375,40 @@ impl<'a> Reader<'a> {
     /// A field whose table entry asks for it is reported when it is null, with [`ON_NULL`] added.
     #[inline(never)]
     pub fn next(&mut self, walk: &mut FieldWalk<'a>) -> usize {
-        while !self.failed() {
-            let Some(&entry) = walk.entries.next() else {
-                break;
-            };
-            let mut absent = false;
-            if entry & OPTIONAL != 0 {
-                absent = !bit(walk.present, walk.optional);
-                walk.optional += 1;
-            }
-            if entry & NULLABLE != 0 {
-                let null = bit(walk.null, walk.nullable);
-                walk.nullable += 1;
-                if null && absent {
-                    self.fail(ErrorCode::Bitmap);
-                    break;
-                }
-                if null {
-                    if entry & ON_NULL != 0 {
-                        return usize::from(entry & (INDEX | ON_NULL));
+        if !self.failed() {
+            for &entry in walk.entries.by_ref() {
+                let mut absent = false;
+                if entry & OPTIONAL != 0 {
+                    absent = !bit(walk.present, walk.optional);
+                    walk.optional += 1;
+                    // Most fields of a large struct are absent and ask for nothing else.
+                    if absent && entry & (NULLABLE | NEEDED) == 0 {
+                        continue;
                     }
-                    continue;
                 }
-            }
-            if !absent && self.child() {
-                return usize::from(entry & INDEX);
+                if entry & NULLABLE != 0 {
+                    let null = bit(walk.null, walk.nullable);
+                    walk.nullable += 1;
+                    if null && absent {
+                        self.fail(ErrorCode::Bitmap);
+                        break;
+                    }
+                    if null {
+                        if entry & ON_NULL != 0 {
+                            return usize::from(entry & (INDEX | ON_NULL));
+                        }
+                        continue;
+                    }
+                }
+                if absent {
+                    if entry & NEEDED == 0 {
+                        continue;
+                    }
+                    self.fail(ErrorCode::Required);
+                } else if self.child() {
+                    return usize::from(entry & INDEX);
+                }
+                break;
             }
         }
         self.depth -= 1;

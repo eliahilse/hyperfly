@@ -261,11 +261,12 @@ impl<'t> Record<'t> {
             } = member;
             match member.role {
                 Role::Travels => {
-                    let missing = match (&attrs.predicate, &attrs.fallback) {
-                        (Some(_), _) => quote!(Skipped),
-                        (None, Some(_)) => quote!(Default),
-                        (None, None) if self.defaults => quote!(Default),
-                        (None, None) => quote!(Never),
+                    let default = attrs.fallback.is_some() || self.defaults;
+                    let missing = match (&attrs.predicate, default) {
+                        (Some(_), true) => quote!(Skipped),
+                        (Some(_), false) => quote!(Lost),
+                        (None, true) => quote!(Default),
+                        (None, false) => quote!(Never),
                     };
                     let plain = self.is_plain(member);
                     let (wire, finite) = (self.wire(member), attrs.finite);

@@ -68,6 +68,9 @@ fn failure(code: ErrorCode, at: usize) -> Error {
     }
     let mut message = String::from("body byte ");
     message.extend(digits.iter().rev().map(|digit| char::from(*digit)));
+    if code == ErrorCode::Required {
+        message.push_str(": a field is missing; `#[serde(default)]` lets it be read without");
+    }
     Error::new(code, message)
 }
 
@@ -133,7 +136,8 @@ impl<T: Typed> TypedCodec<T> {
         }
     }
 
-    /// The first 16 bytes of the SHA-256 of the artifact, which every message starts with.
+    /// The first 16 bytes of the SHA-256 of the artifact, which every message starts with. These
+    /// are the bytes themselves; [`Codec::fingerprint`] spells them in hex.
     pub fn fingerprint(&self) -> &[u8; 16] {
         &self.fingerprint
     }

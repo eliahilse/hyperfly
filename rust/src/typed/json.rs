@@ -43,13 +43,17 @@ impl Typed for Number {
 }
 
 /// A number by its value: an integer in whatever form it is held, else a float. An integer outside
-/// the wire's domain stays one, which the encoder refuses.
+/// the wire's domain stays one, which the encoder refuses. With `arbitrary_precision`, which any
+/// crate of a program can switch on, that includes those outside `i64` and `u64`.
 fn view(number: &Number) -> Ref<'static> {
     if let Some(value) = number.as_i64() {
         return Ref::Signed(value);
     }
     if let Some(value) = number.as_u64() {
         return Ref::Unsigned(value);
+    }
+    if !number.is_f64() {
+        return Ref::Unfit;
     }
     let value = number.as_f64().unwrap_or(f64::NAN);
     whole(value).map_or(Ref::Float(value), Ref::Signed)
@@ -72,9 +76,6 @@ impl Typed for Value {
     }
     fn view(&self) -> Ref<'_> {
         Ref::Json(self)
-    }
-    fn is_null(&self) -> bool {
-        Value::is_null(self)
     }
     fn null() -> Ref<'static> {
         Ref::Json(&Value::Null)

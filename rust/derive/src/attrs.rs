@@ -43,6 +43,10 @@ pub enum Place {
     /// Any other variant.
     Variant,
     Field,
+    /// The only field of a struct or variant, which is the struct or variant itself in JSON.
+    Inner,
+    /// A field that a struct which is its only field leaves out.
+    Beside,
 }
 
 impl Place {
@@ -108,6 +112,8 @@ impl Place {
                 ],
                 &["blank", "ignore_serde", "null_if_not_finite", "skip", "via"],
             ),
+            Place::Inner => (&["bound"], &["ignore_serde"]),
+            Place::Beside => (&["bound", "default", "skip"], &["ignore_serde", "skip"]),
         }
     }
 }
@@ -441,17 +447,16 @@ impl Attrs {
     /// Reports the first serde attribute the schema cannot express, unless the item says that it
     /// does not matter.
     pub fn check(&self, item: &str) -> Result<()> {
-        let Some(refusal) = self.refusals.first() else {
-            return Ok(());
-        };
-        let Refusal { span, key, reason } = refusal;
-        let code = matches!(key.as_str(), "with" | "serialize_with" | "deserialize_with");
-        if self.ignore_serde || (code && self.via.is_some()) {
-            return Ok(());
+        for Refusal { span, key, reason } in &self.refusals {
+            let code = matches!(key.as_str(), "with" | "serialize_with" | "deserialize_with");
+            if self.ignore_serde || (code && self.via.is_some()) {
+                continue;
+            }
+            return Err(Error::new(
+                *span,
+                format!("serde attribute `{key}` on {item} {reason}"),
+            ));
         }
-        Err(Error::new(
-            *span,
-            format!("serde attribute `{key}` on {item} {reason}"),
-        ))
+        Ok(())
     }
 }

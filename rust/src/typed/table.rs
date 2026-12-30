@@ -8,8 +8,11 @@ pub const OPTIONAL: u16 = 1 << 15;
 pub const NULLABLE: u16 = 1 << 14;
 /// An entry whose field must be told about a null, because its blank value means something else.
 pub const ON_NULL: u16 = 1 << 13;
+/// An optional entry whose field cannot do without a value: the writer leaves it out, and the type
+/// does not say what it reads as then.
+pub const NEEDED: u16 = 1 << 12;
 /// The bits of an entry that number the field for [`Fields::read_at`](super::Fields::read_at).
-pub const INDEX: u16 = ON_NULL - 1;
+pub const INDEX: u16 = NEEDED - 1;
 
 /// The travelling fields of one struct.
 pub struct Table {
@@ -211,7 +214,7 @@ impl Table {
             }
             i += 1;
         }
-        assert!(span <= INDEX as usize, "a struct has more than 8191 fields");
+        assert!(span <= INDEX as usize, "a struct has more than 4095 fields");
         assert!(
             !shared(parts),
             "two flattened structs have a field of the same name; leave one out with `#[hyperfly(only(…))]`"

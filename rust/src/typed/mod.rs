@@ -71,17 +71,17 @@ mod walk;
 mod write;
 
 pub use codec::TypedCodec;
-pub use read::Reader;
-pub use schema::Shapes;
 pub use types::{Bytes, Key};
-pub use view::{Entries, Items, Ref, Struct, Via};
 pub use walk::{hash, same, walk, Event};
 
 #[cfg(feature = "derive")]
 pub use hyperfly_derive::Typed;
 
 use crate::ir::{Field, Node};
+use read::Reader;
+use schema::Shapes;
 use table::Table;
+use view::{Entries, Items, Ref, Struct};
 
 /// What tells the variants of a `oneOf` apart: the kind of value a type is in JSON.
 #[doc(hidden)]
@@ -99,8 +99,9 @@ pub enum Class {
 
 /// A type with a schema that reads and writes itself.
 ///
-/// Derive it. The methods are the plumbing between the derive and the shared code; a type of
-/// another crate travels through `#[hyperfly(via = "Type")]` instead of an implementation by hand.
+/// It is there to be derived and to be named in bounds. What an implementation consists of belongs
+/// to the derive and changes with it, so it cannot be written by hand; a type of another crate
+/// travels through `#[hyperfly(via = "Type")]`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no hyperfly schema",
     label = "`Typed` is not implemented for `{Self}`",
@@ -129,9 +130,11 @@ pub trait Typed: Sized + 'static {
 
     /// A value to read into: empty, zero or one of the variants. It reaches the caller of a codec
     /// only in fields that do not travel.
+    #[doc(hidden)]
     fn blank() -> Self;
 
     /// The schema of the type.
+    #[doc(hidden)]
     fn node(shapes: &mut Shapes) -> Node;
 
     /// The schema of a struct field of this type, whose flags say what an `Option` would.
@@ -141,6 +144,7 @@ pub trait Typed: Sized + 'static {
     }
 
     /// Reads a value over `self`.
+    #[doc(hidden)]
     fn read(&mut self, reader: &mut Reader<'_>);
 
     /// Reads a value.
@@ -165,6 +169,7 @@ pub trait Typed: Sized + 'static {
     fn set_null(&mut self) {}
 
     /// The value, to write it.
+    #[doc(hidden)]
     fn view(&self) -> Ref<'_>;
 
     /// The value as a struct field.
@@ -172,13 +177,6 @@ pub trait Typed: Sized + 'static {
     #[inline]
     fn view_field(&self) -> Ref<'_> {
         self.view()
-    }
-
-    /// Whether the value is the null of a type with [`Self::OWN_NULL`].
-    #[doc(hidden)]
-    #[inline]
-    fn is_null(&self) -> bool {
-        false
     }
 
     /// How the `None` of an option of this type is written.
@@ -191,6 +189,7 @@ pub trait Typed: Sized + 'static {
 
 /// A [`Typed`] struct with named fields, which can be flattened into another and be a variant of
 /// a tagged enum.
+#[doc(hidden)]
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a struct with a hyperfly schema",
     label = "only a struct with named fields that derives `Typed` can be flattened or be a variant of a tagged enum"
@@ -333,6 +332,42 @@ pub trait Fields: Typed {
 /// #[derive(Typed)]
 /// struct Twice { value: Vec<Option<u8>> }
 /// hyperfly_core::typed::TypedCodec::<Twice>::schema();
+/// ```
+/// The same as a field, however the field is left out:
+/// ```compile_fail
+/// use hyperfly_core::typed::{Typed, TypedCodec};
+/// #[derive(Typed)]
+/// struct Twice { value: Option<Option<u8>> }
+/// TypedCodec::<Twice>::with_fingerprint([0; 16], hyperfly_core::Limits::default()).decode(&[]);
+/// ```
+/// ```compile_fail
+/// use hyperfly_core::typed::{Typed, TypedCodec};
+/// #[derive(Typed)]
+/// struct Twice {
+///     #[serde(default, skip_serializing_if = "Option::is_none")]
+///     value: Option<Option<u8>>,
+/// }
+/// TypedCodec::<Twice>::with_fingerprint([0; 16], hyperfly_core::Limits::default()).decode(&[]);
+/// ```
+/// ```compile_fail
+/// use hyperfly_core::typed::{Typed, TypedCodec};
+/// #[derive(Typed)]
+/// struct Maybe(Option<u8>);
+/// #[derive(Typed)]
+/// struct Twice { value: Option<Maybe> }
+/// TypedCodec::<Twice>::with_fingerprint([0; 16], hyperfly_core::Limits::default()).decode(&[]);
+/// ```
+/// ```
+/// use hyperfly_core::typed::{Typed, TypedCodec};
+/// #[derive(Typed)]
+/// struct Maybe(Option<u8>);
+/// #[derive(Typed)]
+/// struct Twice {
+///     #[serde(default, skip_serializing_if = "Option::is_none")]
+///     value: Option<u8>,
+///     maybe: Maybe,
+/// }
+/// TypedCodec::<Twice>::with_fingerprint([0; 16], hyperfly_core::Limits::default()).decode(&[]);
 /// ```
 /// A converted type with nothing to read over:
 /// ```compile_fail

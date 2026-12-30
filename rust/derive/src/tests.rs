@@ -182,13 +182,74 @@ fn an_attribute_without_a_meaning_is_refused_by_name() {
 }
 
 #[test]
+fn every_refused_attribute_of_a_field_counts() {
+    // The conversion answers `with`, and nothing answers the other one.
+    let message = refused(&field(
+        r#"#[serde(with = "path", skip_serializing)] #[hyperfly(via = "Text")]"#,
+    ));
+    assert!(message.contains("`skip_serializing`"), "{message}");
+    let message = refused(&field(
+        r#"#[serde(serialize_with = "path", alias = "w")] #[hyperfly(via = "Text")]"#,
+    ));
+    assert!(message.contains("`alias`"), "{message}");
+}
+
+#[test]
+fn the_field_of_a_newtype_is_looked_at() {
+    let variant =
+        |attribute: &str| format!(r#"#[serde(tag = "kind")] enum E {{ A(#[{attribute}] X), B }}"#);
+    let newtype = |attribute: &str| format!("struct S(#[{attribute}] u8);");
+    for attribute in [
+        r#"serde(with = "m")"#,
+        r#"serde(deserialize_with = "m")"#,
+        "serde(skip)",
+        "serde(default)",
+        r#"serde(rename = "x")"#,
+        r#"serde(skip_serializing_if = "p")"#,
+        "serde(flatten)",
+        r#"hyperfly(via = "Text")"#,
+        "hyperfly(skip)",
+        "hyperfly(null_if_not_finite)",
+        r#"hyperfly(blank = "p")"#,
+    ] {
+        let key: String = attribute
+            .split('(')
+            .nth(1)
+            .unwrap()
+            .chars()
+            .take_while(|letter| letter.is_alphanumeric() || *letter == '_')
+            .collect();
+        let message = refused(&variant(attribute));
+        assert!(message.contains(&format!("`{key}`")), "{message}");
+        assert!(message.contains("variant `A`"), "{message}");
+        let message = refused(&newtype(attribute));
+        assert!(!message.is_empty(), "{message}");
+    }
+    accepted(&variant(r#"serde(with = "m")] #[hyperfly(ignore_serde)"#));
+    accepted(&newtype(r#"serde(with = "m")] #[hyperfly(ignore_serde)"#));
+}
+
+#[test]
+fn a_struct_of_several_unnamed_fields_is_a_list_whatever_is_skipped() {
+    let refuse = |source: &str| {
+        let message = refused(source);
+        assert!(message.contains("list"), "{message}");
+    };
+    refuse("struct S(u8, #[serde(skip)] PhantomData<u8>);");
+    refuse("struct S(u8, #[hyperfly(skip)] u8);");
+    accepted("#[serde(transparent)] struct S(u8, #[serde(skip)] PhantomData<u8>);");
+    // serde looks past this one without being told.
+    accepted("#[serde(transparent)] struct S(u8, std::marker::PhantomData<u8>);");
+    accepted("#[serde(transparent)] struct S { a: u8, b: PhantomData<u8> }");
+}
+
+#[test]
 fn structs_need_named_fields() {
     assert!(refused("struct S;").contains("without fields"));
     assert!(refused("struct S(u8, u8);").contains("several unnamed fields"));
     assert!(refused("struct S<'a> { a: &'a str }").contains("cannot borrow"));
     assert!(refused("union U { a: u8 }").contains("union"));
     accepted("struct S(u8);");
-    accepted("struct S(u8, #[serde(skip)] PhantomData<u8>);");
 }
 
 #[test]
