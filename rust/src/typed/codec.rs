@@ -2,6 +2,7 @@ use super::{schema, write, Reader, Typed};
 use crate::codec::{Codec, CompileOptions, HEADER_SIZE, MAGIC, WIRE_VERSION};
 use crate::ir::{fingerprint_of, Node, Plan};
 use crate::wire::{Error, ErrorCode, Limits, Result};
+use std::fmt;
 use std::marker::PhantomData;
 
 /// Reads and writes values of one [`Typed`] type.
@@ -28,6 +29,25 @@ pub struct TypedCodec<T> {
     fingerprint: [u8; 16],
     limits: Limits,
     value: PhantomData<fn() -> T>,
+}
+
+impl<T> Clone for TypedCodec<T> {
+    fn clone(&self) -> Self {
+        TypedCodec {
+            fingerprint: self.fingerprint,
+            limits: self.limits.clone(),
+            value: PhantomData,
+        }
+    }
+}
+
+impl<T> fmt::Debug for TypedCodec<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TypedCodec")
+            .field("fingerprint", &hex(&self.fingerprint))
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The room for a message that is being written. Most messages that are sent often fit, and need

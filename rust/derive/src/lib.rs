@@ -31,9 +31,11 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 /// | with `default` alone | optional | always there |
 /// | any other | required | always there |
 ///
-/// `rename`, `rename_all`, `rename_all_fields`, `flatten`, `skip`, `try_from` or `from` with
-/// `into`, `other` and `deny_unknown_fields` mean what they mean to serde. An attribute the schema
-/// cannot express, such as `with`, does not compile until one of these says what to do:
+/// `rename`, `rename_all`, `rename_all_fields`, `flatten`, `skip`, and `try_from` or `from` with
+/// `into` mean what they mean to serde. A schema is closed, so nothing unknown can arrive:
+/// `deny_unknown_fields` holds without being said, and a variant with `other` is one like the
+/// rest. An attribute the schema cannot express, such as `with`, does not compile until one of
+/// these says what to do:
 ///
 /// - `#[hyperfly(via = "Type")]` on a field or type: it travels as `Type`, through
 ///   `Clone + Into<Type>` and `TryFrom<Type>`. On an `Option<T>` field it converts the `T`. A

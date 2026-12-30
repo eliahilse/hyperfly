@@ -128,80 +128,88 @@ fn step(value: Ref<'_>, visit: &mut dyn FnMut(Event<'_>)) {
 /// assert_ne!(hash(&vec![1u32, 2]), hash(&vec![2u32, 1]));
 /// ```
 pub fn hash<T: Typed>(value: &T) -> u64 {
-    let mut hasher = Hasher::default();
+    let mut hasher = Hasher {
+        state: SEED,
+        open: Vec::new(),
+        entries: Vec::new(),
+    };
     walk(value, &mut |event| hasher.event(event));
     hasher.state
 }
 
+/// Where every hash starts. Zero would stay zero for a value of zeros.
+const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
 /// Hashes events. The entries of a map are hashed one by one and added up, so that their order
 /// does not count.
-#[derive(Default)]
 struct Hasher {
     state: u64,
     /// For every open container: the state before it and, inside a map, the sum of the entries
     /// that are complete.
     open: Vec<(u64, u64)>,
-    /// How many containers are open since the last map entry began, for each open map.
-    keys: Vec<usize>,
+    /// For every map entry that is being hashed: how many containers were open when it began.
+    entries: Vec<usize>,
 }
 
 impl Hasher {
-    fn word(&mut self, word: u64) {
-        self.state = (self.state.rotate_left(23) ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    /// Mixes in a number. `kind` keeps values of different kinds apart, such as null and 1.
+    fn mix(&mut self, kind: u64, value: u64) {
+        let state = self.state.wrapping_add(kind).rotate_left(23) ^ value;
+        self.state = state.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         self.state ^= self.state >> 29;
     }
 
-    fn bytes(&mut self, bytes: &[u8]) {
-        self.word(bytes.len() as u64);
+    fn bytes(&mut self, kind: u64, bytes: &[u8]) {
+        self.mix(kind, bytes.len() as u64);
         for chunk in bytes.chunks(8) {
             let word = chunk.iter().rev();
-            self.word(word.fold(0, |word, byte| word << 8 | u64::from(*byte)));
+            self.mix(0, word.fold(0, |word, byte| word << 8 | u64::from(*byte)));
         }
     }
 
-    /// Adds the entry that has just ended to the sum of its map.
-    fn end_entry(&mut self) {
-        if self.keys.last() == Some(&self.open.len()) {
-            self.keys.pop();
-            let entry = std::mem::take(&mut self.state);
+    /// Adds the map entry that has just ended, if one has, to the sum of its map.
+    fn end_entry(&mut self) -> bool {
+        let ended = self.entries.last() == Some(&self.open.len());
+        if ended {
+            self.entries.pop();
             if let Some((_, sum)) = self.open.last_mut() {
-                *sum = sum.wrapping_add(entry | 1);
+                *sum = sum.wrapping_add(self.state);
             }
         }
+        ended
     }
 
     fn event(&mut self, event: Event<'_>) {
         match event {
-            Event::Null => self.word(1),
-            Event::Bool(value) => self.word(2 + u64::from(value)),
-            Event::Unsigned(value) => self.word(value),
-            Event::Signed(value) => self.word(value as u64),
-            Event::Float(value) => self.word(value.to_bits()),
-            Event::Str(value) => self.bytes(value.as_bytes()),
-            Event::Bytes(value) => self.bytes(value),
-            Event::Variant(index) => self.word(u64::from(index)),
-            Event::Field(number) => self.word(number as u64),
+            Event::Null => self.mix(1, 0),
+            Event::Bool(value) => self.mix(2, value.into()),
+            Event::Unsigned(value) => self.mix(3, value),
+            Event::Signed(value) => self.mix(3, value as u64),
+            Event::Float(value) => self.mix(4, value.to_bits()),
+            Event::Str(value) => self.bytes(5, value.as_bytes()),
+            Event::Bytes(value) => self.bytes(6, value),
+            Event::Variant(index) => self.mix(7, index.into()),
+            Event::Field(number) => self.mix(8, number as u64),
             Event::Open(count) => {
-                self.word(count as u64);
+                self.mix(9, count as u64);
                 self.open.push((self.state, 0));
             }
             Event::Struct => self.open.push((self.state, 0)),
             Event::Key(key) => {
                 self.end_entry();
-                self.state = 0;
-                self.keys.push(self.open.len());
-                self.bytes(key.as_bytes());
+                self.entries.push(self.open.len());
+                self.state = SEED;
+                self.bytes(5, key.as_bytes());
             }
             Event::Close => {
-                let entries = self.keys.last() == Some(&self.open.len());
-                self.end_entry();
+                let map = self.end_entry();
                 if let Some((before, sum)) = self.open.pop() {
-                    if entries {
+                    if map {
                         self.state = before;
-                        self.word(sum);
+                        self.mix(0, sum);
                     }
                 }
-                self.word(3);
+                self.mix(10, 0);
             }
         }
     }
