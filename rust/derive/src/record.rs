@@ -1,0 +1,623 @@
+//! The fields of a struct or of a struct variant.
+
+use crate::attrs::{Attrs, Fallback, Rule};
+use crate::Target;
+use proc_macro2::{Literal, TokenStream, TokenTree};
+use quote::{format_ident, quote, ToTokens};
+use syn::ext::IdentExt;
+use syn::{Error, Field, GenericArgument, Ident, PathArguments, Result, Type};
+
+/// `ON_NULL` of the library, which patterns need as a number.
+const ON_NULL: usize = 1 << 13;
+
+enum Role {
+    /// Has a place in the schema.
+    Travels,
+    /// Lends its fields to the struct.
+    Flat,
+    /// Is known to serde but stays out of the schema.
+    Hidden,
+    /// Is unknown to serde as well.
+    Ignored,
+}
+
+struct Member {
+    ident: Ident,
+    /// The variable of the field where there is no `self` to reach it through.
+    binding: Ident,
+    ty: Type,
+    name: String,
+    attrs: Attrs,
+    role: Role,
+}
+
+pub struct Record<'t> {
+    target: &'t Target,
+    members: Vec<Member>,
+    /// Whether the struct itself has a serde default, which gives every field one.
+    defaults: bool,
+}
+
+/// How generated code reaches the fields.
+#[derive(Clone, Copy)]
+pub enum Access {
+    /// Through `self`.
+    Own,
+    /// Through variables that hold the fields.
+    Values,
+    /// Through variables that refer to the fields.
+    Borrowed,
+}
+
+/// The `T` of an `Option<T>`, going by how the type is written.
+fn option(ty: &Type) -> Option<&Type> {
+    let Type::Path(path) = ty else { return None };
+    let last = path.path.segments.last()?;
+    if last.ident != "Option" {
+        return None;
+    }
+    match &last.arguments {
+        PathArguments::AngleBracketed(arguments) => match arguments.args.first()? {
+            GenericArgument::Type(inner) => Some(inner),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether the blank value of a type holds no other value, going by how the type is written.
+pub fn is_shallow(ty: &Type) -> bool {
+    const SHALLOW: &[&str] = &[
+        "bool", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "f32",
+        "f64", "String", "Option", "Vec", "BTreeMap", "HashMap", "Map", "Value", "Number", "Bytes",
+    ];
+    match ty {
+        Type::Path(path) => path
+            .path
+            .segments
+            .last()
+            .is_some_and(|last| SHALLOW.iter().any(|name| last.ident == name)),
+        _ => false,
+    }
+}
+
+/// Whether a type is written with this name in it.
+pub fn mentions(ty: &impl ToTokens, name: &Ident) -> bool {
+    fn within(tokens: TokenStream, name: &Ident) -> bool {
+        tokens.into_iter().any(|token| match token {
+            TokenTree::Ident(ident) => ident == *name,
+            TokenTree::Group(group) => within(group.stream(), name),
+            _ => false,
+        })
+    }
+    within(ty.to_token_stream(), name)
+}
+
+/// Whether a name can be a field of a struct (wire-v0 §4.10).
+pub fn check_name(name: &str, at: &impl ToTokens) -> Result<()> {
+    let index = name == "0"
+        || (!name.starts_with('0') && name.parse::<u32>().is_ok_and(|index| index < u32::MAX));
+    let digits = !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit());
+    if name.is_empty() || name == "__proto__" || (digits && index) {
+        return Err(Error::new_spanned(
+            at,
+            format!("`{name}` cannot be the name of a field in a schema"),
+        ));
+    }
+    Ok(())
+}
+
+impl<'t> Record<'t> {
+    /// `container` holds the attributes that list the travelling fields.
+    pub fn new<'f>(
+        target: &'t Target,
+        fields: impl IntoIterator<Item = &'f Field>,
+        rule: Option<Rule>,
+        container: &Attrs,
+    ) -> Result<Record<'t>> {
+        let mut members: Vec<Member> = Vec::new();
+        for (number, field) in fields.into_iter().enumerate() {
+            let Some(ident) = field.ident.clone() else {
+                return Err(Error::new_spanned(field, "expected a named field"));
+            };
+            let attrs = Attrs::parse(&field.attrs)?;
+            let plain = ident.unraw().to_string();
+            let name = match (&attrs.rename, rule) {
+                (Some(name), _) => name.clone(),
+                (None, Some(rule)) => rule.field(&plain),
+                (None, None) => plain,
+            };
+            let left_out = attrs.unsent.is_some()
+                || container
+                    .only
+                    .as_ref()
+                    .is_some_and(|only| !only.contains(&ident));
+            let role = if attrs.skip {
+                Role::Ignored
+            } else if left_out {
+                Role::Hidden
+            } else if attrs.flatten {
+                Role::Flat
+            } else {
+                Role::Travels
+            };
+            members.push(Member {
+                binding: format_ident!("__field{number}"),
+                ty: field.ty.clone(),
+                ident,
+                name,
+                attrs,
+                role,
+            });
+        }
+        if let Some(only) = &container.only {
+            for name in only {
+                if !members.iter().any(|member| member.ident == *name) {
+                    return Err(Error::new(name.span(), "there is no field of this name"));
+                }
+            }
+        }
+        let record = Record {
+            target,
+            members,
+            defaults: container.fallback.is_some(),
+        };
+        record.check()?;
+        Ok(record)
+    }
+
+    fn check(&self) -> Result<()> {
+        let mut names: Vec<&str> = Vec::new();
+        for member in &self.members {
+            let Member {
+                ident, name, attrs, ..
+            } = member;
+            if matches!(member.role, Role::Travels | Role::Flat) {
+                attrs.check(&format!("field `{ident}`"))?;
+            }
+            match member.role {
+                Role::Travels => {
+                    check_name(name, ident)?;
+                    if names.contains(&name.as_str()) {
+                        return Err(Error::new(
+                            ident.span(),
+                            format!("two fields are named `{name}`"),
+                        ));
+                    }
+                    names.push(name);
+                    if attrs.finite && attrs.via.is_some() {
+                        return Err(Error::new(
+                            ident.span(),
+                            "`null_if_not_finite` is for a number, not for a converted value",
+                        ));
+                    }
+                }
+                Role::Flat => {
+                    if attrs.via.is_some() || attrs.finite || attrs.predicate.is_some() {
+                        return Err(Error::new(
+                            ident.span(),
+                            format!("the fields of the flattened `{ident}` travel one by one, so it cannot be left out or converted"),
+                        ));
+                    }
+                    if let Some(parameter) = self.target.generics.type_params().next() {
+                        return Err(Error::new(
+                            ident.span(),
+                            format!("`flatten` needs a type without parameters such as `{}`: its field table is laid out when it is declared", parameter.ident),
+                        ));
+                    }
+                }
+                Role::Hidden | Role::Ignored => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a travelling field has this name.
+    pub fn has(&self, name: &str) -> bool {
+        self.members
+            .iter()
+            .any(|member| matches!(member.role, Role::Travels) && member.name == name)
+    }
+
+    /// Whether a blank value of the struct contains no value of a type it does not know.
+    pub fn is_shallow(&self) -> bool {
+        self.members.iter().all(|member| {
+            !matches!(member.role, Role::Travels | Role::Flat) || is_shallow(&member.ty)
+        })
+    }
+
+    /// Whether a travelling field is of a type written with this name in it.
+    pub fn mentions(&self, name: &Ident) -> bool {
+        self.members.iter().any(|member| {
+            matches!(member.role, Role::Travels | Role::Flat) && mentions(&member.ty, name)
+        })
+    }
+
+    fn place(&self, member: &Member, access: Access) -> TokenStream {
+        let Member { ident, binding, .. } = member;
+        match access {
+            Access::Own => quote!(self.#ident),
+            Access::Values => quote!(#binding),
+            Access::Borrowed => quote!((*#binding)),
+        }
+    }
+
+    /// The type that travels for a field.
+    fn wire(&self, member: &Member) -> TokenStream {
+        match (&member.attrs.via, option(&member.ty)) {
+            (Some(via), Some(_)) => quote!(::core::option::Option<#via>),
+            (Some(via), None) => via.to_token_stream(),
+            (None, _) => member.ty.to_token_stream(),
+        }
+    }
+
+    /// The parts of the field table.
+    pub fn parts(&self) -> TokenStream {
+        let lib = &self.target.lib;
+        let parts = self.members.iter().filter_map(|member| {
+            let Member {
+                name, attrs, ty, ..
+            } = member;
+            match member.role {
+                Role::Travels => {
+                    let missing = match (&attrs.predicate, &attrs.fallback) {
+                        (Some(_), _) => quote!(Skipped),
+                        (None, Some(_)) => quote!(Default),
+                        (None, None) if self.defaults => quote!(Default),
+                        (None, None) => quote!(Never),
+                    };
+                    let plain = self.is_plain(member);
+                    let (wire, finite) = (self.wire(member), attrs.finite);
+                    Some(quote! {
+                        #lib::Part::Field(
+                            #name,
+                            #lib::flags::<#wire>(#lib::Missing::#missing, #plain, #finite),
+                        )
+                    })
+                }
+                Role::Flat => Some(quote! {
+                    #lib::Part::Flat(<#ty as #lib::Fields>::NAMES, <#ty as #lib::Fields>::TABLE)
+                }),
+                Role::Hidden if attrs.flatten => None,
+                Role::Hidden => Some(quote!(#lib::Part::Hidden(#name))),
+                Role::Ignored => None,
+            }
+        });
+        quote!(&[#(#parts),*])
+    }
+
+    /// Whether a missing `Option` field reads as `None`.
+    fn is_plain(&self, member: &Member) -> bool {
+        match member.attrs.fallback {
+            Some(Fallback::Default) => true,
+            Some(Fallback::Path(_)) => false,
+            None => !self.defaults,
+        }
+    }
+
+    /// The number of travelling fields, for an array length.
+    pub fn count(&self) -> TokenStream {
+        let (lib, parts) = (&self.target.lib, self.parts());
+        if self.flats().next().is_some() {
+            return quote!({ #lib::count(#parts) });
+        }
+        let count = self.travelling().count();
+        Literal::usize_unsuffixed(count).to_token_stream()
+    }
+
+    /// The field table, for a constant.
+    pub fn table(&self) -> TokenStream {
+        let (lib, parts, count) = (&self.target.lib, self.parts(), self.count());
+        quote!(&#lib::Table::new(const { &#lib::entries::<#count>(#parts) }, #parts))
+    }
+
+    fn travelling(&self) -> impl Iterator<Item = &Member> {
+        self.members
+            .iter()
+            .filter(|member| matches!(member.role, Role::Travels))
+    }
+
+    fn flats(&self) -> impl Iterator<Item = &Member> {
+        self.members
+            .iter()
+            .filter(|member| matches!(member.role, Role::Flat))
+    }
+
+    /// The flattened types.
+    pub fn flat_types(&self) -> impl Iterator<Item = &Type> {
+        self.flats().map(|member| &member.ty)
+    }
+
+    /// The schema of the fields, as a `Vec<Field>`. Uses `shapes`.
+    pub fn schema(&self) -> TokenStream {
+        let (lib, parts) = (&self.target.lib, self.parts());
+        let placed = self.members.iter().filter(|member| match member.role {
+            Role::Travels | Role::Flat => true,
+            Role::Hidden => !member.attrs.flatten,
+            Role::Ignored => false,
+        });
+        let steps = placed.enumerate().filter_map(|(at, member)| {
+            let (wire, ty) = (self.wire(member), &member.ty);
+            match member.role {
+                Role::Travels => Some(quote!(shapes.field::<#wire>(&mut fields, parts, #at);)),
+                Role::Flat => Some(quote!(shapes.flat::<#ty>(&mut fields, parts);)),
+                _ => None,
+            }
+        });
+        quote! {{
+            let parts: &[#lib::Part] = #parts;
+            #[allow(unused_mut)]
+            let mut fields = ::std::vec::Vec::new();
+            #(#steps)*
+            fields
+        }}
+    }
+
+    /// Statements that read the field `index` of `reader`.
+    pub fn read(&self, access: Access) -> TokenStream {
+        let lib = &self.target.lib;
+        let mut arms = Vec::new();
+        for (at, member) in self.travelling().enumerate() {
+            let (place, attrs) = (self.place(member, access), &member.attrs);
+            let index = Literal::usize_unsuffixed(at);
+            let read = match (&attrs.via, option(&member.ty)) {
+                (Some(via), Some(inner)) => {
+                    quote!(#lib::read_via_option::<#inner, #via>(&mut #place, reader))
+                }
+                (Some(via), None) => {
+                    let ty = &member.ty;
+                    quote!(#lib::read_via::<#ty, #via>(&mut #place, reader))
+                }
+                (None, _) if attrs.fallback.is_some() || self.defaults => {
+                    quote!(#lib::refill(&mut #place, reader))
+                }
+                (None, _) => quote!(#lib::Typed::read_field(&mut #place, reader)),
+            };
+            arms.push(quote!(#index => #read,));
+            // Keep in step with `flags` of the library.
+            let null = if attrs.finite {
+                quote!(#lib::Finite::not_finite(&mut #place))
+            } else if self.is_plain(member) {
+                continue;
+            } else if attrs.via.is_none() {
+                quote!(#lib::Typed::set_null(&mut #place))
+            } else if option(&member.ty).is_some() {
+                quote!(#place = ::core::option::Option::None)
+            } else {
+                continue;
+            };
+            let index = Literal::usize_unsuffixed(ON_NULL + at);
+            arms.push(quote!(#index => #null,));
+        }
+        let own = Literal::usize_unsuffixed(self.travelling().count());
+        let mut rest = TokenStream::new();
+        for member in self.flats().collect::<Vec<_>>().into_iter().rev() {
+            let (place, ty) = (self.place(member, access), &member.ty);
+            let read = quote!(#lib::Fields::read_at(&mut #place, index, reader));
+            rest = if rest.is_empty() {
+                read
+            } else {
+                quote! {
+                    match #lib::beyond::<#ty>(index) {
+                        ::core::option::Option::None => #read,
+                        ::core::option::Option::Some(index) => #rest,
+                    }
+                }
+            };
+        }
+        if !rest.is_empty() {
+            rest = quote!({ let index = index - #own; #rest });
+        } else {
+            rest = quote!({});
+        }
+        quote! {
+            match index {
+                #(#arms)*
+                _ => #rest
+            }
+        }
+    }
+
+    /// The field `index` as a `Ref`. `number` is added to the numbers of converted fields.
+    pub fn view(&self, access: Access, number: usize) -> TokenStream {
+        let lib = &self.target.lib;
+        let arms = self.travelling().enumerate().map(|(at, member)| {
+            let (place, attrs) = (self.place(member, access), &member.attrs);
+            let number = Literal::usize_unsuffixed(number + at);
+            let index = Literal::usize_unsuffixed(at);
+            let mut view = if attrs.via.is_some() {
+                quote!(#lib::Ref::Via(self, #number))
+            } else if attrs.finite {
+                quote!(#lib::Finite::finite(&#place))
+            } else {
+                quote!(#lib::Typed::view_field(&#place))
+            };
+            if let Some(predicate) = &attrs.predicate {
+                view = quote! {
+                    if #predicate(&#place) { #lib::Ref::Absent } else { #view }
+                };
+            }
+            quote!(#index => #view,)
+        });
+        let own = Literal::usize_unsuffixed(self.travelling().count());
+        let mut rest = TokenStream::new();
+        for member in self.flats().collect::<Vec<_>>().into_iter().rev() {
+            let (place, ty) = (self.place(member, access), &member.ty);
+            let view = quote!(#lib::Fields::as_struct(&#place).at(index));
+            rest = if rest.is_empty() {
+                view
+            } else {
+                quote! {
+                    match #lib::beyond::<#ty>(index) {
+                        ::core::option::Option::None => #view,
+                        ::core::option::Option::Some(index) => #rest,
+                    }
+                }
+            };
+        }
+        if rest.is_empty() {
+            rest = quote!(#lib::Ref::Absent);
+        } else {
+            rest = quote!({ let index = index - #own; #rest });
+        }
+        quote! {
+            match index {
+                #(#arms)*
+                _ => #rest,
+            }
+        }
+    }
+
+    /// Match arms that show the converted fields, by the numbers [`Self::view`] gave them.
+    pub fn converted(&self, access: Access, number: usize) -> Vec<TokenStream> {
+        let lib = &self.target.lib;
+        let mut arms = Vec::new();
+        for (at, member) in self.travelling().enumerate() {
+            let Some(via) = &member.attrs.via else {
+                continue;
+            };
+            let (place, wire) = (self.place(member, access), self.wire(member));
+            let number = Literal::usize_unsuffixed(number + at);
+            let clone = quote!(::core::clone::Clone::clone(&#place));
+            let value = match option(&member.ty) {
+                Some(inner) => quote! {
+                    ::core::option::Option::map(
+                        #clone,
+                        <#inner as ::core::convert::Into<#via>>::into,
+                    )
+                },
+                None => quote!(::core::convert::Into::into(#clone)),
+            };
+            arms.push(quote! {
+                #number => {
+                    let value: #wire = #value;
+                    visit(#lib::Typed::view_field(&value));
+                }
+            });
+        }
+        arms
+    }
+
+    /// The value a field has before it is read, or `None` when the default of the whole struct
+    /// gives it.
+    fn blank(&self, member: &Member) -> Option<TokenStream> {
+        let (lib, ty, attrs) = (&self.target.lib, &member.ty, &member.attrs);
+        let given = [&attrs.blank, &attrs.unsent, &attrs.fallback];
+        for fallback in given.into_iter().flatten() {
+            if let Fallback::Path(path) = fallback {
+                return Some(quote!(#path()));
+            }
+        }
+        if attrs.blank.is_some() || attrs.fallback.is_some() {
+            return Some(quote!(<#ty as ::core::default::Default>::default()));
+        }
+        if self.defaults {
+            return None;
+        }
+        Some(match member.role {
+            Role::Travels | Role::Flat if attrs.via.is_none() => {
+                quote!(<#ty as #lib::Typed>::blank())
+            }
+            _ => quote!((&&#lib::Pick::<#ty>::NEW).pick()),
+        })
+    }
+
+    /// The nesting of the blank values, as a list of numbers.
+    pub fn depths(&self) -> TokenStream {
+        let lib = &self.target.lib;
+        let types = self.members.iter().filter_map(|member| {
+            let own = matches!(member.role, Role::Travels | Role::Flat)
+                && member.attrs.via.is_none()
+                && member.attrs.fallback.is_none()
+                && member.attrs.blank.is_none()
+                && !self.defaults;
+            own.then_some(&member.ty)
+        });
+        quote!(&[#(<#types as #lib::Typed>::BLANK_DEPTH),*])
+    }
+
+    /// A blank value; `path` names the struct or variant and `base` is the default of the whole
+    /// struct.
+    pub fn build_blank(&self, path: TokenStream, base: Option<TokenStream>) -> TokenStream {
+        let lib = &self.target.lib;
+        let fields = self.members.iter().filter_map(|member| {
+            let (ident, blank) = (&member.ident, self.blank(member)?);
+            Some((ident, blank))
+        });
+        let (idents, blanks): (Vec<_>, Vec<_>) = fields.unzip();
+        let pick = quote! {
+            #[allow(unused_imports)]
+            use #lib::{PickBlank as _, PickDefault as _};
+        };
+        match base {
+            Some(base) => quote! {{
+                #pick
+                #[allow(unused_mut)]
+                let mut value: Self = #base;
+                #(value.#idents = #blanks;)*
+                value
+            }},
+            None => quote! {{
+                #pick
+                #path { #(#idents: #blanks),* }
+            }},
+        }
+    }
+
+    /// Statements that read the whole struct from `reader`, through `read`.
+    pub fn walk(&self, table: TokenStream, read: TokenStream) -> TokenStream {
+        let lib = &self.target.lib;
+        quote! {
+            let mut walk = reader.fields(#table);
+            loop {
+                match reader.next(&mut walk) {
+                    #lib::DONE => break,
+                    index => #read,
+                }
+            }
+        }
+    }
+
+    /// An expression that reads a struct variant.
+    pub fn take(&self, path: TokenStream) -> TokenStream {
+        let lib = &self.target.lib;
+        let bindings = self.members.iter().map(|member| &member.binding);
+        let idents = self.members.iter().map(|member| &member.ident);
+        let blanks = self.members.iter().map(|member| {
+            let (binding, blank) = (&member.binding, self.blank(member));
+            quote! {
+                #[allow(unused_mut)]
+                let mut #binding = #blank;
+            }
+        });
+        let table = self.table();
+        let walk = self.walk(quote!(const { #table }), self.read(Access::Values));
+        quote! {{
+            #[allow(unused_imports)]
+            use #lib::{PickBlank as _, PickDefault as _};
+            #(#blanks)*
+            #walk
+            #path { #(#idents: #bindings),* }
+        }}
+    }
+
+    /// A pattern that binds the travelling fields of a struct variant by reference.
+    pub fn pattern(&self, path: TokenStream) -> TokenStream {
+        let seen = self
+            .members
+            .iter()
+            .filter(|member| matches!(member.role, Role::Travels | Role::Flat));
+        let fields = seen.map(|member| {
+            let Member { ident, binding, .. } = member;
+            quote!(#ident: #binding)
+        });
+        quote!(#path { #(#fields,)* .. })
+    }
+
+    /// Where to report a problem with the fields as a whole.
+    pub fn span(&self) -> proc_macro2::Span {
+        self.members
+            .first()
+            .map_or(self.target.ident.span(), |member| member.ident.span())
+    }
+}
