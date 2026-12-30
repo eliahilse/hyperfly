@@ -147,18 +147,25 @@ fn check(target: &Target, form: &Form, variants: &[Variant]) -> Result<()> {
     Ok(())
 }
 
-/// The variant to read over: the one with the attribute, else the one with the least in it.
-fn blank_variant<'v, 't>(variants: &'v [Variant<'t>]) -> &'v Variant<'t> {
+/// The variant to read over: the one with the attribute, else the one with the least in it. A
+/// variant that holds the enum itself, called `own`, comes last: its blank value has no end.
+fn blank_variant<'v, 't>(variants: &'v [Variant<'t>], own: &Ident) -> &'v Variant<'t> {
     let unit = |variant: &&Variant| matches!(variant.content, Content::Unit);
     let shallow = |variant: &&Variant| match &variant.content {
         Content::Unit => true,
         Content::Newtype(ty) => crate::record::is_shallow(ty),
         Content::Record(record) => record.is_shallow(),
     };
+    let other = |variant: &&Variant| match &variant.content {
+        Content::Unit => true,
+        Content::Newtype(ty) => !crate::record::mentions(ty, own),
+        Content::Record(record) => !record.mentions(own),
+    };
     let marked = variants.iter().find(|variant| variant.blank);
     marked
         .or_else(|| variants.iter().find(unit))
         .or_else(|| variants.iter().find(shallow))
+        .or_else(|| variants.iter().find(other))
         .unwrap_or(&variants[0])
 }
 
@@ -193,7 +200,7 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
         }
     };
 
-    let blank = blank_variant(variants);
+    let blank = blank_variant(variants, &target.ident);
     let (blank_value, depths) = {
         let ident = &blank.ident;
         match &blank.content {

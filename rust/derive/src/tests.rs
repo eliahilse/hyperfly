@@ -1,0 +1,160 @@
+//! What the derive refuses, and that its message names the place.
+
+use super::expand;
+
+/// The message for a type that must not compile.
+fn refused(source: &str) -> String {
+    match expand(syn::parse_str(source).unwrap()) {
+        Ok(_) => panic!("compiles: {source}"),
+        Err(error) => error.to_string(),
+    }
+}
+
+fn accepted(source: &str) {
+    if let Err(error) = expand(syn::parse_str(source).unwrap()) {
+        panic!("{error}: {source}");
+    }
+}
+
+/// A struct with one field that has these attributes.
+fn field(attributes: &str) -> String {
+    format!("struct S {{ {attributes} width: f64 }}")
+}
+
+#[test]
+fn a_field_attribute_without_a_schema_is_refused_by_name() {
+    for (attribute, key) in [
+        (r#"with = "path""#, "with"),
+        (r#"serialize_with = "path""#, "serialize_with"),
+        (r#"deserialize_with = "path""#, "deserialize_with"),
+        (r#"alias = "w""#, "alias"),
+        ("skip_serializing", "skip_serializing"),
+        ("skip_deserializing", "skip_deserializing"),
+        ("borrow", "borrow"),
+        (r#"getter = "path""#, "getter"),
+        (r#"brand_new(a = "b")"#, "brand_new"),
+    ] {
+        let message = refused(&field(&format!("#[serde({attribute})]")));
+        assert!(message.contains(&format!("`{key}`")), "{message}");
+        assert!(message.contains("field `width`"), "{message}");
+        // The other attributes of the field still count when this one is waved through.
+        accepted(&field(&format!(
+            "#[serde({attribute}, default)] #[hyperfly(ignore_serde)]"
+        )));
+        accepted(&field(&format!("#[serde({attribute})] #[hyperfly(skip)]")));
+    }
+}
+
+#[test]
+fn a_conversion_replaces_code_only_serde_can_run() {
+    accepted(&field(
+        r#"#[serde(with = "path")] #[hyperfly(via = "Text")]"#,
+    ));
+    let message = refused(&field(r#"#[serde(alias = "w")] #[hyperfly(via = "Text")]"#));
+    assert!(message.contains("`alias`"), "{message}");
+}
+
+#[test]
+fn names_must_be_one_and_portable() {
+    accepted(&field(
+        r#"#[serde(rename(serialize = "w", deserialize = "w"))]"#,
+    ));
+    let message = refused(&field(
+        r#"#[serde(rename(serialize = "w", deserialize = "v"))]"#,
+    ));
+    assert!(
+        message.contains("one name for both directions"),
+        "{message}"
+    );
+    for name in ["", "__proto__", "0", "17", "4294967294"] {
+        let message = refused(&field(&format!("#[serde(rename = \"{name}\")]")));
+        assert!(
+            message.contains(&format!("`{name}` cannot be the name")),
+            "{message}"
+        );
+    }
+    for name in ["01", "4294967295", "x0", "-1"] {
+        accepted(&field(&format!("#[serde(rename = \"{name}\")]")));
+    }
+    let message = refused(r#"struct S { a: u8, #[serde(rename = "a")] b: u8 }"#);
+    assert!(message.contains("two fields are named `a`"), "{message}");
+    let message = refused(r#"enum E { A, #[serde(rename = "A")] B }"#);
+    assert!(message.contains("two variants are named `A`"), "{message}");
+    let message = refused(r#"#[serde(rename_all = "camel")] struct S { a: u8 }"#);
+    assert!(message.contains("rename rule"), "{message}");
+}
+
+#[test]
+fn conversions_need_both_directions() {
+    for one in [r#"from = "u8""#, r#"try_from = "u8""#, r#"into = "u8""#] {
+        let message = refused(&format!("#[serde({one})] struct S {{ a: u8 }}"));
+        assert!(message.contains("both directions"), "{message}");
+    }
+    let message = refused(r#"#[serde(from = "u8", into = "u16")] struct S { a: u8 }"#);
+    assert!(
+        message.contains("one type for both directions"),
+        "{message}"
+    );
+    accepted(r#"#[serde(try_from = "u8", into = "u8")] struct S { a: u8 }"#);
+    accepted(r#"#[hyperfly(via = "u8")] struct S { a: u8 }"#);
+}
+
+#[test]
+fn enums_need_a_form_the_schema_has() {
+    let data = "enum E { A(X), B { x: u8 } }";
+    assert!(
+        refused(data).contains("externally tagged") || refused(data).contains("needs `#[serde(tag")
+    );
+    accepted(&format!(r#"#[serde(tag = "kind")] {data}"#));
+    accepted(r#"#[serde(untagged)] enum E { A(u8), B { x: u8 } }"#);
+    let message = refused(&format!(r#"#[serde(tag = "t", content = "c")] {data}"#));
+    assert!(message.contains("`content`"), "{message}");
+    let message = refused("#[serde(untagged)] enum E { A(u8), B }");
+    assert!(message.contains("null in JSON"), "{message}");
+    let message = refused("#[serde(untagged)] enum E { A(u8) }");
+    assert!(message.contains("one variant"), "{message}");
+    let message = refused(r#"#[serde(tag = "t")] enum E { A(X, Y) }"#);
+    assert!(message.contains("several unnamed fields"), "{message}");
+    let message = refused(r#"#[serde(tag = "x")] enum E { B { x: u8 } }"#);
+    assert!(message.contains("name of the tag"), "{message}");
+    let message = refused(r#"#[serde(tag = "t")] enum E { A(X), #[serde(untagged)] B(Y) }"#);
+    assert!(message.contains("only some variants"), "{message}");
+    assert!(refused("enum E {}").contains("needs a variant"));
+}
+
+#[test]
+fn structs_need_named_fields() {
+    assert!(refused("struct S;").contains("without fields"));
+    assert!(refused("struct S(u8, u8);").contains("several unnamed fields"));
+    assert!(refused("struct S<'a> { a: &'a str }").contains("cannot borrow"));
+    assert!(refused("union U { a: u8 }").contains("union"));
+    accepted("struct S(u8);");
+    accepted("struct S(u8, #[serde(skip)] PhantomData<u8>);");
+}
+
+#[test]
+fn flattened_structs_travel_field_by_field() {
+    let flat =
+        |attributes: &str| format!("struct S {{ #[serde(flatten)] {attributes} inner: Inner }}");
+    accepted(&flat(""));
+    accepted(&flat("#[serde(default)]"));
+    accepted(&flat("#[hyperfly(skip)]"));
+    let message = refused(&flat(r#"#[serde(skip_serializing_if = "path")]"#));
+    assert!(message.contains("`inner`"), "{message}");
+    let message = refused("struct S<T> { #[serde(flatten)] inner: Inner, t: T }");
+    assert!(
+        message.contains("without parameters such as `T`"),
+        "{message}"
+    );
+}
+
+#[test]
+fn the_list_of_travelling_fields_names_fields() {
+    accepted("#[hyperfly(only(a))] struct S { a: u8, b: Unknown }");
+    let message = refused("#[hyperfly(only(a, c))] struct S { a: u8, b: Unknown }");
+    assert!(message.contains("no field of this name"), "{message}");
+    let message = refused(r#"struct S { #[hyperfly(onyl)] a: u8 }"#);
+    assert!(message.contains("expected `skip`"), "{message}");
+    let both = r#"#[hyperfly(null_if_not_finite, via = "Text")]"#;
+    assert!(refused(&field(both)).contains("null_if_not_finite"));
+}

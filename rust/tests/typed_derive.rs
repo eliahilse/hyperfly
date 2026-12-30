@@ -800,7 +800,7 @@ fn a_struct_of_one_value_is_that_value() {
     assert_eq!(schema::<Meters>(), Node::Float64);
 }
 
-/// The first variant holds the enum itself, so a blank value starts from another one.
+/// Two variants hold the enum itself, so a blank value has to start from the third.
 #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(tag = "op")]
 enum Expression {
@@ -811,7 +811,6 @@ enum Expression {
         left: Box<Expression>,
         right: Box<Expression>,
     },
-    #[hyperfly(blank)]
     Literal(Inner),
 }
 

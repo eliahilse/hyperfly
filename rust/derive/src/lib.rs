@@ -5,6 +5,8 @@ mod attrs;
 mod enums;
 mod record;
 mod structs;
+#[cfg(test)]
+mod tests;
 
 use attrs::{Attrs, Fallback};
 use proc_macro2::TokenStream;
@@ -50,8 +52,9 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 /// The rest is rarely needed:
 ///
 /// - `#[hyperfly(blank)]` on a variant, `#[hyperfly(blank = "path")]` on a field or a type: the
-///   value that is read over. By itself a type picks an empty one. Say it when the first variant
-///   of an enum contains the enum itself, or when a type with `try_from` has no `Default`.
+///   value that is read over. By itself a type picks an empty one. Say it for a type with
+///   `try_from` that has no `Default`, and for an enum the compiler reports a cycle in: every
+///   variant it could pick leads back to the enum through another type.
 /// - `#[hyperfly(bound = "T: …")]`: the bounds of the generated code, `T: Typed` by default.
 /// - `#[hyperfly(crate = "path")]`: where `hyperfly_core` is.
 #[proc_macro_derive(Typed, attributes(serde, hyperfly))]

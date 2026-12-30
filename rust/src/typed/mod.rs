@@ -161,3 +161,142 @@ pub trait Fields: Typed {
     #[doc(hidden)]
     fn as_struct(&self) -> &dyn Struct;
 }
+
+/// What the derive leaves to the compiler, because it depends on other types. Each example is
+/// followed by the same code with the mistake corrected, so that it fails for that mistake alone.
+///
+/// A variant with a field that has the name of the tag:
+/// ```compile_fail
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Typed)]
+/// struct Text { kind: String }
+/// #[derive(Typed)]
+/// #[serde(tag = "kind")]
+/// enum Node { Text(Text) }
+/// Node::blank();
+/// ```
+/// ```
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Typed)]
+/// struct Text { text: String }
+/// #[derive(Typed)]
+/// #[serde(tag = "kind")]
+/// enum Node { Text(Text) }
+/// Node::blank();
+/// ```
+/// Untagged variants that JSON cannot tell apart:
+/// ```compile_fail
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Typed)]
+/// #[serde(untagged)]
+/// enum Id { Whole(i64), Float(f64) }
+/// Id::blank();
+/// ```
+/// ```compile_fail
+/// use hyperfly_core::typed::{Bytes, Typed};
+/// #[derive(Typed)]
+/// #[serde(untagged)]
+/// enum Id { Whole(Bytes), Float(String) }
+/// Id::blank();
+/// ```
+/// ```compile_fail
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Typed)]
+/// #[serde(untagged)]
+/// enum Id { Whole(Option<String>), Float(f64) }
+/// Id::blank();
+/// ```
+/// ```
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Typed)]
+/// #[serde(untagged)]
+/// enum Id { Whole(String), Float(f64) }
+/// Id::blank();
+/// ```
+/// Two flattened structs with a field of the same name:
+/// ```compile_fail
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Typed)]
+/// struct A { id: u8 }
+/// #[derive(Typed)]
+/// struct B { id: u8 }
+/// #[derive(Typed)]
+/// struct Both { #[serde(flatten)] a: A, #[serde(flatten)] b: B }
+/// Both::blank();
+/// ```
+/// ```
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Typed)]
+/// struct A { id: u8 }
+/// #[derive(Typed)]
+/// struct B { name: u8 }
+/// #[derive(Typed)]
+/// struct Both { #[serde(flatten)] a: A, #[serde(flatten)] b: B }
+/// Both::blank();
+/// ```
+/// Flattening a map, whose names no schema can list:
+/// ```compile_fail
+/// use hyperfly_core::typed::Typed;
+/// use std::collections::BTreeMap;
+/// #[derive(Typed)]
+/// struct Open { #[serde(flatten)] rest: BTreeMap<String, u8> }
+/// ```
+/// ```
+/// use hyperfly_core::typed::Typed;
+/// use std::collections::BTreeMap;
+/// #[derive(Typed)]
+/// struct Open { rest: BTreeMap<String, u8> }
+/// ```
+/// A blank value that would contain itself:
+/// ```compile_fail
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Typed)]
+/// #[serde(tag = "op")]
+/// enum Tree { Not { of: Box<Other> }, Leaf { size: Size } }
+/// #[derive(Typed)]
+/// struct Other { tree: Tree }
+/// #[derive(Typed)]
+/// struct Size { width: f64 }
+/// Tree::blank();
+/// ```
+/// ```
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Typed)]
+/// #[serde(tag = "op")]
+/// enum Tree { Not { of: Box<Other> }, #[hyperfly(blank)] Leaf { size: Size } }
+/// #[derive(Typed)]
+/// struct Other { tree: Tree }
+/// #[derive(Typed)]
+/// struct Size { width: f64 }
+/// Tree::blank();
+/// ```
+/// An option of an option, whose two nulls are one in JSON:
+/// ```compile_fail
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Typed)]
+/// struct Twice { value: Vec<Option<Option<u8>>> }
+/// hyperfly_core::typed::TypedCodec::<Twice>::schema();
+/// ```
+/// ```
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Typed)]
+/// struct Twice { value: Vec<Option<u8>> }
+/// hyperfly_core::typed::TypedCodec::<Twice>::schema();
+/// ```
+/// A converted type with nothing to read over:
+/// ```compile_fail
+/// #[derive(hyperfly_core::typed::Typed, Clone)]
+/// #[hyperfly(via = "u8")]
+/// struct Level(u8);
+/// impl From<Level> for u8 { fn from(level: Level) -> u8 { level.0 } }
+/// impl From<u8> for Level { fn from(level: u8) -> Level { Level(level) } }
+/// ```
+/// ```
+/// #[derive(hyperfly_core::typed::Typed, Clone, Default)]
+/// #[hyperfly(via = "u8")]
+/// struct Level(u8);
+/// impl From<Level> for u8 { fn from(level: Level) -> u8 { level.0 } }
+/// impl From<u8> for Level { fn from(level: u8) -> Level { Level(level) } }
+/// ```
+#[cfg(all(doctest, feature = "derive"))]
+struct CompileFail;

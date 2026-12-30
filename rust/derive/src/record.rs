@@ -2,7 +2,7 @@
 
 use crate::attrs::{Attrs, Fallback, Rule};
 use crate::Target;
-use proc_macro2::{Literal, TokenStream};
+use proc_macro2::{Literal, TokenStream, TokenTree};
 use quote::{format_ident, quote, ToTokens};
 use syn::ext::IdentExt;
 use syn::{Error, Field, GenericArgument, Ident, PathArguments, Result, Type};
@@ -79,6 +79,18 @@ pub fn is_shallow(ty: &Type) -> bool {
             .is_some_and(|last| SHALLOW.iter().any(|name| last.ident == name)),
         _ => false,
     }
+}
+
+/// Whether a type is written with this name in it.
+pub fn mentions(ty: &impl ToTokens, name: &Ident) -> bool {
+    fn within(tokens: TokenStream, name: &Ident) -> bool {
+        tokens.into_iter().any(|token| match token {
+            TokenTree::Ident(ident) => ident == *name,
+            TokenTree::Group(group) => within(group.stream(), name),
+            _ => false,
+        })
+    }
+    within(ty.to_token_stream(), name)
 }
 
 /// Whether a name can be a field of a struct (wire-v0 §4.10).
@@ -211,6 +223,13 @@ impl<'t> Record<'t> {
     pub fn is_shallow(&self) -> bool {
         self.members.iter().all(|member| {
             !matches!(member.role, Role::Travels | Role::Flat) || is_shallow(&member.ty)
+        })
+    }
+
+    /// Whether a travelling field is of a type written with this name in it.
+    pub fn mentions(&self, name: &Ident) -> bool {
+        self.members.iter().any(|member| {
+            matches!(member.role, Role::Travels | Role::Flat) && mentions(&member.ty, name)
         })
     }
 
