@@ -158,7 +158,7 @@ message has to be started over. Options of `pooledWriter`:
 
 Trees deeper than 64 levels need a higher `maxDepth` on both sides, and many repeats of long strings a higher
 `maxByteAmplification`. Reading and writing recurse, and the default stack of Node 24 holds about 2,000 levels: a body
-beyond it is `depth` too.
+or value beyond it is `depth` too.
 
 ## Serving it
 

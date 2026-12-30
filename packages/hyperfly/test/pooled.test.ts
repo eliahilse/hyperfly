@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { z } from "zod";
-import { fetchArtifact, loadArtifact } from "../src/http.js";
-import { compileIR, serializeArtifact, train, validateIR, type IRField, type IRNode, type PlanLayout } from "../src/index.js";
+import { encodeFor, fetchArtifact, loadArtifact, negotiate } from "../src/http.js";
+import { CodecRegistry, compileIR, serializeArtifact, train, validateIR, type IRField, type IRNode, type PlanLayout } from "../src/index.js";
 import { pooledReader, pooledWriter, type PooledWriterOptions } from "../src/pooled.js";
 import { compile as compileZod } from "../src/zod.js";
 import { loadableIR } from "./pooled-support.js";
@@ -131,6 +131,11 @@ describe("pooled values of a host", () => {
     const inherited = struct(field("constructor", S, optional), field("toString", S, optional), field("valueOf", F));
     expect(trip(inherited, { valueOf: 1 })).toEqual({ valueOf: 1 } as never);
     expect(() => writerOf({ kind: "union", tag: "toString", variants: [{ name: "a", type: struct() }] }).write({})).toThrow(failure("required", "$.toString"));
+    // the tag of a union is a field like any other
+    const union = writerOf({ kind: "union", tag: "k", variants: [{ name: "a", type: struct() }] });
+    for (const value of [Object.create({ k: "a" }), Object.defineProperty({}, "k", { value: "a", enumerable: false })]) {
+      expect(() => union.write(value)).toThrow(failure("required", "$.k"));
+    }
   });
 
   test("a polluted Object.prototype adds no fields", () => {
@@ -195,6 +200,14 @@ describe("pooled values of a host", () => {
     const array = Object.assign([1], { x: 1, [Symbol.toStringTag]: "Object" });
     expect(() => writerOf(point).write(array)).toThrow(failure("type"));
     expect(trip({ kind: "array", element: F }, array)).toEqual([1]);
+  });
+
+  test("a length no array can have is type, and takes nothing off the item count", () => {
+    const lying = (length: unknown): unknown => new Proxy([1, 2], { get: (target, key, receiver) => (key === "length" ? length : Reflect.get(target, key, receiver) as unknown) });
+    for (const node of [{ kind: "array", element: F }, { kind: "json" }] as const) {
+      expect(trip(node, lying(2))).toEqual([1, 2]);
+      for (const length of [1.5, -1, -Infinity, NaN, "2", 2 ** 32]) expect(() => writerOf(node).write(lying(length))).toThrow(failure("type", "$:"));
+    }
   });
 
   test("an undefined entry of a map or JSON object is absent, an undefined element is not", () => {
@@ -288,6 +301,16 @@ describe("pooled errors", () => {
     expect(writer.write({ x: 1 })).toEqual(writerOf(struct(field("x", F))).write({ x: 1 }));
   });
 
+  test("a codec fits as a schema, and one of another plan is options", () => {
+    const codec = compileIR(S, { plan: "pooled" });
+    expect(pooledReader(codec)(pooledWriter(codec).write("a"))).toBe("a");
+    for (const plan of ["row", "columnar"] as const) {
+      const other = compileIR(S, { plan });
+      expect(() => pooledReader(other)).toThrow(failure("options", plan));
+      expect(() => pooledWriter(other)).toThrow(failure("options", plan));
+    }
+  });
+
   test("a fingerprint that is not 32 hex characters fails when a reader or writer is built", () => {
     const { ir, fingerprint } = schemaOf(S);
     for (const wrong of ["z".repeat(32), "", fingerprint.slice(1), `${fingerprint}0`, `${fingerprint}\n`, ` ${fingerprint.slice(1)}`, undefined as unknown as string]) {
@@ -324,6 +347,46 @@ describe("pooled errors", () => {
     const read = pooledReader(schema, { limits: { maxDepth: Number.MAX_SAFE_INTEGER } });
     expect(() => read(body)).toThrow(failure("depth"));
     expect(read(pooledWriter(schema).write([[null]]))).toEqual([[null]]);
+  });
+});
+
+describe("pooled values deeper than the call stack", () => {
+  const limits = { maxDepth: Number.MAX_SAFE_INTEGER };
+  const json: IRNode = { kind: "json" };
+  let deep: unknown = null;
+  for (let i = 0; i < 40_000; i++) deep = [deep];
+
+  test("writing one is depth, and over HTTP it goes out as JSON", () => {
+    const codec = compileIR(json, { plan: "pooled", limits });
+    const writer = pooledWriter(codec, { limits });
+    expect(() => writer.write(deep)).toThrow(failure("depth"));
+    expect(() => codec.encode(deep)).toThrow(failure("depth"));
+    expect(() => codec.encodeBody(deep)).toThrow(failure("depth"));
+    expect(writer.write([1])).toEqual(codec.encode([1]));
+    const reasons: string[] = [];
+    const { body, headers } = encodeFor(negotiate(codec.fingerprint, new CodecRegistry([codec])), deep, { onFallback: (error) => reasons.push(error.code) });
+    expect(reasons).toEqual(["depth"]);
+    expect(headers["Content-Type"]).toBe("application/json");
+    expect(body).toBe(`${"[".repeat(40_000)}null${"]".repeat(40_000)}`);
+  });
+
+  test("only the traversal is blamed: errors of alloc and of its view stay what they are", () => {
+    const writer = pooledWriter(schemaOf(S));
+    const full = new RangeError("Maximum call stack size exceeded");
+    let caught: unknown;
+    try {
+      writer.writeInto("text", () => { throw full; });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBe(full);
+    expect(() => writer.writeInto("text", () => new Uint8Array(1))).toThrow(RangeError);
+  });
+
+  test("the words of every engine are known", () => {
+    // Firefox has a class of its own for this
+    const firefox = Object.assign(new Error("too much recursion"), { name: "InternalError" });
+    expect(() => writerOf(struct(field("x", F))).write({ get x() { throw firefox; } })).toThrow(failure("depth"));
   });
 });
 
