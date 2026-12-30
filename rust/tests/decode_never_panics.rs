@@ -439,3 +439,123 @@ fn columnar_case_uses_the_columnar_layout() {
     };
     assert_ne!(body(Plan::Columnar), body(Plan::Row));
 }
+
+fn pooled_codec() -> &'static Codec {
+    use hyperfly_core::Named;
+    static CODEC: OnceLock<Codec> = OnceLock::new();
+    CODEC.get_or_init(|| {
+        let ir = Node::Defs {
+            defs: vec![Named {
+                name: "block".into(),
+                ty: Node::OneOf(vec![
+                    Node::Str,
+                    Node::Union {
+                        tag: "kind".into(),
+                        variants: vec![
+                            Named {
+                                name: "group".into(),
+                                ty: Node::Struct(vec![
+                                    field("items", array(Node::Ref("block".into()))),
+                                    field("attrs", Node::Map(Box::new(Node::Json))),
+                                ]),
+                            },
+                            Named {
+                                name: "break".into(),
+                                ty: Node::Struct(vec![]),
+                            },
+                        ],
+                    },
+                ]),
+            }],
+            root: Box::new(Node::Ref("block".into())),
+        };
+        Codec::compile(ir, CompileOptions::new().with_plan(Plan::Pooled)).unwrap()
+    })
+}
+
+fn text() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("".into()),
+        Just("🚀雪".into()),
+        Just("__proto__".into()),
+        ".{0,10}"
+    ]
+}
+
+fn json_value() -> impl Strategy<Value = Value> {
+    prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::Bool),
+        (hyperfly_core::INT_MIN..=hyperfly_core::INT_MAX).prop_map(Value::Int),
+        any::<i32>().prop_map(|n| Value::Float(n as f64 + 0.5)),
+        text().prop_map(Value::Str),
+    ]
+    .prop_recursive(3, 16, 3, |child| {
+        prop_oneof![
+            proptest::collection::vec(child.clone(), 0..4).prop_map(Value::Array),
+            proptest::collection::btree_map(text(), child, 0..4)
+                .prop_map(|map| Value::Object(map.into_iter().collect())),
+        ]
+    })
+}
+
+fn block() -> impl Strategy<Value = Value> {
+    prop_oneof![
+        text().prop_map(Value::Str),
+        Just(obj(vec![("kind", s("break"))])),
+    ]
+    .prop_recursive(3, 12, 3, |child| {
+        (
+            proptest::collection::vec(child, 0..4),
+            proptest::collection::btree_map(text(), json_value(), 0..3),
+        )
+            .prop_map(|(items, attrs)| {
+                obj(vec![
+                    ("kind", s("group")),
+                    ("items", Value::Array(items)),
+                    ("attrs", Value::Object(attrs.into_iter().collect())),
+                ])
+            })
+    })
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn pooled_recursive_values_round_trip_and_survive_damage(
+        value in block(),
+        mutations in proptest::collection::vec(mutation(), 1..8),
+    ) {
+        let codec = pooled_codec();
+        let mut wire = codec.encode(&value).unwrap();
+        prop_assert_eq!(codec.decode(&wire).unwrap(), value);
+        let mut body = wire.split_off(HEADER_SIZE);
+        for m in &mutations {
+            apply(&mut body, m);
+        }
+        wire.extend_from_slice(&body);
+        match (codec.decode(&wire), codec.decode_body(&body)) {
+            (Ok(a), Ok(b)) => prop_assert_eq!(a,b),
+            (Err(a), Err(b)) => prop_assert_eq!(a.code(),b.code()),
+            _ => prop_assert!(false, "body and envelope disagree"),
+        }
+    }
+
+    #[test]
+    fn arbitrary_pooled_bodies_never_panic(
+        mut data in proptest::collection::vec(any::<u8>(), 0..256),
+        block in ".{0,32}",
+    ) {
+        let json = Codec::compile(Node::Json, CompileOptions::new().with_plan(Plan::Pooled)).unwrap();
+        for codec in [pooled_codec(), &json] {
+            let _ = codec.decode_body(&data);
+        }
+        // A valid footer and text block exercise paths after the initial UTF-8 check.
+        data.extend_from_slice(block.as_bytes());
+        data.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        for codec in [pooled_codec(), &json] {
+            let _ = codec.decode_body(&data);
+        }
+    }
+}
