@@ -16,7 +16,7 @@ export type { PooledWriteOptions } from "./pooled-writer.js";
 export interface PooledSchema {
   /** The checked IR. Nothing of it is checked again here. */
   readonly ir: object;
-  /** The fingerprint of the pooled artifact of that IR. */
+  /** The fingerprint of the pooled artifact of that IR, 32 hex characters; anything else is code `fingerprint`. */
   readonly fingerprint: string;
 }
 
@@ -35,7 +35,9 @@ export interface PooledWriter<T = unknown> {
   write(value: T): Uint8Array;
   /**
    * Encodes a value, asks `alloc` for a target of exactly that many bytes and copies the envelope into it, once.
-   * `alloc` may grow a WebAssembly memory before it returns its view. Returns the number of bytes.
+   * Returns the number of bytes. `alloc` may grow a WebAssembly memory, which detaches the buffer it had: read
+   * `memory.buffer` after the allocation, as in
+   * `(size) => { const ptr = malloc(size); return new Uint8Array(memory.buffer, ptr, size); }`.
    */
   writeInto(value: T, alloc: (size: number) => Uint8Array): number;
 }

@@ -1,4 +1,4 @@
-import { DecodeError, FingerprintMismatchError } from "./errors.js";
+import { DecodeError, FingerprintMismatchError, HyperflyError } from "./errors.js";
 
 /** Envelope magic bytes `0x68 0x66` (wire-v0 §2). */
 export const MAGIC = /* @__PURE__ */ new Uint8Array([0x68, 0x66]);
@@ -11,8 +11,9 @@ export function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-/** The header of every envelope written under a fingerprint of 32 hex characters. */
+/** The header of every envelope written under a fingerprint; one that is not 32 hex characters is code `fingerprint`. */
 export function envelopeHeader(fingerprint: string): Uint8Array {
+  if (!/^[0-9a-f]{32}$/i.test(fingerprint)) throw new HyperflyError("fingerprint", "fingerprint is not 32 hex characters");
   return Uint8Array.from(`686601${fingerprint}`.match(/../g)!, (byte) => parseInt(byte, 16));
 }
 

@@ -2,6 +2,7 @@ import { EncodeError } from "./errors.js";
 import type { IRNode } from "./ir.js";
 import type { Limits } from "./limits.js";
 import { admitsNull, compile, fail, Fault, layoutOf, resolver, utf8Size, within, type Field } from "./pooled-schema.js";
+import { isUint8Array } from "./typed-array.js";
 
 /** What an encoder does with values that `JSON.stringify` would let pass. */
 export interface PooledWriteOptions {
@@ -21,8 +22,9 @@ type Write = (value: unknown, depth: number, tag?: string) => void;
 const SLACK = 64;
 
 const OBJECT = "[object Object]";
-const BYTES = "[object Uint8Array]";
-/** The types a `oneOf` tells apart, as `typeOf` gives them (plan-pooled-v1 §4.2); every other kind is an object. */
+const ARRAY = "[object Array]";
+const BYTES = "bytes";
+/** The types a `oneOf` tells apart: `BYTES`, or what `typeOf` gives (plan-pooled-v1 §4.2). Every other kind is an object. */
 const TYPES: Partial<Record<IRNode["kind"], string>> = {
   bool: "boolean",
   int: "number",
@@ -30,11 +32,21 @@ const TYPES: Partial<Record<IRNode["kind"], string>> = {
   string: "string",
   enum: "string",
   bytes: BYTES,
-  array: "[object Array]",
+  array: ARRAY,
 };
 
-/** `typeof`, and for objects their tag: Map, Date, typed arrays and boxed primitives are no struct values. */
-const typeOf = (x: unknown): string => (typeof x === "object" ? Object.prototype.toString.call(x) : typeof x);
+/**
+ * `typeof`, and for objects their tag: Map, Date, typed arrays and boxed primitives are no struct values. A proxy that
+ * is revoked or throws instead of answering has no type, so no node accepts it.
+ */
+const typeOf = (x: unknown): string => {
+  if (typeof x !== "object") return typeof x;
+  try {
+    return Array.isArray(x) ? ARRAY : Object.prototype.toString.call(x);
+  } catch {
+    return "";
+  }
+};
 
 /** Whether x is a number other than the finite ones. */
 const isNonFinite = (x: unknown): boolean => typeof x === "number" && x - x !== 0;
@@ -129,8 +141,19 @@ export function pooledEncoder(
   /** The depth of a child, or zero where there may be none: that is an error once a child is reached, and not before. */
   const below = (depth: number): number => (depth < limits.maxDepth ? depth + 1 : 0);
 
-  const list = (write: Write, length?: number): Write => (x, depth) => {
-    if (!Array.isArray(x)) fail("type");
+  /** Whether for-in over an object yields its own properties only. */
+  const isPlain = (x: Struct): boolean => {
+    try {
+      const prototype: unknown = Object.getPrototypeOf(x);
+      return prototype === null || (clean && prototype === Object.prototype);
+    } catch {
+      return fail("type");
+    }
+  };
+
+  const list = (write: Write, length?: number): Write => (value, depth) => {
+    if (typeOf(value) !== ARRAY) fail("type");
+    const x = value as unknown[];
     const count = x.length;
     const child = below(depth);
     enter(count, length);
@@ -165,7 +188,7 @@ export function pooledEncoder(
     if (x === null) b[n++] = 0;
     else if (type === "boolean") b[n++] = x ? 2 : 1;
     else {
-      const i = type === "number" ? (Number.isSafeInteger(x) ? 3 : 4) : type === "string" ? 5 : Array.isArray(x) ? 6 : 7;
+      const i = type === "number" ? (Number.isSafeInteger(x) ? 3 : 4) : type === "string" ? 5 : typeOf(x) === ARRAY ? 6 : 7;
       b[n++] = i;
       jsonWrites[i - 3]!(x, depth);
     }
@@ -192,11 +215,11 @@ export function pooledEncoder(
     float64: () => float64,
     string: () => string,
     bytes: () => (x) => {
-      if (typeOf(x) !== BYTES) fail("type");
+      if (!isUint8Array(x)) fail("type");
       let copy: Uint8Array;
       try {
         // reads the real bytes whatever a subclass overrides, and throws for a detached buffer
-        copy = new Uint8Array(x as Uint8Array);
+        copy = new Uint8Array(x);
       } catch {
         fail("type");
       }
@@ -232,7 +255,7 @@ export function pooledEncoder(
         return node.kind === "literal" ? typeof node.value : (TYPES[node.kind] ?? OBJECT);
       });
       return (x, depth) => {
-        const i = types.indexOf(typeOf(x));
+        const i = types.indexOf(isUint8Array(x) ? BYTES : typeOf(x));
         if (i < 0) fail("type");
         uvarint(i);
         writes[i]!(x, depth);
@@ -268,8 +291,7 @@ export function pooledEncoder(
         if (typeOf(value) !== OBJECT) fail("type");
         const x = value as Struct;
         const child = below(depth);
-        const prototype: unknown = Object.getPrototypeOf(x);
-        const plain = prototype === null || (clean && prototype === Object.prototype);
+        const plain = isPlain(x);
         room(size);
         const at = n;
         for (let i = 0; i < size; i++) b[n++] = 0;
