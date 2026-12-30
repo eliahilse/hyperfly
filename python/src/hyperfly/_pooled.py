@@ -81,6 +81,8 @@ class PooledPlan:
         writer = _Writer(self)
         writer.write(self.root, value, "$", 0)
         size = len(writer.block)
+        if size >= 1 << 32:
+            _efail("limit", "$", "string block too long")
         writer.out.extend(writer.block)
         writer.out.extend(size.to_bytes(4, "little"))
         if writer.budget.bytes > self.limits.byte_budget(len(writer.out)):
@@ -116,8 +118,8 @@ class _Writer:
             return
         data = _utf8(value, path)
         size = len(data)
-        if size > self.limits.max_byte_length or len(self.block) + size >= 1 << 32:
-            _efail("limit", path, "string or block too long")
+        if size > self.limits.max_byte_length:
+            _efail("limit", path, "string length exceeds limit")
         self.budget.charge_bytes(size, path, EncodeError)
         self.strings[value] = len(self.strings), size
         units = len(value) if value.isascii() else len(value.encode("utf-16-le")) // 2
