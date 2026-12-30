@@ -156,3 +156,16 @@ test.each([...unreadable, ...impostors])("deflate returning %s fails with packed
     }
   }
 });
+
+test("decoded bytes are independent copies of a Node Buffer input", () => {
+  for (const plan of ["row", "columnar"] as const) {
+    const codec = compileIR<{ data: Uint8Array }[]>(
+      { kind: "array", element: { kind: "struct", fields: [{ name: "data", type: { kind: "bytes" } }] } }, { plan },
+    );
+    const input = Buffer.from(codec.encode([{ data: new Uint8Array([1, 2, 3]) }]));
+    const decoded = codec.decode(input)[0]!.data;
+    input.fill(0xff);
+    expect(Object.getPrototypeOf(decoded)).toBe(Uint8Array.prototype);
+    expect(decoded).toEqual(new Uint8Array([1, 2, 3]));
+  }
+});

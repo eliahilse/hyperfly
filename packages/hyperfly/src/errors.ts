@@ -80,17 +80,18 @@ export function isInstance<T>(value: unknown, type: abstract new (...args: never
 }
 
 /**
- * Never inspect an unbranded object's properties or prototype. Error.isError rejects
- * proxies without traps; where unavailable, only library errors and strings retain messages.
- * Native errors expose only an own string data property, never a user-defined getter.
+ * The message of a caught value, or `fallback` when it has none that can be read. Library errors and strings
+ * are never inspected, and `Error.isError` turns proxies away without running their traps; a runtime without it
+ * falls back to `instanceof`. Reading a message may run a getter (zod defines one), so a failing read is caught.
  */
 export function messageOf(value: unknown, fallback: string): string {
   if (typeof value === "string") return value;
   const message = createdMessages.get(value as HyperflyError);
   if (message !== undefined) return message;
-  if (isError?.(value)) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, "message");
-    if (descriptor && typeof descriptor.value === "string") return descriptor.value;
+  try {
+    if (isError ? isError(value) : value instanceof Error) return String((value as Error).message);
+  } catch {
+    // an unreadable value has no message
   }
   return fallback;
 }

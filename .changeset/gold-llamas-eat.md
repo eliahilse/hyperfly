@@ -2,4 +2,4 @@
 "hyperfly": patch
 ---
 
-Encode bytes subclasses using their actual bytes and lengths across row, columnar and packed encodings. Safely wrap hostile error proxies with coded errors when checking options and profiles.
+Encode the bytes a `Uint8Array` subclass really holds and report detached buffers with coded errors. Decoded bytes are always independent `Uint8Array` copies, including when the input is a Node `Buffer`.
