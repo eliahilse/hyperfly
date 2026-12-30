@@ -22,8 +22,12 @@ def test_valid_ir(row):
 
 @cases("invalidIR")
 def test_invalid_ir(row):
+    for check in (validate_ir, compile_ir):
+        with pytest.raises(HyperflyError) as err:
+            check(row["ir"], plan="pooled")
+        assert err.value.code == row["error"]
     with pytest.raises(HyperflyError) as err:
-        validate_ir(row["ir"], plan="pooled")
+        serialize_artifact(row["ir"], "pooled")
     assert err.value.code == row["error"]
 
 
@@ -37,8 +41,12 @@ def test_invalid_ir(row):
     {"kind": "defs", "defs": [{"name": "a", "type": {"kind": "bool"}}], "root": {"kind": "ref", "name": "a"}},
 ])
 def test_new_kinds_require_pooled(plan, node):
+    ir = {"kind": "struct", "fields": [{"name": "x", "type": node}]}
     with pytest.raises(HyperflyError) as err:
-        compile_ir({"kind": "struct", "fields": [{"name": "x", "type": node}]}, plan=plan)
+        compile_ir(ir, plan=plan)
+    assert err.value.code == "ir"
+    with pytest.raises(HyperflyError) as err:
+        serialize_artifact(ir, plan)
     assert err.value.code == "ir"
 
 

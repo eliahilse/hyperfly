@@ -118,7 +118,7 @@ def check_artifact_nesting(ir: Any) -> None:
 
 _SCALAR_KEYS = frozenset({"kind"})
 _INT_KEYS = frozenset({"kind", "min", "max"})
-_LITERAL_KEYS = frozenset({"kind", "value"})
+_VALUE_KEYS = frozenset({"kind", "value"})
 _ENUM_KEYS = frozenset({"kind", "members"})
 _NULLABLE_KEYS = frozenset({"kind", "inner"})
 _ARRAY_KEYS = frozenset({"kind", "element", "length"})
@@ -156,7 +156,7 @@ def _check_field_name(name: str, path: str) -> None:
 
 def validate_ir(node: Any, path: str = "$", *, plan: str = "row") -> None:
     """Validate a v0 schema; raise code ``ir`` prefixed with the failing path."""
-    if plan not in _PLAN_VERSION:
+    if not isinstance(plan, str) or plan not in _PLAN_VERSION:
         _fail(path, "unknown plan")
     check_artifact_nesting(node)
     # depth-first in declared order: a field and then its whole type are checked
@@ -198,7 +198,7 @@ def _check_node(node: Any, path: str) -> list[_Check]:
             _fail(path, "int min exceeds max")
         return []
     if kind == "literal":
-        _check_keys(node, _LITERAL_KEYS, path)
+        _check_keys(node, _VALUE_KEYS, path)
         if "value" not in node:
             _fail(path, "literal needs a value")
         v = node["value"]
@@ -306,7 +306,7 @@ def _check_pooled_node(node: _Node, path: str, root: bool) -> list[_Check]:
         _check_keys(node, _SCALAR_KEYS, path)
         return []
     if kind == "map":
-        _check_keys(node, _LITERAL_KEYS, path)
+        _check_keys(node, _VALUE_KEYS, path)
         return [(_check_node, node.get("value"), path + ".value")]
     if kind == "ref":
         _check_keys(node, frozenset({"kind", "name"}), path)
@@ -649,7 +649,12 @@ def serialize_shared(shared: dict[str, Any]) -> str:
 
 
 def serialize_artifact(ir: dict[str, Any], layout: str = "row", profile: dict[str, Any] | None = None) -> str:
-    """Serialize validated IR, layout and optional profile as canonical artifact JSON."""
+    """Check IR against the layout and serialize with an optional validated profile."""
+    validate_ir(ir, plan=layout)
+    return _serialize_artifact(ir, layout, profile)
+
+
+def _serialize_artifact(ir: _Node, layout: str, profile: _Node | None) -> str:
     if layout == "pooled" and profile is not None:
         _fail("profile", "profiles apply to the columnar plan only")
     version = _PLAN_VERSION[layout]

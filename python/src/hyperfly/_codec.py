@@ -23,7 +23,7 @@ from ._ir import (
     has_payload,
     json_copy,
     normalize_integers,
-    serialize_artifact,
+    _serialize_artifact,
     snapshot_profile,
     validate_ir,
     _validate_profile,
@@ -3011,7 +3011,7 @@ class Codec(Generic[T]):
         if self._profile is not None:
             self._profile["version"] = int(self._profile["version"])
             normalize_integers(self._profile["shared"])
-        self._artifact = serialize_artifact(ir, plan, self._profile)
+        self._artifact = _serialize_artifact(ir, plan, self._profile)
         self._fp = fingerprint_of(self._artifact)
         self._limits = limits
         if plan == "pooled":
