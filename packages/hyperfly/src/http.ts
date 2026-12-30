@@ -348,18 +348,17 @@ const bufferByteLengths = [ArrayBuffer, globalThis.SharedArrayBuffer]
 
 interface JsonIntrinsics {
   isProxy(value: unknown): boolean;
-  isAnyArrayBuffer?(value: unknown): boolean;
-  isBoxedPrimitive?(value: unknown): boolean;
+  isAnyArrayBuffer(value: unknown): boolean;
 }
 
-/** Runtime slot checks keep the preflight free of observable Proxy traps. */
+/** Slot checks that run no traps and throw nothing, where the runtime offers them (Node, Bun and Deno). */
 function jsonIntrinsics(): JsonIntrinsics | undefined {
   try {
     const runtime = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
-    const types = (runtime?.getBuiltinModule?.("node:util") as { types?: JsonIntrinsics } | undefined)?.types;
-    if (typeof types?.isProxy === "function") return types;
+    const types = (runtime?.getBuiltinModule?.("node:util") as { types?: Partial<JsonIntrinsics> } | undefined)?.types;
+    if (typeof types?.isProxy === "function" && typeof types.isAnyArrayBuffer === "function") return types as JsonIntrinsics;
   } catch {
-    // Native JSON traversal remains available without runtime Proxy detection.
+    // A runtime without them uses the checks below.
   }
   return undefined;
 }
@@ -368,14 +367,13 @@ const jsonSlots = jsonIntrinsics();
 const TypedArray = Object.getPrototypeOf(Uint8Array) as typeof Uint8Array;
 
 /**
- * Raw storage of any realm, one with a null prototype included. The intrinsic getters throw for every other
- * object, which costs far more than the traversal itself, so they run only where the runtime has no slot check
- * and the object could be storage: it has a byteLength, or a null prototype that would hide one.
+ * Raw storage of any realm, shared or not. Without a slot check only the intrinsic getters can tell, and they throw
+ * for every other object, so they run just where storage is possible: a byteLength is visible, or a null prototype
+ * could hide one and the object has no fields.
  */
-function isRawArrayBuffer(value: object, prototype: object | null): boolean {
-  if (prototype === Object.prototype || prototype === Array.prototype) return false;
-  if (jsonSlots?.isAnyArrayBuffer) return jsonSlots.isAnyArrayBuffer(value);
-  if (prototype !== null && !("byteLength" in value)) return false;
+function isRawArrayBuffer(value: object): boolean {
+  if (jsonSlots) return jsonSlots.isAnyArrayBuffer(value);
+  if (!("byteLength" in value) && (Object.getPrototypeOf(value) !== null || Object.keys(value).length > 0)) return false;
   for (const byteLength of bufferByteLengths) {
     try {
       byteLength.call(value);
@@ -387,26 +385,41 @@ function isRawArrayBuffer(value: object, prototype: object | null): boolean {
   return false;
 }
 
-/** Slot checks run first; a byte prototype without slots identifies a proxied or fabricated receiver. */
-function isProxiedByteStorage(value: object, prototype: object | null): boolean {
-  return prototype !== Object.prototype && prototype !== Array.prototype && prototype !== null
-    && (value instanceof TypedArray || value instanceof ArrayBuffer || value instanceof DataView
-      || (typeof SharedArrayBuffer === "function" && value instanceof SharedArrayBuffer));
+/** For an object that is neither a view nor raw storage: whether it is a Proxy around either, of this realm. */
+function isProxiedByteStorage(value: object): boolean {
+  if (jsonSlots && !jsonSlots.isProxy(value)) return false;
+  try {
+    return value instanceof TypedArray || value instanceof ArrayBuffer || value instanceof DataView
+      || (typeof SharedArrayBuffer === "function" && value instanceof SharedArrayBuffer);
+  } catch {
+    // A Proxy that refuses to show its prototype serializes as JSON.stringify sees it.
+    return false;
+  }
 }
 
-/** A bounded preflight keeps ordinary data on the native JSON.stringify fast path. */
-function mayContainBytes(value: object, state: { proxy: boolean }, depth = 0): boolean {
-  if (jsonSlots?.isProxy(value)) { state.proxy = true; return true; }
+const RAW_STORAGE = "unsupported byte storage or view; use Uint8Array";
+const PROXIED_STORAGE = "proxied byte storage or view; pass the Uint8Array itself";
+
+/**
+ * A bounded preflight keeps ordinary data on the native JSON.stringify fast path. It reports the path of a proxied
+ * byte view it meets, because a method such as Buffer.toJSON fails on the Proxy before the replacer sees it.
+ */
+function mayContainBytes(value: object, proxied: { path?: string }, depth = 0): boolean {
   if (depth === 128 || ArrayBuffer.isView(value)) return true;
-  const prototype: object | null = Object.getPrototypeOf(value);
-  if (isRawArrayBuffer(value, prototype)) return true;
-  if (isProxiedByteStorage(value, prototype)) { state.proxy = true; return true; }
-  if ("toJSON" in value) return true;
+  if (isRawArrayBuffer(value)) return true;
+  if (isProxiedByteStorage(value)) {
+    proxied.path = "";
+    return true;
+  }
+  if (jsonSlots?.isProxy(value) || "toJSON" in value) return true;
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
       const item: unknown = value[i];
       if (typeof item === "object" && item !== null) {
-        if (mayContainBytes(item, state, depth + 1)) return true;
+        if (mayContainBytes(item, proxied, depth + 1)) {
+          if (proxied.path !== undefined) proxied.path = `[${i}]${proxied.path}`;
+          return true;
+        }
       } else if (typeof item === "function" || typeof item === "bigint") return true;
     }
   } else {
@@ -414,143 +427,49 @@ function mayContainBytes(value: object, state: { proxy: boolean }, depth = 0): b
       if (!Object.hasOwn(value, key)) continue;
       const item: unknown = (value as Record<string, unknown>)[key];
       if (typeof item === "object" && item !== null) {
-        if (mayContainBytes(item, state, depth + 1)) return true;
+        if (mayContainBytes(item, proxied, depth + 1)) {
+          if (proxied.path !== undefined) proxied.path = `.${key}${proxied.path}`;
+          return true;
+        }
       } else if (typeof item === "function" || typeof item === "bigint") return true;
     }
   }
   return false;
 }
 
-/** JSON unboxes only these four internal-slot types, even across realms or with altered prototypes. */
-function unboxJson(value: object): unknown {
-  if (jsonSlots?.isBoxedPrimitive?.(value) === false) return value;
-  let number = false;
-  try { Number.prototype.valueOf.call(value); number = true; } catch { /* Not a Number wrapper. */ }
-  if (number) return +(value as unknown as number);
-  let string = false;
-  try { String.prototype.valueOf.call(value); string = true; } catch { /* Not a String wrapper. */ }
-  if (string) return `${value as unknown as string}`;
-  try { return Boolean.prototype.valueOf.call(value); } catch { /* Not a Boolean wrapper. */ }
-  try { return BigInt.prototype.valueOf.call(value); } catch { /* Not a BigInt wrapper. */ }
-  return value;
-}
-
-/** SerializeProperty in JSON order, retaining the single Get before toJSON so bytes cannot be hidden. */
-function stringifyWithBytes(input: unknown): string | undefined {
-  const ancestors = new Set<object>();
-  const path: (string | number)[] = [];
-  function fail(message: string, cause?: unknown): never {
-    throw new EncodeError("json", `$${path.map((key) => typeof key === "number" ? `[${key}]` : `.${key}`).join("")}: ${message}`, { cause });
-  }
-  function byteValue(value: object): string | undefined {
-    if (ArrayBuffer.isView(value)) {
-      if (isUint8Array(value)) {
-        try { return base64(value); } catch (cause) { fail("detached or out-of-bounds Uint8Array", cause); }
-      }
-      fail("unsupported byte storage or view; use Uint8Array");
-    }
-    const prototype: object | null = Object.getPrototypeOf(value);
-    if (isRawArrayBuffer(value, prototype)) fail("unsupported byte storage or view; use Uint8Array");
-    if (isProxiedByteStorage(value, prototype)) {
-      fail("proxied byte storage or view; pass the Uint8Array itself");
-    }
-    return undefined;
-  }
-  function serialize(original: unknown, key: string): unknown {
-    let value = original;
-    // Reject slot-less byte receivers before invoking methods such as Buffer.toJSON.
-    if (typeof original === "object" && original !== null && !ArrayBuffer.isView(original)) {
-      const prototype: object | null = Object.getPrototypeOf(original);
-      if (!isRawArrayBuffer(original, prototype) && isProxiedByteStorage(original, prototype)) {
-        fail("proxied byte storage or view; pass the Uint8Array itself");
-      }
-    }
-    if ((typeof value === "object" && value !== null) || typeof value === "function" || typeof value === "bigint") {
-      const toJSON: unknown = (value as { toJSON?: unknown }).toJSON;
-      if (typeof toJSON === "function") value = Reflect.apply(toJSON, value, [key]);
-      if (typeof original === "object" && original !== null) {
-        const bytes = byteValue(original);
-        if (bytes !== undefined) return bytes;
-      }
-    }
-    if (typeof value === "object" && value !== null) {
-      if (value !== original) {
-        const bytes = byteValue(value);
-        if (bytes !== undefined) return bytes;
-      }
-      value = unboxJson(value);
-    }
-    if (typeof value === "function" || typeof value === "symbol") return undefined;
-    if (typeof value === "bigint") throw new TypeError("Do not know how to serialize a BigInt");
-    if (typeof value !== "object" || value === null) return value;
-    if (ancestors.has(value)) throw new TypeError("Converting circular structure to JSON");
-    ancestors.add(value);
-    if (Array.isArray(value)) {
-      const length = Math.min(Math.max(Math.trunc(+(value.length as number)), 0) || 0, Number.MAX_SAFE_INTEGER);
-      const output: unknown[] = new Array(length);
-      Object.setPrototypeOf(output, null);
-      for (let i = 0; i < length; i++) {
-        path.push(i);
-        output[i] = serialize(value[i], String(i));
-        path.pop();
-      }
-      ancestors.delete(value);
-      return output;
-    }
-    const output = Object.create(null) as Record<string, unknown>;
-    for (const name of Object.keys(value)) {
-      path.push(name);
-      const item = serialize((value as Record<string, unknown>)[name], name);
-      path.pop();
-      output[name] = item;
-    }
-    ancestors.delete(value);
-    return output;
-  }
-  return JSON.stringify(serialize(input, ""));
-}
-
 /** JSON.stringify owns traversal and toJSON behavior; bytes convert independently of the schema. */
 function jsonReplacer() {
   const parents = new WeakMap<object, { holder: object; key: string }>();
-  function unsupported(holder: object, key: string, proxied = false, cause?: unknown): never {
+  function fail(holder: object, key: string, message: string, cause?: unknown): never {
     let path = "";
     for (let parent = parents.get(holder); parent; parent = parents.get(holder)) {
       path = (Array.isArray(holder) ? `[${key}]` : `.${key}`) + path;
       holder = parent.holder;
       key = parent.key;
     }
-    const message = cause !== undefined ? "detached or out-of-bounds Uint8Array"
-      : proxied ? "proxied byte storage or view; pass the Uint8Array itself"
-      : "unsupported byte storage or view; use Uint8Array";
     throw new EncodeError("json", `$${path}: ${message}`, { cause });
+  }
+  /** The base64 text of a byte value, or undefined for a value JSON.stringify can represent itself. */
+  function bytesText(value: unknown, holder: object, key: string): string | undefined {
+    if (typeof value !== "object" || value === null) return undefined;
+    if (ArrayBuffer.isView(value)) {
+      if (!isUint8Array(value)) fail(holder, key, RAW_STORAGE);
+      try {
+        return base64(value);
+      } catch (cause) {
+        fail(holder, key, "detached or out-of-bounds Uint8Array", cause);
+      }
+    }
+    if (isRawArrayBuffer(value)) fail(holder, key, RAW_STORAGE);
+    if (isProxiedByteStorage(value)) fail(holder, key, PROXIED_STORAGE);
+    return undefined;
   }
   return function (this: object, key: string, value: unknown): unknown {
     // toJSON runs first, so inspect the original as well to recognize Buffer and byte subclasses.
     const original: unknown = Reflect.get(this, key);
-    if (typeof original === "object" && original !== null && original !== value) {
-      if (ArrayBuffer.isView(original)) {
-        if (isUint8Array(original)) {
-          try { return base64(original); } catch (cause) { unsupported(this, key, false, cause); }
-        }
-        unsupported(this, key);
-      }
-      const prototype: object | null = Object.getPrototypeOf(original);
-      if (isRawArrayBuffer(original, prototype)) unsupported(this, key);
-      if (isProxiedByteStorage(original, prototype)) unsupported(this, key, true);
-    }
-    if (typeof value === "object" && value !== null) {
-      if (ArrayBuffer.isView(value)) {
-        if (isUint8Array(value)) {
-          try { return base64(value); } catch (cause) { unsupported(this, key, false, cause); }
-        }
-        unsupported(this, key);
-      }
-      const prototype: object | null = Object.getPrototypeOf(value);
-      if (isRawArrayBuffer(value, prototype)) unsupported(this, key);
-      if (isProxiedByteStorage(value, prototype)) unsupported(this, key, true);
-      parents.set(value, { holder: this, key });
-    }
+    const text = (original === value ? undefined : bytesText(original, this, key)) ?? bytesText(value, this, key);
+    if (text !== undefined) return text;
+    if (typeof value === "object" && value !== null) parents.set(value, { holder: this, key });
     return value;
   };
 }
@@ -570,11 +489,11 @@ function parseJson<T>(text: string, registry: CodecRegistry<T>): T {
 function jsonBody(value: unknown): string {
   let body: string | undefined;
   try {
-    const state = { proxy: false };
-    const needsConversion = typeof value === "object" && value !== null
-      ? mayContainBytes(value, state) : typeof value === "function" || typeof value === "bigint";
-    body = state.proxy ? stringifyWithBytes(value)
-      : needsConversion ? JSON.stringify(value, jsonReplacer()) : JSON.stringify(value);
+    const proxied: { path?: string } = {};
+    const needsReplacer = typeof value === "object" && value !== null
+      ? mayContainBytes(value, proxied) : typeof value === "function" || typeof value === "bigint";
+    if (proxied.path !== undefined) throw new EncodeError("json", `$${proxied.path}: ${PROXIED_STORAGE}`);
+    body = needsReplacer ? JSON.stringify(value, jsonReplacer()) : JSON.stringify(value);
   } catch (cause) {
     if (isInstance(cause, EncodeError) && cause.code === "json") throw cause;
     throw new EncodeError("json", `$: ${messageOf(cause, "value could not be encoded as JSON")}`, { cause });

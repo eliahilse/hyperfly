@@ -221,7 +221,7 @@ test("JSON bytes conversion handles toJSON on byte subclasses and on surrounding
     .toBe('{"bytes":"/w==","nested":{"data":"/w=="},"numeric":{"0":255}}');
 });
 
-test.each([false, true])("conservative JSON getters run once in traversal order, bytes=%p", (withBytes) => {
+test.each([false, true])("a Proxy body keeps the value JSON.stringify read from each getter, bytes=%p", (withBytes) => {
   const calls: string[] = [];
   let reads = 0;
   const value = {
@@ -234,11 +234,11 @@ test.each([false, true])("conservative JSON getters run once in traversal order,
   };
   expect(encodeFor(negotiate(null, new CodecRegistry()), new Proxy(value as object, {})).body)
     .toBe(`${withBytes ? '{"bytes":"/w==",' : "{"}"first":{"nested":1},"last":2}`);
-  expect(reads).toBe(1);
-  expect(calls).toEqual(["first", "nested", "last"]);
+  expect(reads).toBe(2);
+  expect([...new Set(calls)]).toEqual(["first", "nested", "last"]);
 });
 
-test("JSON conversion reads getter results before their toJSON exactly once", () => {
+test("JSON conversion calls the toJSON of a getter result exactly once", () => {
   const calls: string[] = [];
   const value = {
     get data() {
@@ -257,7 +257,7 @@ test("JSON conversion reads getter results before their toJSON exactly once", ()
   calls.length = 0;
   Object.defineProperty(value, "data", { enumerable: true, get() { calls.push("get data"); return result; } });
   expect(encodeFor(negotiate(null, new CodecRegistry()), new Proxy(value as object, {})).body).toBe('{"data":"/w=="}');
-  expect(calls).toEqual(["get data", "get toJSON", "call toJSON data"]);
+  expect(calls.filter((call) => call !== "get data")).toEqual(["get toJSON", "call toJSON data"]);
 });
 
 test("JSON observes a Proxy's Get-supplied toJSON without consulting has", () => {
@@ -322,6 +322,35 @@ test("JSON rejects raw storage whose prototype was replaced, where the runtime c
   expect(() => encodeFor(negotiate(null, new CodecRegistry()), { data: buffer })).toThrow(expect.objectContaining({
     code: "json", message: "$.data: unsupported byte storage or view; use Uint8Array",
   }));
+});
+
+test("JSON of a Proxy follows JSON.stringify for hidden prototypes, own key order, raw JSON and deep nesting", () => {
+  const decision = negotiate(null, new CodecRegistry());
+  const rawJSON = (JSON as { rawJSON?: (text: string) => unknown }).rawJSON;
+  let deep: object = {};
+  for (let i = 0; i < 1000; i++) deep = { deep };
+  const values: object[] = [
+    new Proxy([1], { getPrototypeOf() { throw new Error("hidden"); } }),
+    new Proxy({ 1: 1, 2: 2 }, { ownKeys: () => ["2", "1"] }),
+    new Proxy({ rows: [new Date(0), new Proxy({ id: 1 }, {})] }, {}),
+    new Proxy(deep, {}),
+    ...(rawJSON ? [new Proxy({ n: rawJSON("42") } as object, {})] : []),
+  ];
+  for (const value of values) expect(encodeFor(decision, value).body).toBe(JSON.stringify(value));
+});
+
+test("only real byte storage and proxies around it are refused, whatever the prototype says", () => {
+  const decision = negotiate(null, new CodecRegistry());
+  const disguised = Object.setPrototypeOf(new ArrayBuffer(1), Object.prototype) as object;
+  expect(() => encodeFor(decision, [disguised])).toThrow(expect.objectContaining({
+    code: "json", message: "$[0]: unsupported byte storage or view; use Uint8Array",
+  }));
+  expect(() => encodeFor(decision, [new Date(0), new Proxy(new Uint8Array(1), {})])).toThrow(expect.objectContaining({
+    code: "json", message: "$[1]: proxied byte storage or view; pass the Uint8Array itself",
+  }));
+  expect(() => encodeFor(decision, [new Date(0), new Proxy(Buffer.of(1), {})])).toThrow(expect.objectContaining({ code: "json" }));
+  const plain = Object.assign(Object.create(ArrayBuffer.prototype) as object, { id: 1 });
+  expect(encodeFor(decision, plain).body).toBe('{"id":1}');
 });
 
 test("JSON conversion preserves sparse arrays, inherited indices, key order and scalar representations", () => {
@@ -392,23 +421,17 @@ test("JSON conversion matches JSON.stringify on 5,000 seeded graphs without byte
         }
       }
     }
-    // A root Proxy selects the conservative path; its accessor records the root Get.
-    let rootReads = 0;
-    const value = graph(3);
-    const input = { get graph() { rootReads++; return value; } };
+    // a root Proxy always selects the replacer
+    const input = { graph: graph(3) };
     const beforeSeed = seed;
     const expected = JSON.stringify(input);
-    const expectedReads = [...reads];
-    const expectedTrace = [...trace];
+    const expectedConversions = trace.filter((entry) => entry.startsWith("toJSON:"));
     seed = beforeSeed;
-    rootReads = 0;
     reads.fill(0);
     trace.length = 0;
     expect(encodeFor(decision, new Proxy(input, {})).body).toBe(expected);
-    expect(rootReads).toBe(1);
-    expect(reads).toEqual(expectedReads);
-    expect(reads.every((count) => count === 1)).toBe(true);
-    expect(trace).toEqual(expectedTrace);
+    expect(reads.every((count) => count <= 2)).toBe(true);
+    expect(trace.filter((entry) => entry.startsWith("toJSON:"))).toEqual(expectedConversions);
   }
 });
 
@@ -453,7 +476,7 @@ test("JSON preserves bytes returned by a getter even when their toJSON hides the
   expect(encodeFor(negotiate(null, new CodecRegistry()), new Proxy({
     get data() { reads++; return new Bytes([255]); },
   }, {})).body).toBe('{"data":"/w=="}');
-  expect(reads).toBe(1);
+  expect(reads).toBe(2);
   expect(conversions).toBe(1);
 });
 
