@@ -30,7 +30,8 @@ body    value             the root node (§3, §4)
 ```
 
 The block follows the value, so an encoder writes one buffer from front to
-back. A block of 2^32 bytes or more is refused with `limit` on encode.
+back. A block of 2^32 bytes or more is refused with `limit` on encode, once the
+whole value is written and before the byte budget is checked.
 
 ### 2.1 Strings
 
@@ -68,8 +69,10 @@ In this order:
 4. Bytes left between the value and the block, and text of the block that no
    string introduced, are `trailing`.
 
-Counts, lengths and indexes are compared as the exact integers of wire-v0
-§3.1, before any conversion to a narrower host integer.
+Counts, lengths and indexes take the full unsigned 56-bit domain of wire-v0
+§3.1; the safe-integer domain of §3.3 does not apply to them. They are compared
+exactly, before any conversion to a narrower host integer, so a count of 2^53
+is `limit` and not `range`.
 
 ## 3. Kinds of wire-v0
 
@@ -222,8 +225,8 @@ In addition:
   `root` of `defs`, by 2 as a variant of a `oneOf`, and by 3 as the type of a
   `union` variant or a definition.
 - The element of an `array` MUST have a payload: some value of it, at least
-  one byte. Without one are a `literal`; a struct whose fields are all
-  required, non-nullable and without payload; an `array` of `length` 0; and a
+  one byte. Without one are a `literal`; a struct whose fields all have
+  neither flag true and a type without payload; an `array` of `length` 0; and a
   `ref` to a definition without one. An array of constants says nothing but
   its length and is invalid here.
 - `tag` MUST be a portable field name (wire-v0 §4.10).
@@ -313,7 +316,9 @@ wire.
 
 - A non-finite number is written as null where the node is a `nullable` whose
   inner node, looking through a `ref`, is a `float64`, or a field of such a
-  type with a true `nullable` flag. Nowhere else: not in a `oneOf` or `json`.
+  type with a true `nullable` flag. The number's own node or field decides:
+  a `oneOf` variant or a number in a `json` value does not qualify, a field
+  inside a variant's struct does by itself.
 - A null is treated as absent in a field with a true `optional` flag that
   neither admits null (§3) nor has a true `nullable` flag. This loses the null.
   It applies to nulls of the host value, not to numbers the first rule turned
