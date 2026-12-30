@@ -113,37 +113,7 @@ fn step(value: Ref<'_>, visit: &mut dyn FnMut(Event<'_>)) {
             visit(Event::Close);
         }
         Ref::Via(owner, number) => owner.with(number, &mut |value| step(value, visit)),
-        #[cfg(feature = "serde_json")]
-        Ref::Json(value) => walk_json(value, visit),
-    }
-}
-
-#[cfg(feature = "serde_json")]
-fn walk_json(value: &serde_json::Value, visit: &mut dyn FnMut(Event<'_>)) {
-    use serde_json::Value;
-    match value {
-        Value::Null => visit(Event::Null),
-        Value::Bool(value) => visit(Event::Bool(*value)),
-        Value::Number(number) => visit(match super::json::integer(number) {
-            Ok(Some(value)) => Event::Signed(value),
-            _ => Event::Float(number.as_f64().unwrap_or(f64::NAN)),
-        }),
-        Value::String(text) => visit(Event::Str(text)),
-        Value::Array(items) => {
-            visit(Event::Open(items.len()));
-            for item in items {
-                walk_json(item, visit);
-            }
-            visit(Event::Close);
-        }
-        Value::Object(entries) => {
-            visit(Event::Open(entries.len()));
-            for (key, value) in entries {
-                visit(Event::Key(key));
-                walk_json(value, visit);
-            }
-            visit(Event::Close);
-        }
+        Ref::Json(value) => step(value.item(0), visit),
     }
 }
 
@@ -272,7 +242,9 @@ fn same_ref(left: Ref<'_>, right: Ref<'_>) -> bool {
         (Ref::Str(left), Ref::Str(right)) => left == right,
         (Ref::Bytes(left), Ref::Bytes(right)) => left == right,
         (Ref::Member(left), Ref::Member(right)) => left == right,
-        (Ref::Some(left), Ref::Some(right)) => same_ref(left.item(0), right.item(0)),
+        (Ref::Some(left), Ref::Some(right)) | (Ref::Json(left), Ref::Json(right)) => {
+            same_ref(left.item(0), right.item(0))
+        }
         (Ref::List(left), Ref::List(right)) | (Ref::Fixed(left), Ref::Fixed(right)) => {
             left.count() == right.count()
                 && (0..left.count()).all(|index| same_ref(left.item(index), right.item(index)))
@@ -292,33 +264,6 @@ fn same_ref(left: Ref<'_>, right: Ref<'_>) -> bool {
             }
             equal
         }
-        #[cfg(feature = "serde_json")]
-        (Ref::Json(left), Ref::Json(right)) => same_json(left, right),
         _ => false,
-    }
-}
-
-#[cfg(feature = "serde_json")]
-fn same_json(left: &serde_json::Value, right: &serde_json::Value) -> bool {
-    use serde_json::Value;
-    match (left, right) {
-        // `1.0` and `1` are one number on the wire.
-        (Value::Number(left), Value::Number(right)) => {
-            left == right || left.as_f64() == right.as_f64()
-        }
-        (Value::Array(left), Value::Array(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| same_json(left, right))
-        }
-        (Value::Object(left), Value::Object(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .all(|(key, left)| right.get(key).is_some_and(|right| same_json(left, right)))
-        }
-        (left, right) => left == right,
     }
 }

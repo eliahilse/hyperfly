@@ -1,20 +1,9 @@
 //! [`Typed`] for the values of `serde_json` (feature `serde_json`).
 
-use super::{Class, Entries, Reader, Ref, Shapes, Typed};
+use super::{Class, Entries, Items, Reader, Ref, Shapes, Typed};
 use crate::ir::Node;
 use crate::wire::{ErrorCode, INT_MAX, INT_MIN};
 use serde_json::{map::Entry, Map, Number, Value};
-
-/// The integer a number is, by its value; an integer outside the wire's domain is `type`.
-pub(super) fn integer(number: &Number) -> Result<Option<i64>, ErrorCode> {
-    if let Some(value) = number.as_i64() {
-        return Ok(Some(value));
-    }
-    if number.is_u64() {
-        return Err(ErrorCode::Type);
-    }
-    Ok(number.as_f64().and_then(whole))
-}
 
 /// The integer a float is, inside the wire's domain.
 fn whole(value: f64) -> Option<i64> {
@@ -45,13 +34,25 @@ impl Typed for Number {
         *self = number(reader.float());
     }
     fn view(&self) -> Ref<'_> {
-        // An integer that binary64 does not hold exactly is refused, not rounded.
-        match self.as_i64() {
-            Some(value) if !(INT_MIN..=INT_MAX).contains(&value) => Ref::Signed(value),
-            None if self.is_u64() => Ref::Unsigned(u64::MAX),
-            _ => Ref::Float(self.as_f64().unwrap_or(f64::NAN)),
+        match view(self) {
+            // An integer that binary64 may not hold is refused, not rounded.
+            Ref::Signed(value) if (INT_MIN..=INT_MAX).contains(&value) => Ref::Float(value as f64),
+            other => other,
         }
     }
+}
+
+/// A number by its value: an integer in whatever form it is held, else a float. An integer outside
+/// the wire's domain stays one, which the encoder refuses.
+fn view(number: &Number) -> Ref<'static> {
+    if let Some(value) = number.as_i64() {
+        return Ref::Signed(value);
+    }
+    if number.is_u64() {
+        return Ref::Signed(i64::MAX);
+    }
+    let value = number.as_f64().unwrap_or(f64::NAN);
+    whole(value).map_or(Ref::Float(value), Ref::Signed)
 }
 
 /// Reads as a `json`.
@@ -164,6 +165,22 @@ impl Entries for Map<String, Value> {
         }
     }
     fn find(&self, key: &str) -> Option<Ref<'_>> {
-        self.get(key).map(Ref::Json)
+        self.get(key).map(|value| Ref::Json(value))
+    }
+}
+
+impl Items for Value {
+    fn count(&self) -> usize {
+        1
+    }
+    fn item(&self, _: usize) -> Ref<'_> {
+        match self {
+            Value::Null => Ref::Null,
+            Value::Bool(value) => Ref::Bool(*value),
+            Value::Number(number) => view(number),
+            Value::String(text) => Ref::Str(text),
+            Value::Array(items) => Ref::List(items),
+            Value::Object(entries) => Ref::Map(entries),
+        }
     }
 }

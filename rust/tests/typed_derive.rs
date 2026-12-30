@@ -339,7 +339,10 @@ struct More {
 #[test]
 fn flattened_fields_stand_in_place_and_give_way_to_equal_names() {
     let names = match schema::<Outer>() {
-        Node::Struct(fields) => fields.into_iter().map(|field| field.name).collect::<Vec<_>>(),
+        Node::Struct(fields) => fields
+            .into_iter()
+            .map(|field| field.name)
+            .collect::<Vec<_>>(),
         other => panic!("{other:?}"),
     };
     assert_eq!(names, ["first", "id", "word", "opacity", "extra", "last"]);
@@ -359,7 +362,11 @@ fn flattened_fields_stand_in_place_and_give_way_to_equal_names() {
 }
 
 #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 enum Shape {
     Circle(Circle),
     LongName {
@@ -372,7 +379,10 @@ enum Shape {
         side_length: f64,
     },
     #[serde(rename = "group")]
-    Group { shapes: Vec<Shape>, parent: Option<Box<Shape>> },
+    Group {
+        shapes: Vec<Shape>,
+        parent: Option<Box<Shape>>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -422,7 +432,10 @@ enum Loose {
     Number(f64),
     Text(String),
     List(Vec<Loose>),
-    Object { style: String, next: Option<Box<Loose>> },
+    Object {
+        style: String,
+        next: Option<Box<Loose>>,
+    },
 }
 
 #[test]
@@ -545,7 +558,12 @@ fn values_travel_as_other_types() {
     assert_eq!(round_trip(&value), value);
 
     let codec = TypedCodec::<ConvertedOption>::new(Limits::default()).unwrap();
-    for (kept, left_out) in [(None, None), (Some(1), None), (None, Some(2)), (Some(3), Some(4))] {
+    for (kept, left_out) in [
+        (None, None),
+        (Some(1), None),
+        (None, Some(2)),
+        (Some(3), Some(4)),
+    ] {
         let value = ConvertedOption { kept, left_out };
         let bytes = codec.encode(&value).unwrap();
         assert_eq!(codec.decode(&bytes).unwrap(), value);
@@ -559,7 +577,10 @@ fn values_travel_as_other_types() {
 
     // Text of three bytes is a string of the schema and no value of the type.
     assert_eq!(code::<Feature>(b"\x06abc\x03\0\0\0"), ErrorCode::Range);
-    assert_eq!(code::<Vec<Feature>>(b"\x01\x06abc\x03\0\0\0"), ErrorCode::Range);
+    assert_eq!(
+        code::<Vec<Feature>>(b"\x01\x06abc\x03\0\0\0"),
+        ErrorCode::Range
+    );
 }
 
 fn seven() -> u8 {
@@ -658,7 +679,10 @@ fn fields_that_stay_at_home_have_a_value() {
     let codec = TypedCodec::<Narrow>::new(Limits::default()).unwrap();
     let read = codec.decode(&codec.encode(&value).unwrap()).unwrap();
     assert_eq!(read.common.id.as_deref(), Some("yes"));
-    assert_eq!((read.first, read.unsent.clone(), read.common.first), (0, None, None));
+    assert_eq!(
+        (read.first, read.unsent.clone(), read.common.first),
+        (0, None, None)
+    );
     assert!(same(&read, &value));
 }
 
@@ -685,7 +709,9 @@ fn a_number_that_is_not_finite_can_travel_as_null() {
     };
     let codec = TypedCodec::<Numbers>::new(Limits::default()).unwrap();
     for odd in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        let read = codec.decode(&codec.encode(&value(odd, 1.0)).unwrap()).unwrap();
+        let read = codec
+            .decode(&codec.encode(&value(odd, 1.0)).unwrap())
+            .unwrap();
         assert!(read.plain.is_nan() && read.with_default.is_nan());
         assert_eq!(read.maybe, None);
         assert_eq!(read.strict, 1.0);
@@ -778,8 +804,13 @@ fn a_struct_of_one_value_is_that_value() {
 #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(tag = "op")]
 enum Expression {
-    Negate { of: Box<Expression> },
-    Add { left: Box<Expression>, right: Box<Expression> },
+    Negate {
+        of: Box<Expression>,
+    },
+    Add {
+        left: Box<Expression>,
+        right: Box<Expression>,
+    },
     #[hyperfly(blank)]
     Literal(Inner),
 }
@@ -819,7 +850,10 @@ fn integers_outside_the_type_are_range() {
     assert_eq!(code::<i8>(&[0x81, 0x02, 0, 0, 0, 0]), ErrorCode::Range);
     let wide = [0x80, 0x80, 0x80, 0x80, 0x10, 0, 0, 0, 0];
     assert_eq!(code::<u32>(&wide), ErrorCode::Range);
-    assert_eq!(code::<i32>(&[0x80, 0x80, 0x80, 0x80, 0x20, 0, 0, 0, 0]), ErrorCode::Range);
+    assert_eq!(
+        code::<i32>(&[0x80, 0x80, 0x80, 0x80, 0x20, 0, 0, 0, 0]),
+        ErrorCode::Range
+    );
     // 1e300 has no `f32`.
     let codec = TypedCodec::<f64>::new(Limits::default()).unwrap();
     let huge = codec.encode_body(&1e300).unwrap();
@@ -865,7 +899,13 @@ fn a_constant_fingerprint_is_checked_against_the_type() {
     assert_eq!(error.code(), ErrorCode::Fingerprint);
     assert!(error.fingerprint_mismatch().is_some());
     let message = codec.encode(&Inner::default()).unwrap();
-    assert_eq!(wrong.decode(&message).unwrap_err().code(), ErrorCode::Fingerprint);
+    assert_eq!(
+        wrong.decode(&message).unwrap_err().code(),
+        ErrorCode::Fingerprint
+    );
     assert_eq!(right.decode(&message).unwrap(), Inner::default());
-    assert_eq!(right.decode(&message[..18]).unwrap_err().code(), ErrorCode::Header);
+    assert_eq!(
+        right.decode(&message[..18]).unwrap_err().code(),
+        ErrorCode::Header
+    );
 }

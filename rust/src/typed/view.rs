@@ -43,9 +43,9 @@ pub enum Ref<'a> {
     Via(&'a dyn Via, usize),
     /// A value of a type that has no place in its schema, such as a variant serde skips.
     Unfit,
-    /// A `json`.
-    #[cfg(feature = "serde_json")]
-    Json(&'a serde_json::Value),
+    /// A `json`, as the only item. That item, and every value inside it, is one of `Null`, `Bool`,
+    /// `Signed`, `Unsigned`, `Float` for a number that is no integer, `Str`, `List` and `Map`.
+    Json(&'a dyn Items),
 }
 
 /// The fields of a struct.

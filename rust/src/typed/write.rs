@@ -272,56 +272,39 @@ impl Writer<'_> {
                 owner.with(number, &mut |value| step = self.value(value));
                 step?;
             }
-            #[cfg(feature = "serde_json")]
-            Ref::Json(value) => self.json(value)?,
+            Ref::Json(value) => self.json(value.item(0))?,
         }
         Ok(())
     }
 
-    #[cfg(feature = "serde_json")]
-    fn json(&mut self, value: &serde_json::Value) -> Step {
-        use serde_json::Value;
-        match value {
-            Value::Null => self.out.push(0),
-            Value::Bool(value) => self.out.push(1 + u8::from(*value)),
-            Value::Number(number) => match super::json::integer(number)? {
-                Some(value) => {
-                    self.out.push(3);
-                    self.signed(value)?;
-                }
-                None => {
-                    self.out.push(4);
-                    self.float(number.as_f64().ok_or(ErrorCode::Type)?)?;
-                }
-            },
-            Value::String(text) => {
-                self.out.push(5);
-                self.str(text)?;
+    /// Writes a value of plan-pooled-v1 §4.4: the byte that says what it is, then the value as a
+    /// node of that kind.
+    fn json(&mut self, value: Ref<'_>) -> Step {
+        let kind = match value {
+            Ref::Null => return self.value(value),
+            Ref::Bool(value) => {
+                self.out.push(1 + u8::from(value));
+                return Ok(());
             }
-            Value::Array(items) => {
-                self.out.push(6);
-                self.count(items.len())?;
-                self.uvarint(items.len() as u64);
-                for item in items {
-                    self.child(Ref::Json(item))?;
-                }
-            }
-            Value::Object(entries) => {
-                self.out.push(7);
-                self.count(entries.len())?;
-                self.uvarint(entries.len() as u64);
-                for (key, value) in entries {
-                    self.str(key)?;
-                    self.child(Ref::Json(value))?;
-                }
-            }
-        }
-        Ok(())
+            Ref::Signed(_) => 3,
+            Ref::Float(_) => 4,
+            Ref::Str(_) => 5,
+            Ref::List(_) => 6,
+            Ref::Map(_) => 7,
+            Ref::Json(value) => return self.json(value.item(0)),
+            _ => return Err(ErrorCode::Type),
+        };
+        self.out.push(kind);
+        self.value(value)
     }
 }
 
 /// Appends the body of `value` to `out`.
-pub(crate) fn write(value: Ref<'_>, limits: &Limits, mut out: Vec<u8>) -> Result<Vec<u8>, ErrorCode> {
+pub(crate) fn write(
+    value: Ref<'_>,
+    limits: &Limits,
+    mut out: Vec<u8>,
+) -> Result<Vec<u8>, ErrorCode> {
     let header = out.len();
     // Most answers of a program are small; one allocation holds them.
     out.reserve(128);
