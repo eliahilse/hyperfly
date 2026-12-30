@@ -514,7 +514,11 @@ impl Codec {
             dismantle(ir);
             return Err(e);
         }
-        validate(&ir, "$")?;
+        if plan == Plan::Pooled {
+            crate::ir::validate_pooled(&ir)?;
+        } else {
+            validate(&ir, "$")?;
+        }
         if plan == Plan::Columnar {
             validate_columnar_layout(&ir)?;
         }

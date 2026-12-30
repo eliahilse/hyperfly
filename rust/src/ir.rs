@@ -1,5 +1,6 @@
 use crate::wire::{err, ErrorCode, Result, INT_MAX, INT_MIN};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 
 /// A schema constant that occupies no body bytes.
 #[non_exhaustive]
@@ -263,6 +264,231 @@ fn validate_field<'a>(
     stack.push(Pending::Fields(rest, seen, path));
     stack.push(Pending::Node(&f.ty, child));
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Class {
+    Boolean,
+    Number,
+    String,
+    Bytes,
+    Array,
+    Object,
+}
+
+pub(crate) fn class(node: &Node) -> Option<Class> {
+    Some(match node {
+        Node::Bool | Node::Literal(Literal::Bool(_)) => Class::Boolean,
+        Node::Int { .. } | Node::Float64 | Node::Literal(Literal::Int(_)) => Class::Number,
+        Node::Str | Node::Enum(_) | Node::Literal(Literal::Str(_)) => Class::String,
+        Node::Bytes => Class::Bytes,
+        Node::Array { .. } => Class::Array,
+        Node::Struct(_) | Node::Union { .. } | Node::Map(_) => Class::Object,
+        _ => return None,
+    })
+}
+
+pub(crate) fn admits_null(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::Json | Node::Nullable(_) | Node::Literal(Literal::Null)
+    )
+}
+
+/// A fact becomes true once enough children prove it. Each edge fires at
+/// most once, even across cycles and long chains of named definitions.
+#[derive(Default)]
+struct Rule {
+    needed: usize,
+    parents: Vec<usize>,
+}
+
+fn propagate(rules: &mut [Rule]) {
+    let mut ready: Vec<_> = (0..rules.len()).filter(|&i| rules[i].needed == 0).collect();
+    while let Some(i) = ready.pop() {
+        for parent in std::mem::take(&mut rules[i].parents) {
+            let needed = &mut rules[parent].needed;
+            if *needed > 0 {
+                *needed -= 1;
+                if *needed == 0 {
+                    ready.push(parent);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Graph<'a> {
+    pending: Vec<(usize, &'a Node)>,
+    finite: Vec<Rule>,
+    payload: Vec<Rule>,
+}
+
+impl<'a> Graph<'a> {
+    fn add(&mut self, node: &'a Node) -> usize {
+        let i = self.finite.len();
+        self.finite.push(Rule::default());
+        self.payload.push(Rule::default());
+        self.pending.push((i, node));
+        i
+    }
+}
+
+pub(crate) fn validate_pooled<'a>(ir: &'a Node) -> Result<HashMap<String, usize>> {
+    let (defs, root): (&[Named], &Node) = match ir {
+        Node::Defs { defs, root } if !defs.is_empty() => (defs, root),
+        Node::Defs { .. } => return err(ErrorCode::Ir, "empty definitions"),
+        _ => (&[], ir),
+    };
+    let mut names = HashMap::new();
+    let mut graph = Graph::default();
+    for (i, def) in defs.iter().enumerate() {
+        if def.name.is_empty()
+            || names.insert(def.name.clone(), i).is_some()
+            || matches!(def.ty, Node::Ref(_))
+        {
+            return err(ErrorCode::Ir, "invalid definition name or alias");
+        }
+    }
+    // Reserve the first slots for definitions, visiting each on its first reference.
+    graph.finite.resize_with(defs.len(), Rule::default);
+    graph.payload.resize_with(defs.len(), Rule::default);
+    graph.add(root);
+    let mut reached = vec![false; defs.len()];
+    let mut elements = Vec::new();
+    while let Some((i, node)) = graph.pending.pop() {
+        let resolve = |node: &'a Node| -> Result<&'a Node> {
+            if let Node::Ref(name) = node {
+                let Some(&j) = names.get(name) else {
+                    return err(ErrorCode::Ir, "unknown definition");
+                };
+                Ok(&defs[j].ty)
+            } else {
+                Ok(node)
+            }
+        };
+        match node {
+            Node::Defs { .. } => return err(ErrorCode::Ir, "defs must be the root"),
+            Node::Ref(name) => {
+                let target = resolve(node)?;
+                let j = names[name];
+                if !reached[j] {
+                    graph.pending.push((j, target));
+                    reached[j] = true;
+                }
+                graph.finite[i].needed = 1;
+                graph.finite[j].parents.push(i);
+                graph.payload[i].needed = 1;
+                graph.payload[j].parents.push(i);
+            }
+            Node::Nullable(inner) => {
+                if admits_null(resolve(inner)?) {
+                    return err(ErrorCode::Ir, "nullable has two encodings for null");
+                }
+                graph.add(inner);
+            }
+            Node::Map(value) => {
+                graph.add(value);
+            }
+            Node::Array { element, length } => {
+                if length.is_some_and(|n| n > INT_MAX as u64) {
+                    return err(ErrorCode::Ir, "array length outside the v0 domain");
+                }
+                let j = graph.add(element);
+                elements.push(j);
+                // A positive array has payload because every element type must have it.
+                match length {
+                    Some(0) => graph.payload[i].needed = 1,
+                    Some(_) => {
+                        graph.finite[i].needed = 1;
+                        graph.finite[j].parents.push(i);
+                    }
+                    None => {}
+                }
+            }
+            Node::Struct(fields) => {
+                let mut seen = HashSet::new();
+                graph.payload[i].needed = 1;
+                for f in fields {
+                    if f.name.is_empty() || !portable_field_name(&f.name) || !seen.insert(&f.name) {
+                        return err(ErrorCode::Ir, "invalid field name");
+                    }
+                    if f.nullable && admits_null(resolve(&f.ty)?) {
+                        return err(ErrorCode::Ir, "field has two encodings for null");
+                    }
+                    let j = graph.add(&f.ty);
+                    if f.optional || f.nullable {
+                        graph.payload[i].needed = 0;
+                    } else {
+                        graph.finite[i].needed += 1;
+                        graph.finite[j].parents.push(i);
+                        graph.payload[j].parents.push(i);
+                    }
+                }
+            }
+            Node::Union { tag, variants } => {
+                if tag.is_empty() || !portable_field_name(tag) || variants.is_empty() {
+                    return err(ErrorCode::Ir, "invalid union tag or empty variants");
+                }
+                let mut seen = HashSet::new();
+                graph.finite[i].needed = 1;
+                for v in variants {
+                    let Node::Struct(fields) = resolve(&v.ty)? else {
+                        return err(ErrorCode::Ir, "union variant must be a struct");
+                    };
+                    if v.name.is_empty()
+                        || !seen.insert(&v.name)
+                        || fields.iter().any(|f| f.name == *tag)
+                    {
+                        return err(ErrorCode::Ir, "invalid union variant name or tag collision");
+                    }
+                    let j = graph.add(&v.ty);
+                    graph.finite[j].parents.push(i);
+                }
+            }
+            Node::OneOf(variants) => {
+                let mut seen = HashSet::new();
+                graph.finite[i].needed = 1;
+                for v in variants {
+                    let Some(kind) = class(resolve(v)?) else {
+                        return err(ErrorCode::Ir, "oneOf variant has no class");
+                    };
+                    if !seen.insert(kind) {
+                        return err(ErrorCode::Ir, "repeated oneOf class");
+                    }
+                    let j = graph.add(v);
+                    graph.finite[j].parents.push(i);
+                }
+                if seen.len() < 2 || (seen.contains(&Class::String) && seen.contains(&Class::Bytes))
+                {
+                    return err(ErrorCode::Ir, "invalid oneOf classes");
+                }
+            }
+            Node::Json => {}
+            leaf => {
+                validate(leaf, "$")?;
+                if matches!(leaf, Node::Literal(_)) {
+                    graph.payload[i].needed = 1;
+                }
+            }
+        }
+    }
+    if reached.contains(&false) {
+        return err(ErrorCode::Ir, "unreachable definition");
+    }
+    propagate(&mut graph.finite);
+    if graph.finite[..defs.len()]
+        .iter()
+        .any(|rule| rule.needed > 0)
+    {
+        return err(ErrorCode::Ir, "definition has no finite value");
+    }
+    propagate(&mut graph.payload);
+    if elements.iter().any(|&i| graph.payload[i].needed > 0) {
+        return err(ErrorCode::Ir, "array element has no payload");
+    }
+    Ok(names)
 }
 
 const MAX_ARTIFACT_NESTING: usize = 512;

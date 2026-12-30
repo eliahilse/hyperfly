@@ -288,3 +288,75 @@ fn pooled_nesting_and_unvalidated_serialization_are_stack_bounded() {
         assert_eq!(error.message(), "$: artifact nests deeper than 512");
     });
 }
+
+#[test]
+fn pooled_graph_checks_follow_references_without_recursion() {
+    use hyperfly_core::Named;
+    on_stack(2 << 20, || {
+        let options = CompileOptions::new().with_plan(Plan::Pooled);
+        for leaf in [Node::Bool, Node::Struct(Vec::new()), Node::Ref("0".into())] {
+            let valid = matches!(leaf, Node::Bool);
+            let mut defs: Vec<_> = (0..10_000)
+                .map(|i| Named {
+                    name: i.to_string(),
+                    ty: single(Node::Ref((i + 1).to_string())),
+                })
+                .collect();
+            defs.push(Named {
+                name: "10000".into(),
+                ty: single(leaf),
+            });
+            let ir = Node::Defs {
+                defs,
+                root: Box::new(array(Node::Ref("0".into()))),
+            };
+            let result = Codec::compile(ir, options.clone());
+            if valid {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().code(), ErrorCode::Ir);
+            }
+        }
+    });
+}
+
+#[test]
+fn pooled_kinds_are_plan_specific_and_exclude_profiles() {
+    use hyperfly_core::{Named, Profile, ProfileColumn};
+    for kind in [
+        Node::Json,
+        Node::Map(Box::new(Node::Str)),
+        Node::Union {
+            tag: "kind".into(),
+            variants: vec![Named {
+                name: "x".into(),
+                ty: Node::Struct(vec![]),
+            }],
+        },
+        Node::OneOf(vec![Node::Bool, Node::Str]),
+        Node::Defs {
+            defs: vec![Named {
+                name: "x".into(),
+                ty: Node::Str,
+            }],
+            root: Box::new(Node::Ref("x".into())),
+        },
+        Node::Ref("x".into()),
+    ] {
+        for plan in [Plan::Row, Plan::Columnar] {
+            let error = Codec::compile(single(kind.clone()), CompileOptions::new().with_plan(plan))
+                .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::Ir);
+        }
+    }
+    let profile = Profile::new(1, vec![ProfileColumn::new(0).with_dict(vec!["x".into()])]);
+    let options = CompileOptions::new()
+        .with_plan(Plan::Pooled)
+        .with_profile(profile);
+    assert_eq!(
+        Codec::compile(array(single(Node::Str)), options)
+            .unwrap_err()
+            .code(),
+        ErrorCode::Ir
+    );
+}

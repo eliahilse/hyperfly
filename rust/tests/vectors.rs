@@ -1,53 +1,139 @@
 use hyperfly_core::{
     fingerprint_of, serialize_artifact, Codec, CompileOptions, Derivation, ErrorCode, Field,
-    GrammarCase, GrammarNum, GrammarToken, Limits, Literal, Node, Plan, Profile, ProfileColumn,
-    Value,
+    GrammarCase, GrammarNum, GrammarToken, Limits, Literal, Named, Node, Plan, Profile,
+    ProfileColumn, Value,
 };
 use serde_json::Value as Json;
 
-fn node_of(json: &Json) -> Result<Node, String> {
-    fn required<'a>(json: &'a Json, key: &str) -> Result<&'a Json, String> {
-        json.get(key).ok_or_else(|| format!("missing IR key {key}"))
-    }
+fn required<'a>(json: &'a Json, key: &str) -> Result<&'a Json, String> {
+    json.get(key).ok_or_else(|| format!("missing IR key {key}"))
+}
 
-    fn string(json: &Json) -> Result<String, String> {
-        json.as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| "IR string required (lone surrogates are unrepresentable)".to_owned())
-    }
+fn string(json: &Json) -> Result<String, String> {
+    json.as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "IR string required (lone surrogates are unrepresentable)".to_owned())
+}
 
-    fn flag(field: &Json, name: &str) -> Result<bool, String> {
-        field.get(name).map_or(Ok(false), |value| {
-            value
-                .as_bool()
-                .ok_or_else(|| format!("{name} flag must be a boolean"))
+fn flag(field: &Json, name: &str) -> Result<bool, String> {
+    field.get(name).map_or(Ok(false), |value| {
+        value
+            .as_bool()
+            .ok_or_else(|| format!("{name} flag must be a boolean"))
+    })
+}
+
+fn known(json: &Json, allowed: &[&str]) -> Result<(), String> {
+    match json.as_object() {
+        Some(object) => match object.keys().find(|key| !allowed.contains(&key.as_str())) {
+            Some(key) => Err(format!("unknown IR key {key}")),
+            None => Ok(()),
+        },
+        None => Err("IR objects required".to_owned()),
+    }
+}
+
+fn list<'a>(json: &'a Json, key: &str) -> Result<&'a [Json], String> {
+    required(json, key)?
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| format!("{key} must be an array"))
+}
+
+fn named(json: &Json, key: &str) -> Result<Vec<Named>, String> {
+    list(json, key)?
+        .iter()
+        .map(|entry| {
+            known(entry, &["name", "type"])?;
+            Ok(Named {
+                name: string(required(entry, "name")?)?,
+                ty: node_of(required(entry, "type")?)?,
+            })
         })
-    }
+        .collect()
+}
 
-    fn known(json: &Json, allowed: &[&str]) -> Result<(), String> {
-        match json.as_object() {
-            Some(object) => match object.keys().find(|key| !allowed.contains(&key.as_str())) {
-                Some(key) => Err(format!("unknown IR key {key}")),
-                None => Ok(()),
-            },
-            None => Err("IR objects required".to_owned()),
+fn node_of(mut json: &Json) -> Result<Node, String> {
+    enum Wrapper {
+        Map,
+        Array(Option<u64>),
+        Nullable,
+    }
+    let mut wrappers = Vec::new();
+    loop {
+        match json["kind"].as_str() {
+            Some("array") => {
+                known(json, &["kind", "element", "length"])?;
+                let length = json
+                    .get("length")
+                    .map(|v| {
+                        natural(v)
+                            .ok_or_else(|| "array length must be a non-negative integer".to_owned())
+                    })
+                    .transpose()?;
+                wrappers.push(Wrapper::Array(length));
+                json = required(json, "element")?;
+            }
+            Some("map") => {
+                known(json, &["kind", "value"])?;
+                wrappers.push(Wrapper::Map);
+                json = required(json, "value")?;
+            }
+            Some("nullable") => {
+                known(json, &["kind", "inner"])?;
+                wrappers.push(Wrapper::Nullable);
+                json = required(json, "inner")?;
+            }
+            _ => break,
         }
     }
+    let mut ty = inner_node(json)?;
+    for wrapper in wrappers.into_iter().rev() {
+        ty = match wrapper {
+            Wrapper::Map => Node::Map(Box::new(ty)),
+            Wrapper::Array(length) => Node::Array {
+                element: Box::new(ty),
+                length,
+            },
+            Wrapper::Nullable => Node::Nullable(Box::new(ty)),
+        };
+    }
+    Ok(ty)
+}
 
+fn inner_node(json: &Json) -> Result<Node, String> {
     let kind = required(json, "kind")?
         .as_str()
         .ok_or_else(|| "IR kind must be a string".to_owned())?;
     let allowed: &[&str] = match kind {
+        "union" => &["kind", "tag", "variants"],
+        "oneOf" => &["kind", "variants"],
+        "ref" => &["kind", "name"],
+        "defs" => &["kind", "defs", "root"],
         "int" => &["kind", "min", "max"],
         "literal" => &["kind", "value"],
         "enum" => &["kind", "members"],
-        "nullable" => &["kind", "inner"],
-        "array" => &["kind", "element", "length"],
         "struct" => &["kind", "fields"],
         _ => &["kind"],
     };
     known(json, allowed)?;
     Ok(match kind {
+        "union" => Node::Union {
+            tag: string(required(json, "tag")?)?,
+            variants: named(json, "variants")?,
+        },
+        "oneOf" => Node::OneOf(
+            list(json, "variants")?
+                .iter()
+                .map(node_of)
+                .collect::<Result<_, _>>()?,
+        ),
+        "json" => Node::Json,
+        "defs" => Node::Defs {
+            defs: named(json, "defs")?,
+            root: Box::new(node_of(required(json, "root")?)?),
+        },
+        "ref" => Node::Ref(string(required(json, "name")?)?),
         "bool" => Node::Bool,
         "float64" => Node::Float64,
         "string" => Node::Str,
@@ -71,17 +157,6 @@ fn node_of(json: &Json) -> Result<Node, String> {
                 .map(string)
                 .collect::<Result<_, _>>()?,
         ),
-        "nullable" => Node::Nullable(Box::new(node_of(required(json, "inner")?)?)),
-        "array" => Node::Array {
-            element: Box::new(node_of(required(json, "element")?)?),
-            length: json
-                .get("length")
-                .map(|value| {
-                    natural(value)
-                        .ok_or_else(|| "array length must be a non-negative integer".to_owned())
-                })
-                .transpose()?,
-        },
         "struct" => Node::Struct(
             required(json, "fields")?
                 .as_array()
@@ -1114,4 +1189,23 @@ fn columnar_bytes_and_literal_leaves_round_trip() {
     assert!(deep_eq(&codec.decode_body(&body).unwrap(), &value));
     let truncated = codec.decode_body(&body[..body.len() - 1]).unwrap_err();
     assert_eq!(truncated.code().as_str(), "truncated");
+}
+
+#[test]
+fn pooled_ir_vectors() {
+    let file = load("pooled.json");
+    let options = CompileOptions::new().with_plan(Plan::Pooled);
+    for v in file["validIR"].as_array().unwrap() {
+        let name = &v["name"];
+        let codec = Codec::compile(node_of(&v["ir"]).unwrap(), options.clone())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(codec.artifact(), v["canonical"], "{name}");
+        assert_eq!(codec.fingerprint(), v["fingerprint"], "{name}");
+    }
+    for v in file["invalidIR"].as_array().unwrap() {
+        let result = node_of(&v["ir"])
+            .map_err(|_| ErrorCode::Ir)
+            .and_then(|ir| Codec::compile(ir, options.clone()).map_err(|e| e.code()));
+        assert_eq!(result.unwrap_err().as_str(), v["error"], "{}", v["name"]);
+    }
 }
