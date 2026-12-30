@@ -1,0 +1,22 @@
+[package]
+name = "hyperfly-derive"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Apache-2.0"
+description = "Derive macro of hyperfly-core: typed hyperfly schemas from serde attributes"
+homepage = "https://hyperfly.dev"
+repository = "https://github.com/eliahilse/hyperfly"
+documentation = "https://docs.rs/hyperfly-derive"
+readme = "README.md"
+keywords = ["serialization", "binary", "codec", "derive"]
+categories = ["encoding"]
+include = ["src/**/*.rs", "Cargo.toml", "README.md", "LICENSE", "NOTICE"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = "3"

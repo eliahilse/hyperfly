@@ -153,12 +153,22 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 name = "hyperfly-core"
 version = "1.0.0"
 dependencies = [
+ "hyperfly-derive",
  "miniz_oxide",
  "proptest",
  "serde",
  "serde_json",
  "serde_stacker",
  "sha2",
+]
+
+[[package]]
+name = "hyperfly-derive"
+version = "1.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]
@@ -304,6 +314,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
+ "serde_derive",
 ]
 
 [[package]]

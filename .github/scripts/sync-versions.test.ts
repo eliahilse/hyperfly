@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { pep440, setLockVersion, setTomlVersion, tomlString } from "./sync-versions"
+import { pep440, setExactDependency, setLockVersion, setTomlVersion, tomlString } from "./sync-versions"
 
 describe("pep440", () => {
   test("keeps a release version", () => {
@@ -51,4 +51,14 @@ describe("setLockVersion", () => {
     expect(setLockVersion(crlf, "hyperfly-core", "0.2.0")).toBe(crlf.replace('"0.1.0"', '"0.2.0"'))
   })
   test("throws for a missing package", () => expect(() => setLockVersion(lock, "nope", "1.0.0")).toThrow("no nope"))
+})
+
+describe("setExactDependency", () => {
+  const manifest = `[package]\nname = "hyperfly-core"\nversion = "1.0.0"\n\n[dependencies]\nsha2 = { version = "0.10" }\nhyperfly-derive = { path = "derive", version = "=1.0.0", optional = true }\n`
+  test("replaces only the named crate's exact version", () => {
+    expect(setExactDependency(manifest, "hyperfly-derive", "1.1.0-alpha.0")).toBe(manifest.replace('"=1.0.0"', '"=1.1.0-alpha.0"'))
+  })
+  test("throws when the version is not exact", () => {
+    expect(() => setExactDependency(manifest, "sha2", "1.0.0")).toThrow("no exact version of sha2")
+  })
 })

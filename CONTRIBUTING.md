@@ -9,8 +9,8 @@ See [STABILITY.md](STABILITY.md) for what counts as a breaking change.
 bun install                                 # Bun version from packageManager in package.json
 bun run lint && bun run check-types && bun run test
 pytest python/tests -q                      # after pip install "./python[test]"
-cargo test --manifest-path rust/Cargo.toml
-cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path rust/Cargo.toml --workspace --all-features
+cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --all-features -- -D warnings
 ```
 
 ## Changesets
