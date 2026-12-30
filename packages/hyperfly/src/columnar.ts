@@ -4,7 +4,7 @@ import { DecodeError, EncodeError } from "./errors.js";
 import { literalBytes, utf8Length, utf8Lengths, type IRField, type IRNode } from "./ir.js";
 import type { GrammarToken, ProfileIndex } from "./profile.js";
 import type { Reader } from "./reader.js";
-import { byteLengthOf, checkEmptyBytes, copyBytes, isUint8Array } from "./typed-array.js";
+import { byteLengthOf, checkEmptyBytes, copyBytes, isUint8Array, plainBytes } from "./typed-array.js";
 import { INT_MAX, INT_MIN, readUleb, ulebLen, unzigzag, writeUleb, zigzag } from "./varint.js";
 import { Writer } from "./writer.js";
 
@@ -1139,7 +1139,8 @@ function decodeStringColumn(
   const blob = r.bytes(Number(blobLenRaw));
   let inflated: Uint8Array;
   try {
-    inflated = inflate(blob, total);
+    // a hook may return any Uint8Array subclass; read its bytes, not its overrides
+    inflated = plainBytes(inflate(blob, total));
   } catch (err) {
     throw new DecodeError("packed", `${path}: packed blob failed to inflate`, { cause: err });
   }

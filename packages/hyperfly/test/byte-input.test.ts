@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import { compileIR, type IRNode } from "../src/index.js";
 import { DecodeError, EncodeError } from "../src/errors.js";
+import { defaultPackHooks } from "../src/pack.js";
 import { bytesSubclasses } from "./bytes-subclasses.js";
 
 const bytes: IRNode = { kind: "bytes" };
@@ -168,4 +169,21 @@ test("decoded bytes are independent copies of a Node Buffer input", () => {
     expect(Object.getPrototypeOf(decoded)).toBe(Uint8Array.prototype);
     expect(decoded).toEqual(new Uint8Array([1, 2, 3]));
   }
+});
+
+test("an inflate hook's result is read by its real bytes", () => {
+  const hooks = defaultPackHooks();
+  class Overridden extends Uint8Array {
+    override subarray(): Uint8Array<ArrayBuffer> { return Uint8Array.of(98); }
+  }
+  const ir: IRNode = { kind: "array", element: { kind: "struct", fields: [{ name: "s", type: { kind: "string" } }] } };
+  const rows = Array.from({ length: 40 }, (_, i) => ({ s: `${"a".repeat(100)}${i}` }));
+  const body = compileIR(ir, { plan: "columnar" }).encodeBody(rows);
+  let inflations = 0;
+  const codec = compileIR(ir, { plan: "columnar", pack: { inflate(data, max) {
+    inflations++;
+    return new Overridden(hooks.inflate!(data, max));
+  } } });
+  expect(codec.decodeBody(body)).toEqual(rows);
+  expect(inflations).toBe(1);
 });
