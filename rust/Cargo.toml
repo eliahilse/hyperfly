@@ -16,9 +16,13 @@ include = ["src/**/*.rs", "Cargo.toml", "README.md", "LICENSE", "NOTICE"]
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]
 
+[features]
+serde_json = ["dep:serde_json"]
+
 [dependencies]
 sha2 = "0.10"
 miniz_oxide = "0.8"
+serde_json = { version = "1", optional = true }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
