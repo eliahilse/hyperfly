@@ -275,3 +275,16 @@ fn at_bound_schemas_fit_a_2_mib_stack_at_default_limits() {
         }
     }
 }
+
+#[test]
+fn pooled_nesting_and_unvalidated_serialization_are_stack_bounded() {
+    on_stack(2 << 20, || {
+        let ir = (0..100_000).fold(Node::Json, |ty, _| Node::Map(Box::new(ty)));
+        let mut text = String::new();
+        hyperfly_core::serialize_node(&ir, &mut text);
+        assert_eq!(text.matches("\"map\"").count(), 100_000);
+        let options = CompileOptions::new().with_plan(Plan::Pooled);
+        let error = Codec::compile(ir, options).unwrap_err();
+        assert_eq!(error.message(), "$: artifact nests deeper than 512");
+    });
+}

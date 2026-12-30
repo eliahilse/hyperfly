@@ -298,7 +298,18 @@ pub fn check_artifact_nesting(ir: &Node, profile: Option<&Profile>) -> Result<()
         deepest = deepest.max(depth);
         match node {
             Node::Enum(_) => deepest = deepest.max(depth + 1),
-            Node::Nullable(inner) => stack.push((inner, depth + 1)),
+            Node::Nullable(inner) | Node::Map(inner) => stack.push((inner, depth + 1)),
+            Node::OneOf(variants) => {
+                deepest = deepest.max(depth + 1);
+                stack.extend(variants.iter().map(|v| (v, depth + 2)));
+            }
+            Node::Union { variants, .. } | Node::Defs { defs: variants, .. } => {
+                deepest = deepest.max(depth + 1);
+                stack.extend(variants.iter().map(|v| (&v.ty, depth + 3)));
+                if let Node::Defs { root, .. } = node {
+                    stack.push((root, depth + 1));
+                }
+            }
             Node::Array { element, .. } => stack.push((element, depth + 1)),
             Node::Struct(fields) => {
                 deepest = deepest.max(if fields.is_empty() {
@@ -353,128 +364,144 @@ fn esc(s: &str, out: &mut String) {
     out.push('"');
 }
 
-fn serialize_named(list: &[Named], out: &mut String) {
-    out.push('[');
-    for (i, entry) in list.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(r#"{"name":"#);
-        esc(&entry.name, out);
-        out.push_str(r#","type":"#);
-        serialize_node(&entry.ty, out);
-        out.push('}');
-    }
-    out.push(']');
+enum Part<'a> {
+    Node(&'a Node),
+    Text(&'static str),
+    Name(&'a str),
+    Length(u64),
 }
 
-/// Appends canonical schema JSON to `out`, preserving declared field and member order.
-/// Does not validate `node` and recurses over it; use [`crate::Codec::compile`] first to
-/// validate a schema and bound its depth.
+fn named_parts<'a>(list: &'a [Named], stack: &mut Vec<Part<'a>>) {
+    for (i, entry) in list.iter().enumerate().rev() {
+        stack.push(Part::Text("}"));
+        stack.push(Part::Node(&entry.ty));
+        stack.push(Part::Name(&entry.name));
+        if i > 0 {
+            stack.push(Part::Text(","));
+        }
+    }
+}
+
+/// Appends canonical schema JSON to `out` in declared order, without validation.
 pub fn serialize_node(node: &Node, out: &mut String) {
-    match node {
-        Node::Bool => out.push_str(r#"{"kind":"bool"}"#),
-        Node::Float64 => out.push_str(r#"{"kind":"float64"}"#),
-        Node::Str => out.push_str(r#"{"kind":"string"}"#),
-        Node::Bytes => out.push_str(r#"{"kind":"bytes"}"#),
-        Node::Int { min, max } => {
-            out.push_str(r#"{"kind":"int""#);
-            if let Some(lo) = min {
-                out.push_str(&format!(r#","min":{lo}"#));
+    use Part::{Name, Text};
+    let mut stack = vec![Part::Node(node)];
+    while let Some(part) = stack.pop() {
+        let node = match part {
+            Part::Node(node) => node,
+            Text(text) => {
+                out.push_str(text);
+                continue;
             }
-            if let Some(hi) = max {
-                out.push_str(&format!(r#","max":{hi}"#));
-            }
-            out.push('}');
-        }
-        Node::Literal(v) => {
-            out.push_str(r#"{"kind":"literal","value":"#);
-            match v {
-                Literal::Null => out.push_str("null"),
-                Literal::Bool(true) => out.push_str("true"),
-                Literal::Bool(false) => out.push_str("false"),
-                Literal::Int(n) => out.push_str(&n.to_string()),
-                Literal::Str(s) => esc(s, out),
-            }
-            out.push('}');
-        }
-        Node::Enum(members) => {
-            out.push_str(r#"{"kind":"enum","members":["#);
-            for (i, m) in members.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                esc(m, out);
-            }
-            out.push_str("]}");
-        }
-        Node::Nullable(inner) => {
-            out.push_str(r#"{"kind":"nullable","inner":"#);
-            serialize_node(inner, out);
-            out.push('}');
-        }
-        Node::Array { element, length } => {
-            out.push_str(r#"{"kind":"array","element":"#);
-            serialize_node(element, out);
-            if let Some(n) = length {
-                out.push_str(&format!(r#","length":{n}"#));
-            }
-            out.push('}');
-        }
-        Node::Struct(fields) => {
-            out.push_str(r#"{"kind":"struct","fields":["#);
-            for (i, f) in fields.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
+            Name(name) => {
                 out.push_str(r#"{"name":"#);
-                esc(&f.name, out);
+                esc(name, out);
                 out.push_str(r#","type":"#);
-                serialize_node(&f.ty, out);
-                if f.optional {
-                    out.push_str(r#","optional":true"#);
+                continue;
+            }
+            Part::Length(n) => {
+                out.push_str(&format!(r#","length":{n}"#));
+                continue;
+            }
+        };
+        match node {
+            Node::Bool => out.push_str(r#"{"kind":"bool"}"#),
+            Node::Float64 => out.push_str(r#"{"kind":"float64"}"#),
+            Node::Str => out.push_str(r#"{"kind":"string"}"#),
+            Node::Bytes => out.push_str(r#"{"kind":"bytes"}"#),
+            Node::Int { min, max } => {
+                out.push_str(r#"{"kind":"int""#);
+                if let Some(lo) = min {
+                    out.push_str(&format!(r#","min":{lo}"#));
                 }
-                if f.nullable {
-                    out.push_str(r#","nullable":true"#);
+                if let Some(hi) = max {
+                    out.push_str(&format!(r#","max":{hi}"#));
                 }
                 out.push('}');
             }
-            out.push_str("]}");
-        }
-        Node::Union { tag, variants } => {
-            out.push_str(r#"{"kind":"union","tag":"#);
-            esc(tag, out);
-            out.push_str(r#","variants":"#);
-            serialize_named(variants, out);
-            out.push('}');
-        }
-        Node::OneOf(variants) => {
-            out.push_str(r#"{"kind":"oneOf","variants":["#);
-            for (i, v) in variants.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
+            Node::Literal(v) => {
+                out.push_str(r#"{"kind":"literal","value":"#);
+                match v {
+                    Literal::Null => out.push_str("null"),
+                    Literal::Bool(true) => out.push_str("true"),
+                    Literal::Bool(false) => out.push_str("false"),
+                    Literal::Int(n) => out.push_str(&n.to_string()),
+                    Literal::Str(s) => esc(s, out),
                 }
-                serialize_node(v, out);
+                out.push('}');
             }
-            out.push_str("]}");
-        }
-        Node::Map(value) => {
-            out.push_str(r#"{"kind":"map","value":"#);
-            serialize_node(value, out);
-            out.push('}');
-        }
-        Node::Json => out.push_str(r#"{"kind":"json"}"#),
-        Node::Defs { defs, root } => {
-            out.push_str(r#"{"kind":"defs","defs":"#);
-            serialize_named(defs, out);
-            out.push_str(r#","root":"#);
-            serialize_node(root, out);
-            out.push('}');
-        }
-        Node::Ref(name) => {
-            out.push_str(r#"{"kind":"ref","name":"#);
-            esc(name, out);
-            out.push('}');
+            Node::Enum(members) => {
+                out.push_str(r#"{"kind":"enum","members":["#);
+                for (i, m) in members.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    esc(m, out);
+                }
+                out.push_str("]}");
+            }
+            Node::Nullable(inner) => {
+                out.push_str(r#"{"kind":"nullable","inner":"#);
+                stack.extend([Text("}"), Part::Node(inner)]);
+            }
+            Node::Array { element, length } => {
+                out.push_str(r#"{"kind":"array","element":"#);
+                stack.push(Text("}"));
+                if let Some(n) = length {
+                    stack.push(Part::Length(*n));
+                }
+                stack.push(Part::Node(element));
+            }
+            Node::Struct(fields) => {
+                out.push_str(r#"{"kind":"struct","fields":["#);
+                stack.push(Text("]}"));
+                for (i, f) in fields.iter().enumerate().rev() {
+                    stack.push(Text("}"));
+                    if f.nullable {
+                        stack.push(Text(r#","nullable":true"#));
+                    }
+                    if f.optional {
+                        stack.push(Text(r#","optional":true"#));
+                    }
+                    stack.push(Part::Node(&f.ty));
+                    stack.push(Name(&f.name));
+                    if i > 0 {
+                        stack.push(Text(","));
+                    }
+                }
+            }
+            Node::Union { tag, variants } => {
+                out.push_str(r#"{"kind":"union","tag":"#);
+                esc(tag, out);
+                out.push_str(r#","variants":["#);
+                stack.push(Text("]}"));
+                named_parts(variants, &mut stack);
+            }
+            Node::OneOf(variants) => {
+                out.push_str(r#"{"kind":"oneOf","variants":["#);
+                stack.push(Text("]}"));
+                for (i, v) in variants.iter().enumerate().rev() {
+                    stack.push(Part::Node(v));
+                    if i > 0 {
+                        stack.push(Text(","));
+                    }
+                }
+            }
+            Node::Map(value) => {
+                out.push_str(r#"{"kind":"map","value":"#);
+                stack.extend([Text("}"), Part::Node(value)]);
+            }
+            Node::Json => out.push_str(r#"{"kind":"json"}"#),
+            Node::Defs { defs, root } => {
+                out.push_str(r#"{"kind":"defs","defs":["#);
+                stack.extend([Text("}"), Part::Node(root), Text(r#"],"root":"#)]);
+                named_parts(defs, &mut stack);
+            }
+            Node::Ref(name) => {
+                out.push_str(r#"{"kind":"ref","name":"#);
+                esc(name, out);
+                out.push('}');
+            }
         }
     }
 }
@@ -712,7 +739,7 @@ pub fn serialize_shared(profile: &Profile, out: &mut String) {
 }
 
 /// Returns canonical JSON for wire major 1, `plan`, `ir`, and optional shared profile content.
-/// Profile version is not serialized. Does not validate inputs and recurses over `ir`; use
+/// Profile version is not serialized. Does not validate inputs; use
 /// [`crate::Codec::compile`] first to validate them and bound the depth of `ir`.
 pub fn serialize_artifact(ir: &Node, plan: Plan, profile: Option<&Profile>) -> String {
     let mut out = String::new();
