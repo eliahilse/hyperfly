@@ -368,12 +368,11 @@ const TypedArray = Object.getPrototypeOf(Uint8Array) as typeof Uint8Array;
 
 /**
  * Raw storage of any realm, shared or not. Without a slot check only the intrinsic getters can tell, and they throw
- * for every other object, so they run just where storage is possible: a byteLength is visible, or a null prototype
- * could hide one and the object has no fields.
+ * for every other object, so they run only where a byteLength is visible.
  */
 function isRawArrayBuffer(value: object): boolean {
   if (jsonSlots) return jsonSlots.isAnyArrayBuffer(value);
-  if (!("byteLength" in value) && (Object.getPrototypeOf(value) !== null || Object.keys(value).length > 0)) return false;
+  if (!("byteLength" in value)) return false;
   for (const byteLength of bufferByteLengths) {
     try {
       byteLength.call(value);
@@ -389,6 +388,8 @@ function isRawArrayBuffer(value: object): boolean {
 function isProxiedByteStorage(value: object): boolean {
   if (jsonSlots && !jsonSlots.isProxy(value)) return false;
   try {
+    // an array is no byte storage, whatever prototype its Proxy claims
+    if (Array.isArray(value)) return false;
     return value instanceof TypedArray || value instanceof ArrayBuffer || value instanceof DataView
       || (typeof SharedArrayBuffer === "function" && value instanceof SharedArrayBuffer);
   } catch {

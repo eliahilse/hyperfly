@@ -331,6 +331,7 @@ test("JSON of a Proxy follows JSON.stringify for hidden prototypes, own key orde
   for (let i = 0; i < 1000; i++) deep = { deep };
   const values: object[] = [
     new Proxy([1], { getPrototypeOf() { throw new Error("hidden"); } }),
+    new Proxy([1], { getPrototypeOf: () => Uint8Array.prototype }),
     new Proxy({ 1: 1, 2: 2 }, { ownKeys: () => ["2", "1"] }),
     new Proxy({ rows: [new Date(0), new Proxy({ id: 1 }, {})] }, {}),
     new Proxy(deep, {}),
@@ -497,15 +498,15 @@ test("without runtime Proxy detection, native toJSON behavior and byte-proxy err
     Object.defineProperty(process, "getBuiltinModule", { ...descriptor, value: undefined });
     const path = "../src/http.ts?without-proxy-detection";
     const native = await import(path) as typeof import("../src/http.js");
-    const hidden = Object.setPrototypeOf(new ArrayBuffer(1), null) as ArrayBuffer;
-    for (const data of [new ArrayBuffer(1), new SharedArrayBuffer(1), hidden]) {
+    for (const data of [new ArrayBuffer(1), new SharedArrayBuffer(1)]) {
       expect(() => native.encodeFor(negotiate(null, new CodecRegistry()), { data })).toThrow(expect.objectContaining({
         code: "json", message: "$.data: unsupported byte storage or view; use Uint8Array",
       }));
     }
     class Row { constructor(readonly id: number) {} }
-    const rows = [new Row(1), Object.assign(Object.create(null) as object, { id: 2 })];
-    expect(native.encodeFor(negotiate(null, new CodecRegistry()), rows).body).toBe('[{"id":1},{"id":2}]');
+    const rows = [new Row(1), Object.assign(Object.create(null) as object, { id: 2 }), Object.create(null),
+      new Proxy([1], { getPrototypeOf() { throw new Error("hidden"); } })];
+    expect(native.encodeFor(negotiate(null, new CodecRegistry()), rows).body).toBe('[{"id":1},{"id":2},{},[1]]');
     const decision = negotiate(null, new CodecRegistry());
     const proxy = new Proxy({}, { get: (_target, key) => key === "toJSON" ? () => new Uint8Array([255]) : undefined });
     expect(native.encodeFor(decision, proxy).body).toBe(JSON.stringify(proxy));
