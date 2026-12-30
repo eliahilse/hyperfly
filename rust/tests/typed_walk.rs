@@ -1,7 +1,7 @@
 #![cfg(all(feature = "derive", feature = "serde_json"))]
 //! Hashing, comparing and walking what a value would write.
 
-use hyperfly_core::typed::{hash, same, walk, Event, Typed};
+use hyperfly_core::typed::{hash, same, walk, Typed};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
