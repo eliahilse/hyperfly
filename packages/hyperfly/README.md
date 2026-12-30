@@ -12,7 +12,7 @@ The public API and wire format are stable for 1.x per [STABILITY.md](https://git
 npm install hyperfly zod
 ```
 
-Zod 4 is needed only for `hyperfly/zod`; the codec and HTTP entry points do not require it.
+Zod 4 is needed only for `hyperfly/zod`; the other entry points do not require it.
 
 ## Two lines at the boundary
 
@@ -78,6 +78,82 @@ beyond the safe integer range), and rejects invalid options with a `HyperflyErro
 The dictionary is part of the out-of-band artifact: it ships once, not per request. On an audit-log route in the
 repo's benchmark the dictionary is estimated at 17 KB and pays for itself after about twelve requests; the estimate
 excludes the rest of the artifact.
+
+## Nested data and browsers
+
+The `"pooled"` plan is for documents, trees and messages between two parts of one program, such as a page and its
+WebAssembly module. Every distinct string of a message is written once, and the schema gains node kinds that Zod
+schemas and the other plans do not have:
+
+| Node | Value |
+|---|---|
+| `{ kind: "union", tag, variants }` | One of several structs, told apart by a string field. |
+| `{ kind: "oneOf", variants }` | One of several types told apart by the type of the value, such as a number or a string. |
+| `{ kind: "map", value }` | An object with any string keys and one type of value. |
+| `{ kind: "json" }` | Any JSON value. |
+| `{ kind: "defs", defs, root }`, `{ kind: "ref", name }` | Named nodes, for types that contain themselves. |
+
+`compileIR(ir, { plan: "pooled" })` gives a codec like any other, for registries and HTTP too. For a browser there is
+`hyperfly/pooled`, which leaves out everything but the plan itself: a reader and a writer of about 3 KB each,
+minified and gzipped, 5 KB together. It does not check schemas, so check them where you build:
+
+```ts
+// build step
+import { compileIR, type IRNode } from "hyperfly";
+import { writeFileSync } from "node:fs";
+
+const ir: IRNode = {
+  kind: "struct",
+  fields: [
+    { name: "title", type: { kind: "string" } },
+    { name: "items", type: { kind: "array", element: { kind: "union", tag: "kind", variants: [
+      { name: "text", type: { kind: "struct", fields: [{ name: "text", type: { kind: "string" } }, { name: "x", type: { kind: "float64" } }] } },
+      { name: "break", type: { kind: "struct", fields: [] } },
+    ] } } },
+  ],
+};
+const { fingerprint, ir: checked } = compileIR(ir, { plan: "pooled" });
+writeFileSync("page.schema.json", JSON.stringify({ ir: checked, fingerprint }));
+```
+
+```ts
+// browser
+import { pooledReader, pooledWriter } from "hyperfly/pooled";
+import schema from "./page.schema.json";
+
+interface Page {
+  title: string;
+  items: ({ kind: "text"; text: string; x: number } | { kind: "break" })[];
+}
+
+const page = pooledWriter<Page>(schema);
+const bytes = page.write({ title: "One", items: [{ kind: "break" }] });
+
+// or straight into WebAssembly memory, with one copy
+const size = page.writeInto({ title: "Two", items: [] }, (size) => new Uint8Array(memory.buffer, alloc(size), size));
+
+const read = pooledReader<Page>(schema);
+const value = read(bytes);
+```
+
+`alloc` runs once, with the exact number of bytes, and may grow the memory before it returns its view. A reader or
+writer is meant to be kept: compiling one costs more than a small message, and a writer reuses one buffer as large as
+its largest message. Messages are the same envelopes a codec reads and writes, in every language.
+
+A value may hold more than the schema names, and its keys may come in any order; keys in schema order are fastest.
+Only own enumerable properties count, and an `undefined` field or map entry is absent. A getter runs again when a
+message has to be started over. Options of `pooledWriter`:
+
+| Option | Default | Effect |
+|---|---|---|
+| `unknownFields: "error"` | `"ignore"` | Fails with `type` on a field the schema does not name, so a test can prove that none is lost. |
+| `nonFiniteAsNull: true` | `false` | Writes `NaN` and the infinities as null in a nullable `float64`, as `JSON.stringify` does. |
+| `nullAsAbsent: true` | `false` | Leaves out a null in an optional field that does not admit null. The null is lost. |
+| `limits` | [defaults](#limits) | Also an option of `pooledReader`. |
+
+Trees deeper than 64 levels need a higher `maxDepth` on both sides, and many repeats of long strings a higher
+`maxByteAmplification`. Reading and writing recurse, and the default stack of Node 24 holds about 2,000 levels: a body
+beyond it is `depth` too.
 
 ## Serving it
 
@@ -316,7 +392,7 @@ and apply to encoding and decoding (`DEFAULT_LIMITS` holds the defaults):
 
 | Limit | Default | Bounds |
 |---|---|---|
-| `maxDepth` | 64 | Enclosing struct, array and nullable nodes. |
+| `maxDepth` | 64 | Enclosing struct, array, nullable and map nodes. |
 | `maxItems` | 2^24 | Elements in any one array, including fixed-length arrays. |
 | `maxByteLength` | 2^28 | Bytes in one string or bytes value, and the inflated size of one packed string column. |
 | `maxAmplification` | 32 | Array counts per remaining body byte, and the item budget per body byte. |
@@ -342,6 +418,9 @@ const limits = { maxAmplification: 1024, maxTotalItems: 2 ** 26, maxByteAmplific
 const serverCodec = compile(EventResponse, { plan: "columnar", profile, limits });
 const clientCodec = await fetchArtifact(origin, serverCodec.fingerprint, { limits });
 ```
+
+Under the pooled plan every element costs at least one byte, so the bytes that remain bound every count and
+`maxAmplification` has no use; literals and enum members are not counted as decoded bytes.
 
 The same `limits` option is accepted by `compileIR` and `loadArtifact`; unknown keys and values that are not
 non-negative safe integers throw code `options`. Raising limits only on the server lets it send bodies the client
@@ -392,6 +471,7 @@ try {
 | `fingerprint` | Fingerprint mismatch or invalid artifact fingerprint. |
 | `ir` | Invalid IR, profile or parsed artifact structure/plan. |
 | `packed` | Invalid compressed stream, decompressed length mismatch, or a failing or invalid deflate hook. |
+| `duplicate` | A map or JSON object repeats a key. |
 | `unsupported` | Schema construct or required profile/packing capability is unsupported. |
 | `artifact` | Non-2xx discovery status other than 404, unreadable/oversized/non-UTF-8 body, or malformed artifact JSON. |
 | `json` | Malformed JSON/UTF-8 or codec conversion in `decodeResponse`, or a value the JSON fallback cannot encode; the underlying error, when there is one, is `cause`. |

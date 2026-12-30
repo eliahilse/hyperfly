@@ -1,9 +1,10 @@
 import { decodeNode, enterArray, type Inflate } from "./decode.js";
-import { chargeBytes, checkAmplification, chargeItems, encodeBytes, encodeNode, isStructValue, typeAcceptsNull, utf8Bytes, writeBitmap, type EncodeCtx } from "./encode.js";
+import { chargeBytes, checkAmplification, chargeItems, encodeBytes, encodeNode, typeAcceptsNull, utf8Bytes, writeBitmap, type EncodeCtx } from "./encode.js";
 import { DecodeError, EncodeError } from "./errors.js";
 import { literalBytes, utf8Length, utf8Lengths, type IRField, type IRNode } from "./ir.js";
 import type { GrammarToken, ProfileIndex } from "./profile.js";
 import type { Reader } from "./reader.js";
+import { isStructValue } from "./struct-value.js";
 import { byteLengthOf, checkEmptyBytes, copyBytes, isUint8Array, plainBytes } from "./typed-array.js";
 import { INT_MAX, INT_MIN, readUleb, ulebLen, unzigzag, writeUleb, zigzag } from "./varint.js";
 import { Writer } from "./writer.js";

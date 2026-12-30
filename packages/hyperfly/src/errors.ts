@@ -16,6 +16,7 @@
  * `fingerprint`: an envelope or artifact fingerprint mismatches, or an artifact fingerprint is malformed.
  * `ir`: IR or a profile is invalid, or an artifact names an unimplemented wire, layout or plan version.
  * `packed`: DEFLATE is invalid, has trailing bytes or produces the wrong inflated length, or a deflate hook fails or returns a non-Uint8Array.
+ * `duplicate`: a map or JSON object repeats a key.
  * `unsupported`: inflate capability, a required profile entry or a schema construct is unsupported.
  * `artifact`: a discovery response or artifact text cannot be read: a non-2xx status other than a 404 miss, or a body that is unreadable, oversized, non-UTF-8 or not well-formed JSON; parsed content that is not a valid artifact is `ir`.
  * `json`: in an adapter, JSON parsing or UTF-8 decoding fails, or a JSON value does not convert under the codec (for example invalid base64 at a bytes position).
@@ -40,14 +41,14 @@ export type ErrorCode =
   | "artifact"
   | "ir"
   | "packed"
+  | "duplicate"
   | "unsupported"
   | "json"
   | "validation"
   | "options";
 
-const createdErrors = new WeakMap<HyperflyError, ErrorCode>();
-const createdMessages = new WeakMap<HyperflyError, string>();
-const isError = (Error as { isError?: (value: unknown) => boolean }).isError;
+const created = new WeakMap<HyperflyError, { code: ErrorCode; message: string }>();
+const isError = /* @__PURE__ */ (() => (Error as { isError?: (value: unknown) => boolean }).isError)();
 
 /** Base error carrying a stable failure code (wire-v0 §9). */
 export class HyperflyError extends Error {
@@ -59,20 +60,19 @@ export class HyperflyError extends Error {
     super(message, options);
     this.name = new.target.name;
     this.code = code;
-    createdErrors.set(this, code);
-    createdMessages.set(this, message);
+    created.set(this, { code, message });
   }
 }
 
 /** Match a locally created error's original code without reading properties or invoking proxy traps. */
 export function hasErrorCode(value: unknown, code: ErrorCode): value is HyperflyError {
-  return createdErrors.get(value as HyperflyError) === code;
+  return created.get(value as HyperflyError)?.code === code;
 }
 
 /** Only locally created Hyperfly errors may pass; uninspectable caught values are not instances. */
 export function isInstance<T>(value: unknown, type: abstract new (...args: never[]) => T): value is T {
   try {
-    if ((type.prototype === HyperflyError.prototype || type.prototype instanceof HyperflyError) && !createdErrors.has(value as HyperflyError)) return false;
+    if ((type.prototype === HyperflyError.prototype || type.prototype instanceof HyperflyError) && !created.has(value as HyperflyError)) return false;
     return value instanceof type;
   } catch {
     return false;
@@ -86,7 +86,7 @@ export function isInstance<T>(value: unknown, type: abstract new (...args: never
  */
 export function messageOf(value: unknown, fallback: string): string {
   if (typeof value === "string") return value;
-  const message = createdMessages.get(value as HyperflyError);
+  const message = created.get(value as HyperflyError)?.message;
   if (message !== undefined) return message;
   try {
     if (isError ? isError(value) : value instanceof Error) return String((value as Error).message);

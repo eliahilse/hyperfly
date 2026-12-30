@@ -2,6 +2,7 @@ import { columnarEligible, encodeColumnarArray } from "./columnar.js";
 import { columnCount, type ProfileIndex } from "./profile.js";
 import { EncodeError, type ErrorCode } from "./errors.js";
 import { hasPayload, literalBytes, utf8Lengths, type IRNode } from "./ir.js";
+import { isStructValue } from "./struct-value.js";
 import { byteLengthOf, checkEmptyBytes, isUint8Array } from "./typed-array.js";
 import { INT_MAX, INT_MIN, writeUleb, zigzag } from "./varint.js";
 import { Writer } from "./writer.js";
@@ -16,18 +17,6 @@ function fail(code: ErrorCode, path: string, message: string): never {
 function bytePath(path: string, suffix?: string | number): string {
   if (suffix === undefined) return path;
   return typeof suffix === "number" ? `${path}[${suffix}]` : `${path}.${suffix}`;
-}
-
-const objectToString = Object.prototype.toString;
-
-/** A struct value is an object tagged "[object Object]": typed arrays, Map, Set, Date and boxed primitives are not. */
-export function isStructValue(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null) return false;
-  try {
-    return objectToString.call(value) === "[object Object]";
-  } catch {
-    return false;
-  }
 }
 
 function checkSurrogates(s: string, path: string): void {
