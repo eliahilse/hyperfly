@@ -45,6 +45,10 @@ export type ErrorCode =
   | "validation"
   | "options";
 
+const createdErrors = new WeakMap<HyperflyError, ErrorCode>();
+const createdMessages = new WeakMap<HyperflyError, string>();
+const isError = (Error as { isError?: (value: unknown) => boolean }).isError;
+
 /** Base error carrying a stable failure code (wire-v0 §9). */
 export class HyperflyError extends Error {
   /** Machine-readable failure category; message text may vary (wire-v0 §9). */
@@ -55,26 +59,41 @@ export class HyperflyError extends Error {
     super(message, options);
     this.name = new.target.name;
     this.code = code;
+    createdErrors.set(this, code);
+    createdMessages.set(this, message);
   }
 }
 
-/** `instanceof` for caught values: one whose prototype cannot be read, such as a revoked proxy, is not an instance. */
+/** Match a locally created error's original code without reading properties or invoking proxy traps. */
+export function hasErrorCode(value: unknown, code: ErrorCode): value is HyperflyError {
+  return createdErrors.get(value as HyperflyError) === code;
+}
+
+/** Only locally created Hyperfly errors may pass; uninspectable caught values are not instances. */
 export function isInstance<T>(value: unknown, type: abstract new (...args: never[]) => T): value is T {
   try {
+    if ((type.prototype === HyperflyError.prototype || type.prototype instanceof HyperflyError) && !createdErrors.has(value as HyperflyError)) return false;
     return value instanceof type;
   } catch {
     return false;
   }
 }
 
-/** The message of a caught value, or `fallback` when it is not an Error or string or cannot be read. */
+/**
+ * The message of a caught value, or `fallback` when it has none that can be read. Library errors and strings
+ * are never inspected, and `Error.isError` turns proxies away without running their traps; a runtime without it
+ * falls back to `instanceof`. Reading a message may run a getter (zod defines one), so a failing read is caught.
+ */
 export function messageOf(value: unknown, fallback: string): string {
+  if (typeof value === "string") return value;
+  const message = createdMessages.get(value as HyperflyError);
+  if (message !== undefined) return message;
   try {
-    if (value instanceof Error) return String(value.message);
+    if (isError ? isError(value) : value instanceof Error) return String((value as Error).message);
   } catch {
-    return fallback;
+    // an unreadable value has no message
   }
-  return typeof value === "string" ? value : fallback;
+  return fallback;
 }
 
 /** Failure to encode a value under the schema, plan or limits (wire-v0 §9). */
