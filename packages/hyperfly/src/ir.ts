@@ -5,7 +5,10 @@ import { INT_MAX, INT_MIN } from "./varint.js";
 /** Constant encoded without payload bytes; numeric literals must be safe integers (wire-v0 §4.2). */
 export type LiteralValue = string | number | boolean | null;
 
-/** Portable schema nodes whose declared order and bounds are part of the artifact (wire-v0 §4). */
+/**
+ * Portable schema nodes whose declared order and bounds are part of the artifact (wire-v0 §4).
+ * `union`, `oneOf`, `map`, `json`, `defs` and `ref` need the `pooled` plan (plan-pooled-v1 §4).
+ */
 export type IRNode =
   /** Boolean encoded as one byte, zero or one (wire-v0 §4.1). */
   | { kind: "bool" }
@@ -26,7 +29,27 @@ export type IRNode =
   /** Repeated elements; an optional non-negative safe-integer length fixes the count and omits its prefix (wire-v0 §4.8). */
   | { kind: "array"; element: IRNode; length?: number }
   /** Named fields in declaration order, with presence and null bitmaps as needed (wire-v0 §4.10). */
-  | { kind: "struct"; fields: readonly IRField[] };
+  | { kind: "struct"; fields: readonly IRField[] }
+  /** One of several structs, told apart by the string field `tag` that names the variant (plan-pooled-v1 §4.1). */
+  | { kind: "union"; tag: string; variants: readonly IRNamed[] }
+  /** One of several types told apart by the host type of the value alone (plan-pooled-v1 §4.2). */
+  | { kind: "oneOf"; variants: readonly IRNode[] }
+  /** String keys with one type of value; the order of entries carries no meaning (plan-pooled-v1 §4.3). */
+  | { kind: "map"; value: IRNode }
+  /** Any JSON value (plan-pooled-v1 §4.4). */
+  | { kind: "json" }
+  /** Definitions a `ref` can name, for types that contain themselves; only at the root (plan-pooled-v1 §4.5). */
+  | { kind: "defs"; defs: readonly IRNamed[]; root: IRNode }
+  /** The definition of that name (plan-pooled-v1 §4.5). */
+  | { kind: "ref"; name: string };
+
+/** Named node: a variant of a `union`, whose type is a struct, or a definition of `defs` (plan-pooled-v1 §4). */
+export interface IRNamed {
+  /** Unique, non-empty Unicode name. */
+  name: string;
+  /** Encoding of the variant or definition. */
+  type: IRNode;
+}
 
 /** Ordered struct field with optional presence and null flags (wire-v0 §4.10). */
 export interface IRField {
@@ -98,7 +121,7 @@ function checkFieldName(name: string, path: string): void {
   }
 }
 
-const NODE_KEYS: Record<IRNode["kind"], readonly string[]> = {
+const NODE_KEYS: Record<string, readonly string[]> = {
   bool: ["kind"],
   int: ["kind", "min", "max"],
   float64: ["kind"],
@@ -111,7 +134,19 @@ const NODE_KEYS: Record<IRNode["kind"], readonly string[]> = {
   struct: ["kind", "fields"],
 };
 
+/** The kinds of plan-pooled-v1 §4; row and columnar report them as unknown. */
+const POOLED_KEYS: Record<string, readonly string[]> = {
+  ...NODE_KEYS,
+  union: ["kind", "tag", "variants"],
+  oneOf: ["kind", "variants"],
+  map: ["kind", "value"],
+  json: ["kind"],
+  defs: ["kind", "defs", "root"],
+  ref: ["kind", "name"],
+};
+
 const FIELD_KEYS: readonly string[] = ["name", "type", "optional", "nullable"];
+const NAMED_KEYS: readonly string[] = ["name", "type"];
 
 function checkKeys(value: object, allowed: readonly string[], path: string): void {
   for (const key of Object.keys(value)) {
@@ -119,17 +154,200 @@ function checkKeys(value: object, allowed: readonly string[], path: string): voi
   }
 }
 
-/** Validates closed IR shapes, portable names, bounds and artifact nesting; throws code `ir` (wire-v0 §4). */
-export function validateIR(node: IRNode, path = "$"): void {
+/**
+ * Validates closed IR shapes, portable names, bounds and artifact nesting; throws code `ir` (wire-v0 §4).
+ * The kinds of plan-pooled-v1 §4 are valid only with `plan` `pooled`, which adds the rules of its §5. Default: `row`.
+ */
+export function validateIR(node: IRNode, path = "$", plan: "row" | "columnar" | "pooled" = "row"): void {
   checkIRNesting(node);
-  withinStack(() => checkNode(node, path));
+  withinStack(() => (plan === "pooled" ? checkPooled(node, path) : checkNode(node, path)));
 }
 
-function checkNode(node: IRNode, path: string): void {
-  if (!isObject(node)) fail(path, "IR node must be an object");
-  if (typeof node.kind === "string" && Object.prototype.hasOwnProperty.call(NODE_KEYS, node.kind)) {
-    checkKeys(node, NODE_KEYS[node.kind], path);
+/** What the rules of plan-pooled-v1 need beyond one node. They run once the shape of the whole IR is known to be sound. */
+interface PooledScope {
+  readonly defs: ReadonlyMap<string, IRNode>;
+  /** Names the `ref` nodes of the tree being checked use. */
+  refs: Set<string>;
+  /** Every array element with the path of its array, for the payload rule of §5. */
+  readonly arrays: [IRNode, string][];
+  /** Field names per struct, so that a definition many variants share is read once. */
+  readonly fields: Map<IRNode, ReadonlySet<string>>;
+  /** Checks that look through a `ref`. */
+  readonly later: (() => void)[];
+}
+
+function checkPooled(ir: IRNode, path: string): void {
+  if (!isObject(ir)) fail(path, "IR node must be an object");
+  const defs = new Map<string, IRNode>();
+  const scope: PooledScope = { defs, refs: new Set(), arrays: [], fields: new Map(), later: [] };
+  if (ir.kind === "defs") checkDefs(ir, path, defs, scope);
+  else checkNode(ir, path, scope);
+  for (const check of scope.later) check();
+  const payload = solve(defs, payloadWhen);
+  for (const [element, at] of scope.arrays) {
+    let some = false;
+    payloadWhen(element, () => { some = true; }, (name, holds) => { if (payload.has(name)) holds(); });
+    if (!some) fail(at, "array elements must have a payload: an array of constants says nothing but its length");
   }
+}
+
+function checkDefs(ir: Extract<IRNode, { kind: "defs" }>, path: string, defs: Map<string, IRNode>, scope: PooledScope): void {
+  checkKeys(ir, POOLED_KEYS.defs!, path);
+  checkNamed(ir.defs, path, "definition");
+  for (const { name, type } of ir.defs) defs.set(name, type);
+  const used = new Map<string, Set<string>>();
+  for (const { name, type } of ir.defs) {
+    if (isObject(type) && type.kind === "ref") fail(`<${name}>`, "a definition must not be a ref");
+    scope.refs = new Set();
+    checkNode(type, `<${name}>`, scope);
+    used.set(name, scope.refs);
+  }
+  const reached = (scope.refs = new Set());
+  checkNode(ir.root, path, scope);
+  // a Set yields what is added while it is iterated, so this follows refs of refs
+  for (const name of reached) for (const next of used.get(name)!) reached.add(next);
+  const finite = solve(defs, finiteWhen);
+  for (const name of defs.keys()) {
+    if (!reached.has(name)) fail(`<${name}>`, "definition is not reachable from root");
+    if (!finite.has(name)) fail(`<${name}>`, "definition is not finite: every value of it contains another one");
+  }
+}
+
+/** The shape shared by the variants of a `union` and by `defs`: a non-empty list of uniquely named nodes. */
+function checkNamed(list: readonly IRNamed[], path: string, what: string): void {
+  if (!Array.isArray(list)) fail(path, `${what}s must be an array`);
+  if (list.length === 0) fail(path, `needs at least one ${what}`);
+  const seen = new Set<string>();
+  for (const entry of list) {
+    if (!isObject(entry)) fail(path, `${what}s must be objects`);
+    checkKeys(entry, NAMED_KEYS, path);
+    if (typeof entry.name !== "string" || entry.name.length === 0) fail(path, `${what} names must be non-empty strings`);
+    checkString(entry.name, path, `${what} name`);
+    if (seen.has(entry.name)) fail(path, `duplicate ${what} "${entry.name}"`);
+    seen.add(entry.name);
+  }
+}
+
+type Rule = (node: IRNode, holds: () => void, onRef: (name: string, holds: () => void) => void) => void;
+
+/**
+ * The definitions a rule holds for: the least fixed point over their refs. Each node is visited once and refs are
+ * followed by a queue, so a hostile artifact costs time linear in its size and no stack.
+ */
+function solve(defs: ReadonlyMap<string, IRNode>, rule: Rule): Set<string> {
+  const found = new Set<string>();
+  const waiting = new Map<string, (() => void)[]>();
+  const onRef = (name: string, holds: () => void): void => {
+    if (found.has(name)) holds();
+    else if (waiting.has(name)) waiting.get(name)!.push(holds);
+    else waiting.set(name, [holds]);
+  };
+  const queue: string[] = [];
+  for (const [name, type] of defs) rule(type, () => queue.push(name), onRef);
+  for (const name of queue) {
+    if (found.has(name)) continue;
+    found.add(name);
+    for (const holds of waiting.get(name) ?? []) holds();
+  }
+  return found;
+}
+
+/** Spec §4.5: some value of the node ends. */
+const finiteWhen: Rule = (node, holds, onRef) => {
+  switch (node.kind) {
+    case "ref":
+      return onRef(node.name, holds);
+    case "array":
+      return node.length ? finiteWhen(node.element, holds, onRef) : holds();
+    case "struct": {
+      const needed = node.fields.filter((f) => !f.optional && !f.nullable);
+      let left = needed.length;
+      if (left === 0) return holds();
+      for (const f of needed) finiteWhen(f.type, () => { if (--left === 0) holds(); }, onRef);
+      return;
+    }
+    case "union":
+    case "oneOf": {
+      let once = false;
+      const first = (): void => {
+        if (!once) holds();
+        once = true;
+      };
+      for (const v of node.variants) finiteWhen("type" in v ? v.type : v, first, onRef);
+      return;
+    }
+    default:
+      return holds();
+  }
+};
+
+/** Spec §5: some value of the node costs at least one byte. Arrays with elements do, since their element must. */
+const payloadWhen: Rule = (node, holds, onRef) => {
+  switch (node.kind) {
+    case "literal":
+      return;
+    case "ref":
+      return onRef(node.name, holds);
+    case "array":
+      return node.length === 0 ? undefined : holds();
+    case "struct":
+      for (const f of node.fields) {
+        if (f.optional || f.nullable) return holds();
+        payloadWhen(f.type, holds, onRef);
+      }
+      return;
+    default:
+      return holds();
+  }
+};
+
+/** The node a value is encoded as: the definition behind a `ref`, else the node itself (plan-pooled-v1 §4.5). */
+export function resolveRef(node: IRNode, defs: ReadonlyMap<string, IRNode>): IRNode {
+  return node.kind === "ref" ? defs.get(node.name)! : node;
+}
+
+/** Whether null is a value of the node itself, looking through a `ref` (plan-pooled-v1 §3). */
+export function admitsNull(node: IRNode, defs: ReadonlyMap<string, IRNode>): boolean {
+  node = resolveRef(node, defs);
+  return node.kind === "nullable" || node.kind === "json" || (node.kind === "literal" && node.value === null);
+}
+
+/** Host types a `oneOf` can tell apart (plan-pooled-v1 §4.2). */
+export type ValueClass = "boolean" | "number" | "string" | "bytes" | "array" | "object";
+
+/** The class of host values a node encodes, or undefined for a node that has none (plan-pooled-v1 §4.2). */
+export function valueClass(node: IRNode, defs: ReadonlyMap<string, IRNode>): ValueClass | undefined {
+  node = resolveRef(node, defs);
+  switch (node.kind) {
+    case "bool":
+      return "boolean";
+    case "int":
+    case "float64":
+      return "number";
+    case "literal":
+      return node.value === null ? undefined : (typeof node.value as ValueClass);
+    case "enum":
+      return "string";
+    case "string":
+    case "bytes":
+    case "array":
+      return node.kind;
+    case "struct":
+    case "union":
+    case "map":
+      return "object";
+    default:
+      return undefined;
+  }
+}
+
+function checkNode(node: IRNode, path: string, scope?: PooledScope): void {
+  if (!isObject(node)) fail(path, "IR node must be an object");
+  const keys = scope ? POOLED_KEYS : NODE_KEYS;
+  if (typeof node.kind !== "string" || !Object.hasOwn(keys, node.kind)) {
+    fail(path, `unknown IR kind ${describeValue((node as { kind: unknown }).kind)}`);
+  }
+  checkKeys(node, keys[node.kind]!, path);
   switch (node.kind) {
     case "bool":
     case "float64":
@@ -180,14 +398,18 @@ function checkNode(node: IRNode, path: string): void {
       if (node.inner.kind === "literal" && node.inner.value === null) {
         fail(path, "nullable(literal null) has two encodings for null");
       }
-      checkNode(node.inner, `${path}?`);
+      scope?.later.push(() => {
+        if (admitsNull(node.inner, scope.defs)) fail(path, "nullable over a type that admits null has two encodings for null");
+      });
+      checkNode(node.inner, `${path}?`, scope);
       return;
     }
     case "array": {
       if (node.length !== undefined && (!isSafeInt(node.length) || node.length < 0)) {
         fail(path, "fixed array length must be a non-negative safe integer");
       }
-      checkNode(node.element, `${path}[]`);
+      checkNode(node.element, `${path}[]`, scope);
+      scope?.arrays.push([node.element, path]);
       return;
     }
     case "struct": {
@@ -211,12 +433,62 @@ function checkNode(node: IRNode, path: string): void {
         if (f.nullable && f.type.kind === "literal" && f.type.value === null) {
           fail(`${path}.${f.name}`, "nullable flag on a null literal has two encodings for null");
         }
-        checkNode(f.type, `${path}.${f.name}`);
+        if (f.nullable) {
+          scope?.later.push(() => {
+            if (admitsNull(f.type, scope.defs)) fail(`${path}.${f.name}`, "nullable flag over a type that admits null has two encodings for null");
+          });
+        }
+        checkNode(f.type, `${path}.${f.name}`, scope);
+      }
+      scope?.fields.set(node, seen);
+      return;
+    }
+    case "union": {
+      const { tag } = node;
+      if (typeof tag !== "string" || tag.length === 0) fail(path, "union tag must be a non-empty string");
+      checkString(tag, path, "union tag");
+      checkFieldName(tag, path);
+      checkNamed(node.variants, path, "variant");
+      for (const { name, type } of node.variants) {
+        checkNode(type, `${path}<${name}>`, scope);
+        scope!.later.push(() => {
+          const fields = scope!.fields.get(resolveRef(type, scope!.defs));
+          if (!fields) fail(`${path}<${name}>`, "union variants must be structs");
+          if (fields.has(tag)) fail(`${path}<${name}>`, `field "${tag}" is the tag of the union`);
+        });
       }
       return;
     }
-    default:
-      fail(path, `unknown IR kind ${describeValue((node as { kind: unknown }).kind)}`);
+    case "oneOf": {
+      const { variants } = node;
+      if (!Array.isArray(variants)) fail(path, "oneOf variants must be an array");
+      if (variants.length < 2) fail(path, "oneOf needs at least two variants");
+      variants.forEach((v, i) => checkNode(v, `${path}|${i}`, scope));
+      scope!.later.push(() => {
+        const seen = new Set<string>();
+        for (const v of variants) {
+          const type = valueClass(v, scope!.defs);
+          if (!type) fail(path, "oneOf variants must be told apart by the host type of the value");
+          if (seen.has(type)) fail(path, `oneOf has two variants for a value of type ${type}`);
+          seen.add(type);
+        }
+        // in a JSON body both are strings (negotiation-v1 §2)
+        if (seen.has("string") && seen.has("bytes")) fail(path, "oneOf cannot tell bytes from a string in JSON");
+      });
+      return;
+    }
+    case "map":
+      checkNode(node.value, `${path}{}`, scope);
+      return;
+    case "json":
+      return;
+    case "defs":
+      fail(path, "defs must be the root of the IR");
+      break;
+    case "ref":
+      if (typeof node.name !== "string" || !scope!.defs.has(node.name)) fail(path, `ref names no definition: ${describeValue(node.name)}`);
+      scope!.refs.add(node.name);
+      return;
   }
 }
 

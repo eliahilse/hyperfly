@@ -1,5 +1,5 @@
 import { HyperflyError } from "./errors.js";
-import { validateIR, type IRField, type IRNode, type LiteralValue } from "./ir.js";
+import { validateIR, type IRField, type IRNamed, type IRNode, type LiteralValue } from "./ir.js";
 import { checkedProfile, type Derivation, type GrammarToken, type Profile, type SharedProfile } from "./profile.js";
 import { sha256 } from "./sha256.js";
 
@@ -30,12 +30,17 @@ function serializeField(f: IRField): string {
   return out + "}";
 }
 
+function serializeNamed(list: readonly IRNamed[]): string {
+  return `[${list.map(({ name, type }) => `{"name":${escapeString(name)},"type":${serializeNode(type)}}`).join(",")}]`;
+}
+
 export function serializeNode(node: IRNode): string {
   switch (node.kind) {
     case "bool":
     case "float64":
     case "string":
     case "bytes":
+    case "json":
       return `{"kind":"${node.kind}"}`;
     case "int": {
       let out = '{"kind":"int"';
@@ -56,13 +61,27 @@ export function serializeNode(node: IRNode): string {
     }
     case "struct":
       return `{"kind":"struct","fields":[${node.fields.map(serializeField).join(",")}]}`;
+    case "union":
+      return `{"kind":"union","tag":${escapeString(node.tag)},"variants":${serializeNamed(node.variants)}}`;
+    case "oneOf":
+      return `{"kind":"oneOf","variants":[${node.variants.map(serializeNode).join(",")}]}`;
+    case "map":
+      return `{"kind":"map","value":${serializeNode(node.value)}}`;
+    case "defs":
+      return `{"kind":"defs","defs":${serializeNamed(node.defs)},"root":${serializeNode(node.root)}}`;
+    case "ref":
+      return `{"kind":"ref","name":${escapeString(node.name)}}`;
   }
 }
 
-/** Artifact body layout: row v1 or columnar v5 (wire-v0 §5, plan-columnar-v5 §1). */
-export type PlanLayout = "row" | "columnar";
+/** Artifact body layout: row v1, columnar v5 or pooled v1 (wire-v0 §5, plan-columnar-v5 §1, plan-pooled-v1). */
+export type PlanLayout = "row" | "columnar" | "pooled";
 
-const PLAN_VERSION: Record<PlanLayout, number> = { row: 1, columnar: 5 };
+const PLAN_VERSION: Record<PlanLayout, number> = { row: 1, columnar: 5, pooled: 1 };
+
+export function isPlanLayout(value: unknown): value is PlanLayout {
+  return typeof value === "string" && Object.hasOwn(PLAN_VERSION, value);
+}
 
 function serializeToken(token: GrammarToken): string {
   if ("lit" in token) return `{"lit":${escapeString(token.lit)}}`;
@@ -100,8 +119,8 @@ export function serializeArtifact(
   layout: PlanLayout = "row",
   profile?: { shared: SharedProfile },
 ): string {
-  if (layout !== "row" && layout !== "columnar") throw new HyperflyError("options", "plan: must be row or columnar");
-  validateIR(ir);
+  if (!isPlanLayout(layout)) throw new HyperflyError("options", "plan: must be row, columnar or pooled");
+  validateIR(ir, "$", layout);
   if (profile === undefined || profile === null) return canonicalArtifact(ir, layout);
   if (layout !== "columnar") throw new HyperflyError("ir", "profiles apply to the columnar plan only");
   let document: Profile;

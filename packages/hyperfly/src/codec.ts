@@ -1,4 +1,4 @@
-import { canonicalArtifact, fingerprintOf, toHex, type PlanLayout } from "./canonical.js";
+import { canonicalArtifact, fingerprintOf, isPlanLayout, toHex, type PlanLayout } from "./canonical.js";
 import { defaultPackHooks } from "./pack.js";
 import { checkedProfile, indexProfile, type Profile } from "./profile.js";
 import { decodeNode } from "./decode.js";
@@ -141,8 +141,8 @@ export function checkedOptions(options: CompileOptions & { validate?: boolean })
         checkedLimits[key as keyof Limits] = value;
       }
     }
-    if (plan !== undefined && plan !== "row" && plan !== "columnar") {
-      throw new HyperflyError("options", "plan: must be row or columnar");
+    if (plan !== undefined && !isPlanLayout(plan)) {
+      throw new HyperflyError("options", "plan: must be row, columnar or pooled");
     }
     let checkedPack = pack;
     if (pack !== undefined && pack !== false) {
@@ -173,7 +173,7 @@ function compileArtifact(
   plan: PlanLayout,
   profile: Profile | undefined,
 ): { ir: IRNode; profile: Profile | undefined; artifact: string } {
-  validateIR(ir);
+  validateIR(ir, "$", plan);
   // isolate from later mutation, caller-side or through codec.ir: the fingerprint is
   // fixed at compile time and the schema behind it must not drift
   ir = deepFreeze(structuredClone(ir));

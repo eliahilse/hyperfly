@@ -31,8 +31,24 @@ export function checkIRNesting(ir: IRNode): void {
             const type = field?.type;
             if (!type || typeof type !== "object") continue;
             if (type.kind === "enum") checkArtifactDepth(depth + 4);
-            else if (type.kind === "struct" || type.kind === "array" || type.kind === "nullable") {
+            else if (type.kind !== "bool" && type.kind !== "int" && type.kind !== "float64" && type.kind !== "string") {
               (stack ??= []).push([type, depth + 3]);
+            }
+          }
+        }
+      }
+      // plan-pooled-v1 §5: a ref is not followed, since the nesting is that of the text
+      if (node.kind === "map") (stack ??= []).push([node.value, depth + 1]);
+      if (node.kind === "defs") (stack ??= []).push([node.root, depth + 1]);
+      if (node.kind === "union" || node.kind === "oneOf" || node.kind === "defs") {
+        checkArtifactDepth(depth + 1);
+        const list: readonly unknown[] = node.kind === "defs" ? node.defs : node.variants;
+        if (Array.isArray(list)) {
+          for (const entry of list) {
+            if (node.kind === "oneOf") (stack ??= []).push([entry as IRNode, depth + 2]);
+            else {
+              checkArtifactDepth(depth + 2);
+              (stack ??= []).push([(entry as { type?: IRNode } | null)?.type as IRNode, depth + 3]);
             }
           }
         }
