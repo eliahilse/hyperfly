@@ -9,7 +9,7 @@ from typing import Any, Callable, NoReturn, cast
 from ._wire import INT_MAX, INT_MIN, HyperflyError
 
 LEAF_KINDS = frozenset({"bool", "int", "float64", "string", "bytes", "enum", "literal"})
-_PLAN_VERSION = {"row": 1, "columnar": 5}
+_PLAN_VERSION = {"row": 1, "columnar": 5, "pooled": 1}
 MAX_NESTING = 512
 
 
@@ -93,6 +93,18 @@ def check_artifact_nesting(ir: Any) -> None:
             stack.append((node.get("inner"), depth + 1))
         elif kind == "array":
             stack.append((node.get("element"), depth + 1))
+        elif kind == "map":
+            stack.append((node.get("value"), depth + 1))
+        elif kind == "oneOf":
+            variants = node.get("variants")
+            if isinstance(variants, (list, tuple)):
+                stack.extend((v, depth + 2) for v in variants)
+        elif kind in ("defs", "union"):
+            if kind == "defs":
+                stack.append((node.get("root"), depth + 1))
+            entries = node.get("defs" if kind == "defs" else "variants")
+            if isinstance(entries, (list, tuple)):
+                stack.extend((v.get("type"), depth + 3) for v in entries if isinstance(v, dict))
         elif kind == "enum":
             reached = depth + 1
         elif kind == "struct":
@@ -142,15 +154,24 @@ def _check_field_name(name: str, path: str) -> None:
             _fail(path, f'field name "{name}" is an array index and would reorder as an object key')
 
 
-def validate_ir(node: Any, path: str = "$") -> None:
+def validate_ir(node: Any, path: str = "$", *, plan: str = "row") -> None:
     """Validate a v0 schema; raise code ``ir`` prefixed with the failing path."""
+    if plan not in _PLAN_VERSION:
+        _fail(path, "unknown plan")
     check_artifact_nesting(node)
     # depth-first in declared order: a field and then its whole type are checked
     # before the next field, so the first failure is the one recursion would report
     stack: list[_Check] = [(_check_node, node, path)]
     while stack:
         check, current, current_path = stack.pop()
+        if plan == "pooled" and check is _check_node and isinstance(current, dict):
+            kind = current.get("kind")
+            if isinstance(kind, str) and kind in _POOLED_KINDS:
+                stack.extend(reversed(_check_pooled_node(current, current_path, current is node)))
+                continue
         stack.extend(reversed(check(current, current_path)))
+    if plan == "pooled":
+        _check_graph(node, path)
 
 
 _Check = tuple[Callable[[Any, str], list[Any]], Any, str]
@@ -264,7 +285,190 @@ def _check_fields(seen: set[str], fields: Any, start: int, _node: Any, path: str
     return []
 
 
-_PARENT_KINDS = frozenset({"nullable", "array", "struct"})
+_POOLED_KINDS = frozenset({"map", "union", "oneOf", "defs", "ref", "json"})
+_PARENT_KINDS = frozenset({"nullable", "array", "struct"}) | _POOLED_KINDS
+
+
+_Node = dict[str, Any]
+_Defs = dict[str, _Node]
+
+
+def _name(value: Any, path: str) -> str:
+    if type(value) is not str or not value:
+        _fail(path, "expected a non-empty string")
+    _check_string(value, path, "name")
+    return value
+
+
+def _check_pooled_node(node: _Node, path: str, root: bool) -> list[_Check]:
+    kind = node["kind"]
+    if kind == "json":
+        _check_keys(node, _SCALAR_KEYS, path)
+        return []
+    if kind == "map":
+        _check_keys(node, _LITERAL_KEYS, path)
+        return [(_check_node, node.get("value"), path + ".value")]
+    if kind == "ref":
+        _check_keys(node, frozenset({"kind", "name"}), path)
+        _name(node.get("name"), path)
+        return []
+    if kind == "oneOf":
+        _check_keys(node, frozenset({"kind", "variants"}), path)
+        variants = node.get("variants")
+        if not isinstance(variants, (list, tuple)) or len(variants) < 2:
+            _fail(path, "oneOf needs at least two variants")
+        return [(_check_node, v, f"{path}.variants[{i}]") for i, v in enumerate(variants)]
+    if kind == "defs":
+        if not root:
+            _fail(path, "defs must be the root")
+        _check_keys(node, frozenset({"kind", "defs", "root"}), path)
+        key = "defs"
+    else:
+        _check_keys(node, frozenset({"kind", "tag", "variants"}), path)
+        _check_field_name(_name(node.get("tag"), path), path)
+        key = "variants"
+    entries = node.get(key)
+    if not isinstance(entries, (list, tuple)) or not entries:
+        _fail(path, f"{key} must be a non-empty array")
+    names: set[str] = set()
+    checks: list[_Check] = []
+    for i, entry in enumerate(entries):
+        at = f"{path}.{key}[{i}]"
+        if not isinstance(entry, dict):
+            _fail(at, "expected a named type")
+        _check_keys(entry, frozenset({"name", "type"}), at)
+        name = _name(entry.get("name"), at)
+        if name in names:
+            _fail(at, f"duplicate name {name!r}")
+        names.add(name)
+        checks.append((_check_node, entry.get("type"), at + ".type"))
+    if kind == "defs":
+        checks.append((_check_node, node.get("root"), path + ".root"))
+    return checks
+
+
+def resolve(node: _Node, defs: _Defs) -> _Node:
+    if node["kind"] != "ref":
+        return node
+    name = node["name"]
+    if name not in defs:
+        _fail("$", f"unknown definition {name!r}")
+    return defs[name]
+
+
+def admits_null(node: _Node) -> bool:
+    return node["kind"] in ("nullable", "json") or (node["kind"] == "literal" and node["value"] is None)
+
+
+def variant_class(node: _Node) -> str | None:
+    kind = node["kind"]
+    if kind == "literal":
+        return {bool: "boolean", int: "number", float: "number", str: "string"}.get(type(node["value"]))
+    return {
+        "bool": "boolean", "int": "number", "float64": "number", "string": "string",
+        "enum": "string", "bytes": "bytes", "array": "array", "struct": "object",
+        "union": "object", "map": "object",
+    }.get(kind)
+
+
+def _check_graph(ir: _Node, path: str) -> None:
+    """Follow all edges, even through optional fields and empty arrays."""
+    defs = {e["name"]: e["type"] for e in ir.get("defs", ())}
+    if any(t["kind"] == "ref" for t in defs.values()):
+        _fail(path, "a definition cannot be a ref")
+    reached: set[str] = set()
+    nodes: dict[int, _Node] = {}
+    stack = [ir.get("root", ir)]
+    while stack:
+        node = stack.pop()
+        if id(node) in nodes:
+            continue
+        nodes[id(node)] = node
+        kind = node["kind"]
+        if kind == "ref":
+            reached.add(node["name"])
+            stack.append(resolve(node, defs))
+        elif kind == "map":
+            stack.append(node["value"])
+        elif kind == "array":
+            stack.append(node["element"])
+        elif kind == "nullable":
+            if admits_null(resolve(node["inner"], defs)):
+                _fail(path, "nullable inner already admits null")
+            stack.append(node["inner"])
+        elif kind == "struct":
+            for field in node["fields"]:
+                if field.get("nullable") and admits_null(resolve(field["type"], defs)):
+                    _fail(path, "nullable field type already admits null")
+                stack.append(field["type"])
+        elif kind == "union":
+            for entry in node["variants"]:
+                variant = resolve(entry["type"], defs)
+                if variant["kind"] != "struct" or any(f["name"] == node["tag"] for f in variant["fields"]):
+                    _fail(path, "union variant must be a struct without the tag field")
+                stack.append(entry["type"])
+        elif kind == "oneOf":
+            classes = {variant_class(resolve(v, defs)) for v in node["variants"]}
+            if None in classes or len(classes) != len(node["variants"]) or {"string", "bytes"} <= classes:
+                _fail(path, "oneOf variants must have distinct, unambiguous classes")
+            stack.extend(node["variants"])
+    if reached != defs.keys():
+        _fail(path, "unreachable definition")
+    if defs:
+        finite = _closure(nodes, defs, payload=False)
+        if any(id(t) not in finite for t in defs.values()):
+            _fail(path, "definition has no finite value")
+    payloads = _closure(nodes, defs, payload=True)
+    for node in nodes.values():
+        if node["kind"] == "array" and id(node["element"]) not in payloads:
+            _fail(path, "array element has no payload")
+
+
+def _closure(nodes: dict[int, _Node], defs: _Defs, *, payload: bool) -> set[int]:
+    """Propagate finiteness or payload from known nodes to their dependants.
+    A required struct needs all children to finish, but just one to carry bytes.
+    Each edge is visited once, even for long chains of recursive definitions."""
+    parents: dict[int, list[int]] = {}
+    needed: dict[int, int] = {}
+    ready: list[int] = []
+    for key, node in nodes.items():
+        kind = node["kind"]
+        children: list[_Node] = []
+        if kind == "ref":
+            children = [defs[node["name"]]]
+        elif kind == "struct":
+            required = [f["type"] for f in node["fields"] if not f.get("optional") and not f.get("nullable")]
+            if not payload or len(required) == len(node["fields"]):
+                children = required
+                if payload and not children:
+                    continue
+        elif kind == "array" and "length" in node:
+            if node["length"]:
+                children = [node["element"]]
+            elif payload:
+                continue
+        elif not payload and kind == "union":
+            children = [entry["type"] for entry in node["variants"]]
+        elif not payload and kind == "oneOf":
+            children = node["variants"]
+        elif payload and kind == "literal":
+            continue
+        if not children:
+            ready.append(key)
+            continue
+        needed[key] = len(children) if kind == "struct" and not payload else 1
+        for child in children:
+            parents.setdefault(id(child), []).append(key)
+
+    result: set[int] = set()
+    while ready:
+        key = ready.pop()
+        result.add(key)
+        for parent in parents.get(key, ()):
+            needed[parent] -= 1
+            if needed[parent] == 0:
+                ready.append(parent)
+    return result
 
 
 def _esc(s: str) -> str:
@@ -306,7 +510,9 @@ def serialize_node(node: dict[str, Any]) -> str:
 def _leaf_json(node: dict[str, Any]) -> str | None:
     """Canonical JSON of a node without IR children, or None for one with them."""
     kind = node["kind"]
-    if kind in ("bool", "float64", "string", "bytes"):
+    if kind == "ref":
+        return '{"kind":"ref","name":' + _esc(node["name"]) + "}"
+    if kind in ("bool", "float64", "string", "bytes", "json"):
         return '{"kind":"' + cast(str, kind) + '"}'
     if kind == "int":
         out = '{"kind":"int"'
@@ -350,6 +556,27 @@ def _node_json(node: dict[str, Any]) -> str:
             out.append('{"kind":"array","element":')
             length = current.get("length")
             stack += ("}" if length is None else f',"length":{_int(length)}}}', (current["element"], depth + 1))
+        elif kind == "map":
+            out.append('{"kind":"map","value":')
+            stack += ("}", (current["value"], depth + 1))
+        elif kind in ("oneOf", "union", "defs"):
+            if kind == "defs":
+                out.append('{"kind":"defs","defs":[')
+                stack += ("}", (current["root"], depth + 1), '],"root":')
+                entries = current["defs"]
+            else:
+                tag = ',"tag":' + _esc(current["tag"]) if kind == "union" else ""
+                out.append('{"kind":"' + kind + '"' + tag + ',"variants":[')
+                stack.append("]}")
+                entries = current["variants"]
+            for index in reversed(range(len(entries))):
+                entry = entries[index]
+                if kind == "oneOf":
+                    stack.append((entry, depth + 2))
+                else:
+                    stack += ("}", (entry["type"], depth + 3), '{"name":' + _esc(entry["name"]) + ',"type":')
+                if index:
+                    stack.append(",")
         else:
             fields = current["fields"]
             # fields array, field objects, then their type objects
@@ -423,6 +650,8 @@ def serialize_shared(shared: dict[str, Any]) -> str:
 
 def serialize_artifact(ir: dict[str, Any], layout: str = "row", profile: dict[str, Any] | None = None) -> str:
     """Serialize validated IR, layout and optional profile as canonical artifact JSON."""
+    if layout == "pooled" and profile is not None:
+        _fail("profile", "profiles apply to the columnar plan only")
     version = _PLAN_VERSION[layout]
     head = f'{{"wire":1,"plan":{{"layout":"{layout}","version":{version}}},"ir":{_node_json(ir)}'
     if profile is None:
