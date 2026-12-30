@@ -56,6 +56,7 @@ export class Reader {
   readonly budget: ItemBudget;
   readonly byteBudget: ByteBudget;
 
+  /** buf is an internal plain view, normalized once at the codec entry before parsing. */
   constructor(buf: Uint8Array, limits: Limits, budget?: ItemBudget, byteBudget?: ByteBudget) {
     this.buf = buf;
     this.view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
