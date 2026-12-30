@@ -31,7 +31,7 @@ pub enum Node {
     },
     /// A finite IEEE 754 binary64 number; encoding normalizes negative zero.
     Float64,
-    /// A length-prefixed UTF-8 string.
+    /// A UTF-8 string, length-prefixed or pooled according to the plan.
     Str,
     /// Length-prefixed raw bytes.
     Bytes,
@@ -93,7 +93,7 @@ pub struct Field {
     /// Whether the field may be absent; false makes it required.
     pub optional: bool,
     /// Whether a present field may be null via the struct's null bitmap.
-    /// Cannot wrap a nullable node or a null literal.
+    /// Cannot wrap a type that admits null, including JSON or a reference to such a type.
     pub nullable: bool,
 }
 

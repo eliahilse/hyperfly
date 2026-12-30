@@ -486,7 +486,7 @@ impl Codec {
     /// Compiles `ir` with the plan, limits, packing, and profile in `options`.
     ///
     /// Returns [`ErrorCode::Ir`] for an invalid schema, layout, profile, or a
-    /// profile supplied with [`Plan::Row`], and for a schema or profile whose
+    /// profile outside [`Plan::Columnar`], and for a schema or profile whose
     /// canonical artifact would nest JSON containers deeper than 512.
     ///
     /// ```
