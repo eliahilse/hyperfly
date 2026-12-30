@@ -15,7 +15,7 @@ export {
   type SharedProfile,
 } from "./profile.js";
 export { validateIR, type IRField, type IRNamed, type IRNode, type LiteralValue } from "./ir.js";
-export { DEFAULT_LIMITS, type Limits } from "./reader.js";
+export { DEFAULT_LIMITS, type Limits } from "./limits.js";
 export {
   DecodeError,
   EncodeError,

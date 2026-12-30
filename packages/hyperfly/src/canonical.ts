@@ -3,6 +3,8 @@ import { validateIR, type IRField, type IRNamed, type IRNode, type LiteralValue 
 import { checkedProfile, type Derivation, type GrammarToken, type Profile, type SharedProfile } from "./profile.js";
 import { sha256 } from "./sha256.js";
 
+export { toHex } from "./envelope.js";
+
 /** Spec §5: not generic JSON canonicalization — key order and escaping are fixed here. */
 function escapeString(s: string): string {
   let out = '"';
@@ -134,10 +136,4 @@ export function serializeArtifact(
 
 export function fingerprintOf(artifact: string): Uint8Array {
   return sha256(new TextEncoder().encode(artifact)).slice(0, 16);
-}
-
-export function toHex(bytes: Uint8Array): string {
-  let out = "";
-  for (const b of bytes) out += b.toString(16).padStart(2, "0");
-  return out;
 }

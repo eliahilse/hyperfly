@@ -1,10 +1,11 @@
 import { isPlanLayout } from "./canonical.js";
 import { checkedOptions, compileIR, HEADER_SIZE, MAGIC, WIRE_VERSION, type Codec, type PackHooks } from "./codec.js";
 import { DecodeError, EncodeError, FingerprintMismatchError, HyperflyError, isInstance, messageOf } from "./errors.js";
-import { resolveRef, valueClass, type IRNode } from "./ir.js";
+import type { IRNode } from "./ir.js";
 import { MAX_ARTIFACT_NESTING } from "./nesting.js";
+import { defsOf, resolveRef, valueClass } from "./pooled-schema.js";
 import type { Profile, SharedProfile } from "./profile.js";
-import type { Limits } from "./reader.js";
+import type { Limits } from "./limits.js";
 import type { CodecRegistry } from "./registry.js";
 import { byteLengthOf, isUint8Array } from "./typed-array.js";
 import { INT_MAX, INT_MIN } from "./varint.js";
@@ -221,7 +222,7 @@ function checkFreeJson(value: unknown): void {
 function jsonDecoder(codec: Codec): JsonDecoder {
   const cached = jsonDecoders.get(codec);
   if (cached) return cached;
-  const defs = new Map(codec.ir.kind === "defs" ? codec.ir.defs.map(({ name, type }) => [name, type]) : []);
+  const defs = defsOf(codec.ir);
   const compiled = new Map<IRNode, JsonDecoder>();
   /** Compiles a node that may contain itself once; uses inside it call the finished decoder. */
   function shared(node: IRNode, make: () => JsonDecoder): JsonDecoder {

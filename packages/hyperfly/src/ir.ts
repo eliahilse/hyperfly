@@ -1,5 +1,6 @@
 import { HyperflyError, isInstance } from "./errors.js";
 import { checkIRNesting } from "./nesting.js";
+import { admitsNull, resolveRef, valueClass, type Defs } from "./pooled-schema.js";
 import { INT_MAX, INT_MIN } from "./varint.js";
 
 /** Constant encoded without payload bytes; numeric literals must be safe integers (wire-v0 §4.2). */
@@ -165,7 +166,7 @@ export function validateIR(node: IRNode, path = "$", plan: "row" | "columnar" | 
 
 /** What the rules of plan-pooled-v1 need beyond one node. They run once the shape of the whole IR is known to be sound. */
 interface PooledScope {
-  readonly defs: ReadonlyMap<string, IRNode>;
+  readonly defs: Defs;
   /** Names the `ref` nodes of the tree being checked use. */
   refs: Set<string>;
   /** Every array element with the path of its array, for the payload rule of §5. */
@@ -234,7 +235,7 @@ type Rule = (node: IRNode, holds: () => void, onRef: (name: string, holds: () =>
  * The definitions a rule holds for: the least fixed point over their refs. Each node is visited once and refs are
  * followed by a queue, so a hostile artifact costs time linear in its size and no stack.
  */
-function solve(defs: ReadonlyMap<string, IRNode>, rule: Rule): Set<string> {
+function solve(defs: Defs, rule: Rule): Set<string> {
   const found = new Set<string>();
   const waiting = new Map<string, (() => void)[]>();
   const onRef = (name: string, holds: () => void): void => {
@@ -300,46 +301,6 @@ const payloadWhen: Rule = (node, holds, onRef) => {
       return holds();
   }
 };
-
-/** The node a value is encoded as: the definition behind a `ref`, else the node itself (plan-pooled-v1 §4.5). */
-export function resolveRef(node: IRNode, defs: ReadonlyMap<string, IRNode>): IRNode {
-  return node.kind === "ref" ? defs.get(node.name)! : node;
-}
-
-/** Whether null is a value of the node itself, looking through a `ref` (plan-pooled-v1 §3). */
-export function admitsNull(node: IRNode, defs: ReadonlyMap<string, IRNode>): boolean {
-  node = resolveRef(node, defs);
-  return node.kind === "nullable" || node.kind === "json" || (node.kind === "literal" && node.value === null);
-}
-
-/** Host types a `oneOf` can tell apart (plan-pooled-v1 §4.2). */
-export type ValueClass = "boolean" | "number" | "string" | "bytes" | "array" | "object";
-
-/** The class of host values a node encodes, or undefined for a node that has none (plan-pooled-v1 §4.2). */
-export function valueClass(node: IRNode, defs: ReadonlyMap<string, IRNode>): ValueClass | undefined {
-  node = resolveRef(node, defs);
-  switch (node.kind) {
-    case "bool":
-      return "boolean";
-    case "int":
-    case "float64":
-      return "number";
-    case "literal":
-      return node.value === null ? undefined : (typeof node.value as ValueClass);
-    case "enum":
-      return "string";
-    case "string":
-    case "bytes":
-    case "array":
-      return node.kind;
-    case "struct":
-    case "union":
-    case "map":
-      return "object";
-    default:
-      return undefined;
-  }
-}
 
 function checkNode(node: IRNode, path: string, scope?: PooledScope): void {
   if (!isObject(node)) fail(path, "IR node must be an object");

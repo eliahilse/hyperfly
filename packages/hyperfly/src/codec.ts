@@ -1,13 +1,19 @@
-import { canonicalArtifact, fingerprintOf, isPlanLayout, toHex, type PlanLayout } from "./canonical.js";
+import { canonicalArtifact, fingerprintOf, isPlanLayout, type PlanLayout } from "./canonical.js";
 import { defaultPackHooks } from "./pack.js";
 import { checkedProfile, indexProfile, type Profile } from "./profile.js";
 import { decodeNode } from "./decode.js";
 import { checkByteBudget, checkItemBudget, encodeNode, type EncodeCtx } from "./encode.js";
-import { DecodeError, FingerprintMismatchError, hasErrorCode, HyperflyError } from "./errors.js";
+import { envelopeHeader, HEADER_SIZE, openEnvelope, toHex } from "./envelope.js";
+import { DecodeError, hasErrorCode, HyperflyError } from "./errors.js";
 import { validateIR, withinStack, type IRNode } from "./ir.js";
-import { DEFAULT_LIMITS, Reader, type Limits } from "./reader.js";
+import { DEFAULT_LIMITS, type Limits } from "./limits.js";
+import { pooledDecoder } from "./pooled-reader.js";
+import { pooledEncoder } from "./pooled-writer.js";
+import { Reader } from "./reader.js";
 import { Writer } from "./writer.js";
 import { plainBytes } from "./typed-array.js";
+
+export { HEADER_SIZE, MAGIC, WIRE_VERSION } from "./envelope.js";
 
 /** Unreadable host buffers fail before wire parsing; §9 reserves `type` for encoding. */
 function decodeInput(bytes: Uint8Array): Uint8Array {
@@ -17,13 +23,6 @@ function decodeInput(bytes: Uint8Array): Uint8Array {
     throw new DecodeError("header", "input bytes buffer is detached or out of bounds", { cause });
   }
 }
-
-/** Envelope magic bytes `0x68 0x66` (wire-v0 §2). */
-export const MAGIC = new Uint8Array([0x68, 0x66]);
-/** Wire major stored in the envelope and canonical artifact: 1 (wire-v0 §2, wire-v0 §5). */
-export const WIRE_VERSION = 1;
-/** Envelope header length in bytes, including the 16-byte fingerprint (wire-v0 §2). */
-export const HEADER_SIZE = 19;
 
 /** Synchronous raw DEFLATE capabilities for packed string columns (plan-columnar-v5 §3). */
 export interface PackHooks {
@@ -196,12 +195,18 @@ export function compileIR<T = unknown>(input: IRNode, options: CompileOptions = 
   const { limits, plan, pack: packOptions, profile } = checkedOptions(options);
   const { ir, profile: frozenProfile, artifact } = withinStack(() => compileArtifact(input, plan, profile));
   const profileIndex = indexProfile(frozenProfile);
-  const fingerprintBytes = fingerprintOf(artifact);
-  const fingerprint = toHex(fingerprintBytes);
+  const fingerprint = toHex(fingerprintOf(artifact));
+  const header = envelopeHeader(fingerprint);
   const columnar = plan === "columnar";
   const pack = packOptions === false ? {} : (packOptions ?? defaultPackHooks());
 
+  const pooled = plan === "pooled" && {
+    encode: pooledEncoder(ir, limits, {}, header),
+    decode: pooledDecoder(ir, limits),
+  };
+
   const encodeBody = (value: T): Uint8Array => {
+    if (pooled) return pooled.encode(value, (message) => message.slice(HEADER_SIZE));
     const w = new Writer();
     const ctx: EncodeCtx = {
       maxDepth: limits.maxDepth,
@@ -226,6 +231,7 @@ export function compileIR<T = unknown>(input: IRNode, options: CompileOptions = 
   };
 
   const decodePlainBody = (bytes: Uint8Array): T => {
+    if (pooled) return pooled.decode(bytes) as T;
     const r = new Reader(bytes, limits);
     const value = decodeNode(r, ir, "$", 0, columnar, pack.inflate, profileIndex);
     r.expectEnd();
@@ -243,23 +249,15 @@ export function compileIR<T = unknown>(input: IRNode, options: CompileOptions = 
       return decodePlainBody(decodeInput(bytes));
     },
     encode(value: T): Uint8Array {
+      if (pooled) return pooled.encode(value, (message) => message.slice());
       const body = encodeBody(value);
       const out = new Uint8Array(HEADER_SIZE + body.length);
-      out[0] = 0x68;
-      out[1] = 0x66;
-      out[2] = WIRE_VERSION;
-      out.set(fingerprintBytes, 3);
+      out.set(header);
       out.set(body, HEADER_SIZE);
       return out;
     },
     decode(bytes: Uint8Array): T {
-      bytes = decodeInput(bytes);
-      if (bytes.length < HEADER_SIZE) throw new DecodeError("header", "shorter than envelope header");
-      if (bytes[0] !== 0x68 || bytes[1] !== 0x66) throw new DecodeError("header", "bad magic");
-      if (bytes[2] !== WIRE_VERSION) throw new DecodeError("header", `unsupported wire major ${bytes[2]}`);
-      const actual = toHex(bytes.subarray(3, HEADER_SIZE));
-      if (actual !== fingerprint) throw new FingerprintMismatchError(fingerprint, actual);
-      return decodePlainBody(bytes.subarray(HEADER_SIZE));
+      return decodePlainBody(openEnvelope(decodeInput(bytes), fingerprint));
     },
   });
 }

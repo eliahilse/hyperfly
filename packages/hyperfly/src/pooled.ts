@@ -1,0 +1,73 @@
+import { envelopeHeader, openEnvelope } from "./envelope.js";
+import { HyperflyError } from "./errors.js";
+import type { IRNode } from "./ir.js";
+import { DEFAULT_LIMITS, type Limits } from "./limits.js";
+import { pooledDecoder } from "./pooled-reader.js";
+import { pooledEncoder, type PooledWriteOptions } from "./pooled-writer.js";
+
+export { DecodeError, EncodeError, FingerprintMismatchError, HyperflyError, type ErrorCode } from "./errors.js";
+export type { Limits } from "./limits.js";
+export type { PooledWriteOptions } from "./pooled-writer.js";
+
+/**
+ * What a reader or writer needs of a codec: a build step runs `compileIR(ir, { plan: "pooled" })`, which checks the
+ * schema, and keeps these two members of the result, for example as JSON. A codec itself fits as well.
+ */
+export interface PooledSchema {
+  /** The checked IR. Nothing of it is checked again here. */
+  readonly ir: object;
+  /** The fingerprint of the pooled artifact of that IR. */
+  readonly fingerprint: string;
+}
+
+/** Options of `pooledReader`. */
+export interface PooledReaderOptions {
+  /** Resource caps; omitted entries use the defaults of `DEFAULT_LIMITS` (plan-pooled-v1 §7). */
+  limits?: Partial<Limits>;
+}
+
+/** Options of `pooledWriter`. */
+export interface PooledWriterOptions extends PooledReaderOptions, PooledWriteOptions {}
+
+/** Writes envelopes of one schema. It keeps one buffer, as large as its largest message. */
+export interface PooledWriter<T = unknown> {
+  /** Encodes a value into a new envelope. */
+  write(value: T): Uint8Array;
+  /**
+   * Encodes a value, asks `alloc` for a target of exactly that many bytes and copies the envelope into it, once.
+   * `alloc` may grow a WebAssembly memory before it returns its view. Returns the number of bytes.
+   */
+  writeInto(value: T, alloc: (size: number) => Uint8Array): number;
+}
+
+function limitsOf(options: PooledReaderOptions): Limits {
+  const limits = { ...DEFAULT_LIMITS };
+  for (const [key, value] of Object.entries(options.limits ?? {})) {
+    if (value === undefined) continue;
+    if (!Object.hasOwn(limits, key) || !Number.isSafeInteger(value) || value < 0) {
+      throw new HyperflyError("options", `limits.${key}: unknown limit or not a non-negative safe integer`);
+    }
+    limits[key as keyof Limits] = value;
+  }
+  return limits;
+}
+
+/** Compiles a reader of envelopes: it checks the header and fingerprint, then decodes the complete body. */
+export function pooledReader<T = unknown>(schema: PooledSchema, options: PooledReaderOptions = {}): (bytes: Uint8Array) => T {
+  const decode = pooledDecoder(schema.ir as IRNode, limitsOf(options));
+  return (bytes) =>
+    // a plain view, so that bytes copied out of a Buffer are plain and independent too
+    decode(openEnvelope(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength), schema.fingerprint)) as T;
+}
+
+/** Compiles a writer of envelopes. */
+export function pooledWriter<T = unknown>(schema: PooledSchema, options: PooledWriterOptions = {}): PooledWriter<T> {
+  const encode = pooledEncoder(schema.ir as IRNode, limitsOf(options), options, envelopeHeader(schema.fingerprint));
+  return {
+    write: (value) => encode(value, (message) => message.slice()),
+    writeInto: (value, alloc) => encode(value, (message) => {
+      alloc(message.length).set(message);
+      return message.length;
+    }),
+  };
+}
