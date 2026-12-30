@@ -275,3 +275,186 @@ fn at_bound_schemas_fit_a_2_mib_stack_at_default_limits() {
         }
     }
 }
+
+#[test]
+fn pooled_nesting_and_unvalidated_serialization_are_stack_bounded() {
+    on_stack(2 << 20, || {
+        let ir = (0..100_000).fold(Node::Json, |ty, _| Node::Map(Box::new(ty)));
+        let mut text = String::new();
+        hyperfly_core::serialize_node(&ir, &mut text);
+        assert_eq!(text.matches("\"map\"").count(), 100_000);
+        let options = CompileOptions::new().with_plan(Plan::Pooled);
+        let error = Codec::compile(ir, options).unwrap_err();
+        assert_eq!(error.message(), "$: artifact nests deeper than 512");
+    });
+}
+
+#[test]
+fn pooled_graph_checks_follow_references_without_recursion() {
+    use hyperfly_core::Named;
+    on_stack(2 << 20, || {
+        let options = CompileOptions::new().with_plan(Plan::Pooled);
+        for leaf in [Node::Bool, Node::Struct(Vec::new()), Node::Ref("0".into())] {
+            let valid = matches!(leaf, Node::Bool);
+            let mut defs: Vec<_> = (0..10_000)
+                .map(|i| Named {
+                    name: i.to_string(),
+                    ty: single(Node::Ref((i + 1).to_string())),
+                })
+                .collect();
+            defs.push(Named {
+                name: "10000".into(),
+                ty: single(leaf),
+            });
+            let ir = Node::Defs {
+                defs,
+                root: Box::new(array(Node::Ref("0".into()))),
+            };
+            let result = Codec::compile(ir, options.clone());
+            if valid {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().code(), ErrorCode::Ir);
+            }
+        }
+    });
+}
+
+#[test]
+fn pooled_kinds_are_plan_specific_and_exclude_profiles() {
+    use hyperfly_core::{Named, Profile, ProfileColumn};
+    for kind in [
+        Node::Json,
+        Node::Map(Box::new(Node::Str)),
+        Node::Union {
+            tag: "kind".into(),
+            variants: vec![Named {
+                name: "x".into(),
+                ty: Node::Struct(vec![]),
+            }],
+        },
+        Node::OneOf(vec![Node::Bool, Node::Str]),
+        Node::Defs {
+            defs: vec![Named {
+                name: "x".into(),
+                ty: Node::Str,
+            }],
+            root: Box::new(Node::Ref("x".into())),
+        },
+        Node::Ref("x".into()),
+    ] {
+        for plan in [Plan::Row, Plan::Columnar] {
+            let error = Codec::compile(single(kind.clone()), CompileOptions::new().with_plan(plan))
+                .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::Ir);
+        }
+    }
+    let profile = Profile::new(1, vec![ProfileColumn::new(0).with_dict(vec!["x".into()])]);
+    let options = CompileOptions::new()
+        .with_plan(Plan::Pooled)
+        .with_profile(profile);
+    assert_eq!(
+        Codec::compile(array(single(Node::Str)), options)
+            .unwrap_err()
+            .code(),
+        ErrorCode::Ir
+    );
+}
+
+#[test]
+fn pooled_at_512_fits_a_2_mib_stack() {
+    use hyperfly_core::Named;
+    on_stack(2 << 20, || {
+        let options = CompileOptions::new().with_plan(Plan::Pooled);
+        let maps = |n| (0..n).fold(Node::Json, |ty, _| Node::Map(Box::new(ty)));
+        let choices = |n| (0..n).fold(Node::Bool, |ty, _| Node::OneOf(vec![Node::Bool, array(ty)]));
+        let unions = |n| {
+            (0..n).fold(Node::Str, |ty, _| Node::Union {
+                tag: "k".into(),
+                variants: vec![Named {
+                    name: "x".into(),
+                    ty: single(ty),
+                }],
+            })
+        };
+        let named = |n| Node::Defs {
+            defs: vec![Named {
+                name: "d".into(),
+                ty: maps(n),
+            }],
+            root: Box::new(Node::Ref("d".into())),
+        };
+        for ir in [maps(510), choices(170), unions(85), named(507)] {
+            let codec = Codec::compile(ir, options.clone()).unwrap();
+            assert_eq!(artifact_nesting(codec.artifact()), 512);
+            let copy = codec.clone();
+            drop(codec);
+            assert_eq!(copy.plan(), Plan::Pooled);
+        }
+        for ir in [maps(511), choices(171), unions(86), named(508)] {
+            let err = Codec::compile(ir, options.clone()).unwrap_err();
+            assert_eq!(err.message(), "$: artifact nests deeper than 512");
+        }
+        for ir in [maps(510), Node::Json] {
+            let codec = Codec::compile(ir, options.clone()).unwrap();
+            let value = nested_objects(64);
+            assert_eq!(codec.decode(&codec.encode(&value).unwrap()).unwrap(), value);
+            let past = nested_objects(65);
+            assert_eq!(codec.encode(&past).unwrap_err().code(), ErrorCode::Depth);
+            let mut limits = Limits::default();
+            limits.max_depth = 65;
+            let loose =
+                Codec::compile(codec.ir().clone(), options.clone().with_limits(limits)).unwrap();
+            let bytes = loose.encode(&past).unwrap();
+            assert_eq!(codec.decode(&bytes).unwrap_err().code(), ErrorCode::Depth);
+        }
+    });
+}
+
+#[test]
+fn pooled_transparent_nodes_do_not_consume_depth_or_stack_levels() {
+    use hyperfly_core::Named;
+    on_stack(2 << 20, || {
+        let ir = Node::Defs {
+            defs: vec![
+                Named {
+                    name: "choice".into(),
+                    ty: Node::OneOf(vec![Node::Bool, Node::Ref("tagged".into())]),
+                },
+                Named {
+                    name: "tagged".into(),
+                    ty: Node::Union {
+                        tag: "k".into(),
+                        variants: vec![Named {
+                            name: "x".into(),
+                            ty: Node::Ref("body".into()),
+                        }],
+                    },
+                },
+                Named {
+                    name: "body".into(),
+                    ty: single(Node::Ref("choice".into())),
+                },
+            ],
+            root: Box::new(Node::Ref("choice".into())),
+        };
+        let codec = Codec::compile(ir, CompileOptions::new().with_plan(Plan::Pooled)).unwrap();
+        let chain = |n| {
+            (0..n).fold(Value::Bool(true), |v, _| {
+                Value::Object(vec![("k".into(), Value::Str("x".into())), ("f".into(), v)])
+            })
+        };
+        let value = chain(64);
+        assert_eq!(codec.decode(&codec.encode(&value).unwrap()).unwrap(), value);
+        assert_eq!(
+            codec.encode(&chain(65)).unwrap_err().code(),
+            ErrorCode::Depth
+        );
+        let mut bytes = [1, 0].repeat(65);
+        bytes.extend_from_slice(&[0; 4]);
+        assert_eq!(
+            codec.decode_body(&bytes).unwrap_err().code(),
+            ErrorCode::Depth
+        );
+    });
+}

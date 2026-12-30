@@ -75,6 +75,7 @@ fn string_row(s: String) -> Value {
     Value::Array(vec![Value::Object(vec![("s".into(), Value::Str(s))])])
 }
 
+#[cfg(feature = "deflate")]
 #[test]
 fn packed_inflate_bounds_allocation_and_preserves_validation() {
     let _guard = ALLOCATION_TEST.lock().unwrap();
@@ -204,4 +205,110 @@ fn grammar_budget_fails_before_rendering() {
     let peak = PEAK.load(Ordering::SeqCst).saturating_sub(baseline);
     assert_eq!(result.unwrap_err().code(), ErrorCode::Limit);
     assert!(peak < 512 * 1024, "decode allocated {peak} bytes");
+}
+
+#[cfg(not(feature = "deflate"))]
+#[test]
+fn packing_requested_without_deflate() {
+    let _guard = ALLOCATION_TEST.lock().unwrap();
+    let ir = Node::Array {
+        element: Box::new(Node::Struct(vec![Field {
+            name: "s".into(),
+            ty: Node::Str,
+            optional: false,
+            nullable: false,
+        }])),
+        length: None,
+    };
+    let codec = Codec::compile(
+        ir,
+        CompileOptions::new()
+            .with_plan(Plan::Columnar)
+            .with_pack(true),
+    )
+    .unwrap();
+    let encoded = codec.encode_body(&string_row("x".repeat(4096))).unwrap();
+    assert_eq!(encoded[1], 0);
+    for (length, code) in [(1, ErrorCode::Unsupported), (1 << 26, ErrorCode::Limit)] {
+        assert_eq!(
+            codec
+                .decode_body(&packed_body(length, &[]))
+                .unwrap_err()
+                .code(),
+            code
+        );
+    }
+}
+
+#[test]
+fn pooled_input_is_checked_before_allocating_for_counts_or_text() {
+    let _guard = ALLOCATION_TEST.lock().unwrap();
+    let check = |ir, body: &[u8], budget, expected, ceiling| {
+        let mut limits = Limits::default();
+        limits.max_total_bytes = budget;
+        let codec = Codec::compile(
+            ir,
+            CompileOptions::new()
+                .with_limits(limits)
+                .with_plan(Plan::Pooled),
+        )
+        .unwrap();
+        let baseline = CURRENT.load(Ordering::SeqCst);
+        PEAK.store(baseline, Ordering::SeqCst);
+        let result = codec.decode_body(body);
+        let peak = PEAK.load(Ordering::SeqCst).saturating_sub(baseline);
+        assert_eq!(result.unwrap_err().code(), expected);
+        eprintln!("{expected}: {peak} bytes peak over baseline");
+        assert!(peak < ceiling, "decode allocated {peak} bytes");
+    };
+    let array = || Node::Array {
+        element: Box::new(Node::Str),
+        length: None,
+    };
+    let map = || Node::Map(Box::new(Node::Bool));
+    let mut count = Vec::new();
+    write_uleb(&mut count, 1 << 24);
+    count.extend_from_slice(&[0; 4]);
+    for ir in [array(), map()] {
+        check(ir, &count, 0, ErrorCode::Limit, 64 << 10);
+    }
+
+    // The text block cannot pay the one-byte floor for map entries.
+    let mut body = Vec::new();
+    let len = 1 << 20;
+    write_uleb(&mut body, len);
+    body.resize(body.len() + len, b'x');
+    body.extend_from_slice(&(len as u32).to_le_bytes());
+    check(map(), &body, 0, ErrorCode::Limit, 64 << 10);
+    check(Node::Str, &body, 0, ErrorCode::Limit, 64 << 10);
+    body[0] |= 1;
+    check(Node::Str, &body, 0, ErrorCode::Range, 64 << 10);
+
+    // One long introduction followed by many repeats. Only the first copy fits.
+    let mut repeats = Vec::new();
+    write_uleb(&mut repeats, 4096);
+    write_uleb(&mut repeats, 2 * len);
+    repeats.resize(repeats.len() + 4095, 1);
+    repeats.resize(repeats.len() + len, b'x');
+    repeats.extend_from_slice(&(len as u32).to_le_bytes());
+    check(
+        array(),
+        &repeats,
+        len as u64,
+        ErrorCode::Limit,
+        len + (256 << 10),
+    );
+
+    let mut duplicate = vec![2];
+    write_uleb(&mut duplicate, 2 * len);
+    duplicate.extend_from_slice(&[1, 1]); // First value then repeated key, no second value.
+    duplicate.resize(duplicate.len() + len, b'x');
+    duplicate.extend_from_slice(&(len as u32).to_le_bytes());
+    check(
+        map(),
+        &duplicate,
+        (2 * len) as u64,
+        ErrorCode::Duplicate,
+        len + (64 << 10),
+    );
 }
