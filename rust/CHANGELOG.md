@@ -1,5 +1,12 @@
 # @hyperfly/rust
 
+## 1.1.0-alpha.0
+
+### Minor Changes
+
+- 178eda9: Use `Plan::Pooled` to share repeated strings and encode recursive data, tagged unions, maps and JSON. Disable the default `deflate` feature to build without packed column support.
+- 3bdbe82: Derive `Typed` to read and write your own structs and enums with `TypedCodec`, using the serde attributes they already have. Needs the new `derive` feature; `serde_json` adds support for JSON values and numbers.
+
 ## 1.0.0
 
 ### Major Changes
