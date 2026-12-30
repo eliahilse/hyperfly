@@ -13,11 +13,17 @@ enum State {
     Value,
 }
 
-/// The strings of a body: their text, one after the other, and where each one stands in it.
-#[derive(Default)]
+/// How many strings are compared one by one before a table pays for itself.
+const FEW: usize = 8;
+
+/// The strings of a body: their text, one after the other, and where each one ends in it. A
+/// message with few strings needs one allocation here, for the text.
 struct Block {
     text: Vec<u8>,
-    strings: Vec<(usize, usize)>,
+    count: usize,
+    /// The ends of the first strings; all ends are in `ends` once there are more.
+    few: [usize; FEW],
+    ends: Vec<usize>,
     /// An open-addressed table of string numbers plus one, a power of two in size.
     slots: Vec<u32>,
 }
@@ -36,10 +42,11 @@ impl Block {
         hash as usize
     }
 
-    fn string(&self, number: usize) -> &[u8] {
-        self.strings
-            .get(number)
-            .and_then(|&(start, end)| self.text.get(start..end))
+    /// The text of the string `number` of those that end at `ends`.
+    fn string(&self, ends: &[usize], number: usize) -> &[u8] {
+        let start = number.checked_sub(1).and_then(|before| ends.get(before));
+        ends.get(number)
+            .and_then(|end| self.text.get(*start.unwrap_or(&0)..*end))
             .unwrap_or_default()
     }
 
@@ -49,7 +56,9 @@ impl Block {
         let mut at = Block::hash(text) & mask;
         loop {
             match self.slots.get(at) {
-                Some(&number) if number != 0 && self.string(number as usize - 1) != text => {
+                Some(&number)
+                    if number != 0 && self.string(&self.ends, number as usize - 1) != text =>
+                {
                     at = (at + 1) & mask;
                 }
                 _ => return at,
@@ -57,25 +66,35 @@ impl Block {
         }
     }
 
-    /// The number of `text` among the strings, or `None` after adding it to the table.
+    /// The number of `text` among the strings, or `None` after adding it to them.
     fn known(&mut self, text: &[u8]) -> Option<usize> {
-        let count = self.strings.len();
-        // A small message is done before a table would pay for itself.
-        if count < 8 {
-            return (0..count).find(|&number| self.string(number) == text);
-        }
-        if count * 2 >= self.slots.len() {
-            self.slots = vec![0; (self.slots.len() * 2).max(64)];
-            for number in 0..count {
-                let at = self.slot(self.string(number));
-                self.slots[at] = number as u32 + 1;
+        let count = self.count;
+        if count < FEW {
+            let known = (0..count).find(|&number| self.string(&self.few, number) == text);
+            if known.is_some() {
+                return known;
             }
+            self.few[count] = self.text.len() + text.len();
+        } else {
+            if count == FEW {
+                self.ends = self.few.to_vec();
+            }
+            if count * 2 >= self.slots.len() {
+                self.slots = vec![0; count * 4];
+                for number in 0..count {
+                    let at = self.slot(self.string(&self.ends, number));
+                    self.slots[at] = number as u32 + 1;
+                }
+            }
+            let at = self.slot(text);
+            if self.slots[at] != 0 {
+                return Some(self.slots[at] as usize - 1);
+            }
+            self.slots[at] = count as u32 + 1;
+            self.ends.push(self.text.len() + text.len());
         }
-        let at = self.slot(text);
-        if self.slots[at] != 0 {
-            return Some(self.slots[at] as usize - 1);
-        }
-        self.slots[at] = count as u32 + 1;
+        self.count += 1;
+        self.text.extend_from_slice(text);
         None
     }
 
@@ -84,9 +103,6 @@ impl Block {
         if let Some(number) = self.known(text.as_bytes()) {
             return number as u64 * 2 + 1;
         }
-        let start = self.text.len();
-        self.text.extend_from_slice(text.as_bytes());
-        self.strings.push((start, self.text.len()));
         // One unit per scalar value, two above U+FFFF, counted at the bytes that begin one.
         let units = text
             .bytes()
@@ -97,7 +113,7 @@ impl Block {
 }
 
 struct Writer<'l> {
-    out: Vec<u8>,
+    out: &'l mut Vec<u8>,
     block: Block,
     depth: u32,
     items: u64,
@@ -158,6 +174,7 @@ impl Writer<'_> {
     }
 
     /// Writes a node that stands inside another.
+    #[inline(always)]
     fn child(&mut self, value: Ref<'_>) -> Step {
         self.depth += 1;
         if self.depth > self.limits.max_depth {
@@ -191,6 +208,7 @@ impl Writer<'_> {
     }
 
     /// Writes the value of a field, if it has one.
+    #[inline(always)]
     fn field(&mut self, entry: u16, field: Ref<'_>) -> Result<State, ErrorCode> {
         match field {
             Ref::Absent => Ok(State::Absent),
@@ -210,6 +228,7 @@ impl Writer<'_> {
         }
     }
 
+    #[inline(always)]
     fn flag(&mut self, set: bool, bitmap: usize, bit: usize) {
         if let Some(byte) = self.out.get_mut(bitmap + (bit >> 3)) {
             *byte |= u8::from(set) << (bit & 7);
@@ -300,34 +319,30 @@ impl Writer<'_> {
 }
 
 /// Appends the body of `value` to `out`.
-pub(crate) fn write(
-    value: Ref<'_>,
-    limits: &Limits,
-    mut out: Vec<u8>,
-) -> Result<Vec<u8>, ErrorCode> {
+pub(crate) fn write(value: Ref<'_>, limits: &Limits, out: &mut Vec<u8>) -> Step {
     let header = out.len();
-    // Most answers of a program are small; one allocation holds them.
-    out.reserve(128);
     let mut writer = Writer {
         out,
-        block: Block::default(),
+        block: Block {
+            text: Vec::new(),
+            count: 0,
+            few: [0; FEW],
+            ends: Vec::new(),
+            slots: Vec::new(),
+        },
         depth: 0,
         items: limits.max_total_items,
         bytes: 0,
         limits,
     };
     writer.value(value)?;
-    let Writer {
-        mut out,
-        block,
-        bytes,
-        ..
-    } = writer;
-    let size = u32::try_from(block.text.len()).map_err(|_| ErrorCode::Limit)?;
-    out.extend_from_slice(&block.text);
-    out.extend_from_slice(&size.to_le_bytes());
-    if bytes > limits.byte_budget(out.len() - header) {
+    let size = u32::try_from(writer.block.text.len()).map_err(|_| ErrorCode::Limit)?;
+    writer.out.extend_from_slice(&writer.block.text);
+    writer.out.extend_from_slice(&size.to_le_bytes());
+    // `bytes > maxByteAmplification * (body length + 1)`, without a product that could overflow.
+    let body = (writer.out.len() - header) as u64;
+    if writer.bytes > 0 && (writer.bytes - 1) / (body + 1) >= limits.max_byte_amplification {
         return Err(ErrorCode::Limit);
     }
-    Ok(out)
+    Ok(())
 }
