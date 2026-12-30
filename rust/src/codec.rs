@@ -454,6 +454,7 @@ pub struct Codec {
     ir: Node,
     definitions: HashMap<String, usize>,
     encoder: fn(&Codec, &Value) -> Result<Vec<u8>>,
+    decoder: fn(&Codec, &[u8]) -> Result<Value>,
     plan: Plan,
     limits: Limits,
     pack: bool,
@@ -521,7 +522,13 @@ impl Codec {
                 return err(ErrorCode::Ir, "profiles apply to the columnar plan only");
             }
             let definitions = crate::ir::validate_pooled(&ir)?;
-            Ok(Self::new(ir, options, definitions, pooled::encode))
+            Ok(Self::new(
+                ir,
+                options,
+                definitions,
+                pooled::encode,
+                pooled::decode,
+            ))
         } else {
             Self::compile_table(ir, options)
         }
@@ -539,7 +546,13 @@ impl Codec {
             }
             validate_profile(&ir, p)?;
         }
-        let mut codec = Self::new(ir, options, HashMap::new(), Self::encode_table);
+        let mut codec = Self::new(
+            ir,
+            options,
+            HashMap::new(),
+            Self::encode_table,
+            Self::decode_table,
+        );
         if let Some(p) = &codec.profile {
             for column in &p.columns {
                 if let Some(dict) = &column.dict {
@@ -573,6 +586,7 @@ impl Codec {
         options: CompileOptions,
         definitions: HashMap<String, usize>,
         encoder: fn(&Codec, &Value) -> Result<Vec<u8>>,
+        decoder: fn(&Codec, &[u8]) -> Result<Value>,
     ) -> Codec {
         let CompileOptions {
             plan,
@@ -587,6 +601,7 @@ impl Codec {
             ir,
             definitions,
             encoder,
+            decoder,
             plan,
             limits,
             pack,
@@ -674,6 +689,10 @@ impl Codec {
     /// input, out-of-range values, or exceeded resource limits. No partial value
     /// is returned; the caller is responsible for selecting the matching codec.
     pub fn decode_body(&self, data: &[u8]) -> Result<Value> {
+        (self.decoder)(self, data)
+    }
+
+    fn decode_table(&self, data: &[u8]) -> Result<Value> {
         let mut r = Reader::new(data, &self.limits);
         let value = self.dec(&mut r, &self.ir, "$", 0, 0)?;
         r.expect_end()?;

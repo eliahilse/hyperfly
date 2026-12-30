@@ -282,10 +282,17 @@ pub struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     pub fn new(buf: &'a [u8], limits: &Limits) -> Self {
+        Self::with_budget(
+            buf,
+            Budget::new(limits.item_budget(buf.len()), limits.byte_budget(buf.len())),
+        )
+    }
+
+    pub fn with_budget(buf: &'a [u8], budget: Budget) -> Self {
         Reader {
             buf,
             pos: 0,
-            budget: Budget::new(limits.item_budget(buf.len()), limits.byte_budget(buf.len())),
+            budget,
         }
     }
 

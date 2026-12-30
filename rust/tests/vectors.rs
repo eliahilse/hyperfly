@@ -1248,3 +1248,25 @@ fn pooled_encode_vectors() {
         assert_eq!(error.code().as_str(), v["error"], "{}", v["name"]);
     }
 }
+
+#[test]
+fn pooled_decode_vectors() {
+    let file = load("pooled.json");
+    for v in file["valid"].as_array().unwrap() {
+        let name = &v["name"];
+        let codec = codec_with_limits(v, Plan::Pooled);
+        let body = from_hex(v["hex"].as_str().unwrap());
+        let value = codec
+            .decode_body(&body)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(deep_eq(&value, &value_of(&v["value"])), "{name}: {value:?}");
+        assert_eq!(codec.encode_body(&value).unwrap(), body, "{name}");
+    }
+    for v in file["invalidDecode"].as_array().unwrap() {
+        let codec = codec_with_limits(v, Plan::Pooled);
+        let error = codec
+            .decode_body(&from_hex(v["hex"].as_str().unwrap()))
+            .unwrap_err();
+        assert_eq!(error.code().as_str(), v["error"], "{}", v["name"]);
+    }
+}
