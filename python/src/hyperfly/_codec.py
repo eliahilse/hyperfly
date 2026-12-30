@@ -23,7 +23,7 @@ from ._ir import (
     has_payload,
     json_copy,
     normalize_integers,
-    serialize_artifact,
+    _serialize_artifact,
     snapshot_profile,
     validate_ir,
     _validate_profile,
@@ -2986,7 +2986,7 @@ class Codec(Generic[T]):
         pack: PackHooks | Literal[False] | None = None, profile: dict[str, Any] | None = None,
     ) -> None:
         """Check options and compile an isolated copy of the schema and profile."""
-        plan, checked_limits, pack = checked_options(plan, limits, pack)
+        plan, checked_limits, pack = checked_options(plan, limits, pack, pooled=True)
         try:
             self._initialize(ir, plan, checked_limits, pack, profile)
         except RecursionError:
@@ -2996,7 +2996,7 @@ class Codec(Generic[T]):
         self, ir: dict[str, Any], plan: str, limits: Limits, pack: Any,
         profile: dict[str, Any] | None,
     ) -> None:
-        validate_ir(ir)
+        validate_ir(ir, plan=plan)
         if profile is not None:
             if plan != "columnar":
                 raise HyperflyError("ir", "profiles apply to the columnar plan only")
@@ -3011,9 +3011,15 @@ class Codec(Generic[T]):
         if self._profile is not None:
             self._profile["version"] = int(self._profile["version"])
             normalize_integers(self._profile["shared"])
-        self._artifact = serialize_artifact(ir, plan, self._profile)
+        self._artifact = _serialize_artifact(ir, plan, self._profile)
         self._fp = fingerprint_of(self._artifact)
         self._limits = limits
+        if plan == "pooled":
+            from ._pooled import PooledPlan
+
+            self._pooled: PooledPlan | None = PooledPlan(ir, limits)
+            return
+        self._pooled = None
         if pack is False:
             deflate = inflate = None
         elif pack is None:
@@ -3035,7 +3041,7 @@ class Codec(Generic[T]):
 
     @property
     def plan(self) -> str:
-        """The compiled layout, row or columnar."""
+        """The compiled layout, row, columnar or pooled."""
         return self._plan
 
     @property
@@ -3052,11 +3058,13 @@ class Codec(Generic[T]):
         """Encode a value without an envelope.
 
         Raise EncodeError with ``type``, ``required``, ``range``, ``float``,
-        ``utf8``, ``depth``, or ``limit`` for invalid values or resource bounds.
+        ``utf8``, ``duplicate``, ``depth``, or ``limit`` for invalid values or resource bounds.
         """
-        out = bytearray()
-        budget = Budget(self._limits.max_total_items, self._limits.max_total_bytes)
         try:
+            if self._pooled is not None:
+                return self._pooled.encode(value)
+            out = bytearray()
+            budget = Budget(self._limits.max_total_items, self._limits.max_total_bytes)
             _encode_node(out, self._ir, value, "$", 0, self._ctx, budget)
         except RecursionError:
             raise EncodeError("depth", "$: nesting exceeds Python's recursion limit") from None
@@ -3073,11 +3081,13 @@ class Codec(Generic[T]):
 
         Raise DecodeError with ``truncated``, ``trailing``, ``varint``, ``bitmap``,
         ``marker``, ``range``, ``float``, ``utf8``, ``packed``, ``unsupported``,
-        ``depth``, or ``limit`` for malformed data, unavailable decoding features,
+        ``duplicate``, ``depth``, or ``limit`` for malformed data, unavailable decoding features,
         or resource bounds.
         """
-        r = Reader(bytes(data), self._limits)
         try:
+            if self._pooled is not None:
+                return cast(T, self._pooled.decode(bytes(data)))
+            r = Reader(bytes(data), self._limits)
             value = self._decode(r, "$")
             r.expect_end()
             for items, build in r.deferred:
@@ -3108,11 +3118,11 @@ class Codec(Generic[T]):
 _LIMIT_FIELDS = tuple(field.name for field in dataclasses.fields(Limits))
 
 
-def checked_options(plan: Any, limits: Any, pack: Any) -> tuple[str, Limits, Any]:
+def checked_options(plan: Any, limits: Any, pack: Any, *, pooled: bool = False) -> tuple[str, Limits, Any]:
     """Reads each compile option once and returns a checked copy; anything malformed
     raises code "options" before the IR is read."""
     try:
-        return _checked_options(plan, limits, pack)
+        return _checked_options(plan, limits, pack, pooled)
     except MemoryError:
         raise
     except Exception as error:
@@ -3121,7 +3131,7 @@ def checked_options(plan: Any, limits: Any, pack: Any) -> tuple[str, Limits, Any
         raise HyperflyError("options", "options: could not read compile options") from error
 
 
-def _checked_options(plan: Any, limits: Any, pack: Any) -> tuple[str, Limits, Any]:
+def _checked_options(plan: Any, limits: Any, pack: Any, pooled: bool) -> tuple[str, Limits, Any]:
     checked_limits = DEFAULT_LIMITS
     if limits is not None:
         if not isinstance(limits, Limits):
@@ -3134,7 +3144,8 @@ def _checked_options(plan: Any, limits: Any, pack: Any) -> tuple[str, Limits, An
                 raise HyperflyError("options", f"limits.{name}: must be a non-negative safe integer")
             values[name] = number
         checked_limits = Limits(**values)
-    if not isinstance(plan, str) or str.__str__(plan) not in ("row", "columnar"):
+    layouts = ("row", "columnar", "pooled") if pooled else ("row", "columnar")
+    if not isinstance(plan, str) or str.__str__(plan) not in layouts:
         raise HyperflyError("options", "plan: must be row or columnar")
     checked_plan = str.__str__(plan)
     checked_pack = pack

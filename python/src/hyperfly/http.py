@@ -561,6 +561,8 @@ def _model_json(cls: type[Any]) -> _ModelJSON:
 
 
 def _json_value(value: Any) -> Any:
+    if value is None or type(value) in (str, bool, int, float):
+        return value
     model_dump = getattr(value, "model_dump", None)
     if callable(model_dump):
         if hasattr(type(value), "__pydantic_core_schema__"):
@@ -785,6 +787,11 @@ def _array_children(node: dict[str, Any], items: list[Any]) -> Iterator[tuple[di
         yield node, items, index
 
 
+def _map_children(node: dict[str, Any], items: dict[str, Any]) -> Iterator[tuple[dict[str, Any], Any, str]]:
+    for name in items:
+        yield node, items, name
+
+
 def _struct_children(node: dict[str, Any], items: dict[str, Any]) -> Iterator[tuple[dict[str, Any], Any, str | int | None]]:
     for field in node["fields"]:
         name = field["name"]
@@ -798,8 +805,10 @@ def _convert_json(value: Any, registry: CodecRegistry) -> Any:
     if codec is None:
         return value
     root = {None: value}
+    pooled = codec._pooled
+    schema = pooled.root if pooled is not None else codec._ir
     stack: list[tuple[Iterator[tuple[dict[str, Any], Any, str | int | None]], _JsonPath | None]] = [
-        (iter(((codec._ir, root, None),)), None),
+        (iter(((schema, root, None),)), None),
     ]
     enums: dict[int, frozenset[str]] = {}
     while stack:
@@ -810,10 +819,36 @@ def _convert_json(value: Any, registry: CodecRegistry) -> Any:
             stack.pop()
             continue
         item = parent[key]
-        kind = node["kind"]
-        while kind == "nullable" and item is not None:
+        tag = None
+        if pooled is not None:
+            node = pooled.resolve(node)
+        if node["kind"] == "nullable":
+            if item is None:
+                continue
             node = node["inner"]
-            kind = node["kind"]
+            if pooled is not None:
+                node = pooled.resolve(node)
+        if pooled is not None and node["kind"] == "oneOf":
+            index = pooled.one_of(node, item, json=True)
+            if index is None:
+                raise DecodeError("json", f"{_json_path(path, key)}: no matching oneOf variant")
+            node = pooled.resolve(node["variants"][index])
+        if pooled is not None and node["kind"] == "union":
+            tag = node["tag"]
+            name = item.get(tag) if isinstance(item, dict) else None
+            if type(name) is not str or name not in pooled.choices[id(node)]:
+                raise DecodeError("json", f"{_json_path(path, key)}.{tag}: missing or unknown union tag")
+            node = pooled.resolve(node["variants"][pooled.choices[id(node)][name]]["type"])
+        kind = node["kind"]
+        if kind == "json":
+            if type(item) in (int, float):
+                kind = "float64"
+            elif isinstance(item, list):
+                kind = "array"
+            elif isinstance(item, dict):
+                kind = "map"
+            else:
+                continue
         if kind == "bool":
             if type(item) is not bool:
                 raise DecodeError("json", f"{_json_path(path, key)}: expected boolean")
@@ -868,11 +903,17 @@ def _convert_json(value: Any, registry: CodecRegistry) -> Any:
                 raise DecodeError("json", f"{_json_path(path, key)}: expected array")
             if "length" in node and len(item) != node["length"]:
                 raise DecodeError("json", f"{_json_path(path, key)}: array length does not match declared length")
-            stack.append((_array_children(node["element"], item), _JsonPath(path, key)))
+            stack.append((_array_children(node.get("element", node), item), _JsonPath(path, key)))
+        elif kind == "map":
+            if not isinstance(item, dict):
+                raise DecodeError("json", f"{_json_path(path, key)}: expected object")
+            stack.append((_map_children(node.get("value", node), item), _JsonPath(path, key)))
         elif kind == "struct":
             if not isinstance(item, dict):
                 raise DecodeError("json", f"{_json_path(path, key)}: expected object")
             converted: dict[str, Any] = {}
+            if tag is not None:
+                converted[tag] = item[tag]
             parent[key] = converted
             for field in reversed(node["fields"]):
                 name = field["name"]

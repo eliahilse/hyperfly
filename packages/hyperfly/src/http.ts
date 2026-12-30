@@ -1,9 +1,11 @@
+import { isPlanLayout } from "./canonical.js";
 import { checkedOptions, compileIR, HEADER_SIZE, MAGIC, WIRE_VERSION, type Codec, type PackHooks } from "./codec.js";
 import { DecodeError, EncodeError, FingerprintMismatchError, HyperflyError, isInstance, messageOf } from "./errors.js";
-import type { IRNode } from "./ir.js";
+import { valueClass, type IRNode } from "./ir.js";
 import { MAX_ARTIFACT_NESTING } from "./nesting.js";
+import { resolver } from "./pooled-schema.js";
 import type { Profile, SharedProfile } from "./profile.js";
-import type { Limits } from "./reader.js";
+import type { Limits } from "./limits.js";
 import type { CodecRegistry } from "./registry.js";
 import { byteLengthOf, isUint8Array } from "./typed-array.js";
 import { INT_MAX, INT_MIN } from "./varint.js";
@@ -197,11 +199,100 @@ function jsonScalarUnchanged(node: IRNode, value: unknown): boolean {
   }
 }
 
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** A number such as 1e999 parses to Infinity, which no JSON value and no codec can hold. */
+function checkFreeJson(value: unknown): void {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) jsonFailure("$", "expected finite float64");
+  } else if (typeof value === "object" && value !== null) {
+    const array = Array.isArray(value);
+    for (const [key, item] of Object.entries(value)) {
+      try {
+        checkFreeJson(item);
+      } catch (cause) {
+        jsonAt(cause, array ? `[${key}]` : `.${key}`);
+      }
+    }
+  }
+}
+
 function jsonDecoder(codec: Codec): JsonDecoder {
   const cached = jsonDecoders.get(codec);
   if (cached) return cached;
+  const resolve = resolver(codec.ir);
+  const compiled = new Map<IRNode, JsonDecoder>();
+  /** Compiles a node that may contain itself once; uses inside it call the finished decoder. */
+  function shared(node: IRNode, make: () => JsonDecoder): JsonDecoder {
+    let decode = compiled.get(node);
+    if (!decode) {
+      compiled.set(node, (value) => decode!(value));
+      decode = make();
+      compiled.set(node, decode);
+    }
+    return decode;
+  }
   function decoder(node: IRNode): JsonDecoder {
     switch (node.kind) {
+      case "defs":
+        return decoder(node.root);
+      case "ref": {
+        const target = resolve(node);
+        return target.kind === "union" ? decoder(target) : shared(target, () => decoder(target));
+      }
+      case "union":
+        return shared(node, () => {
+          // the tag is a field of the JSON object, so a variant is its struct with a constant in front
+          const variants = new Map(node.variants.map(({ name, type }) => {
+            const { fields } = resolve(type) as Extract<IRNode, { kind: "struct" }>;
+            return [name, decoder({ kind: "struct", fields: [{ name: node.tag, type: { kind: "literal", value: name } }, ...fields] })];
+          }));
+          return (value) => {
+            if (!isJsonObject(value)) return jsonFailure("$", "expected object");
+            if (!Object.hasOwn(value, node.tag)) return jsonFailure(`$.${node.tag}`, "missing required field");
+            const variant = variants.get(value[node.tag] as string);
+            return variant ? variant(value) : jsonFailure(`$.${node.tag}`, "names no variant");
+          };
+        });
+      case "oneOf": {
+        const variants = new Map(node.variants.map((variant) => {
+          const type = valueClass(resolve(variant));
+          return [type === "bytes" ? "string" : type as string, decoder(variant)];
+        }));
+        return (value) => {
+          const variant = variants.get(Array.isArray(value) ? "array" : value === null ? "null" : typeof value);
+          return variant ? variant(value) : jsonFailure("$", "no variant for this type of value");
+        };
+      }
+      case "map": {
+        const entry = decoder(node.value);
+        return (value) => {
+          if (!isJsonObject(value)) return jsonFailure("$", "expected object");
+          let output = value;
+          for (const key of Object.keys(value)) {
+            const item = value[key];
+            let converted: unknown;
+            try {
+              converted = entry(item);
+            } catch (cause) {
+              jsonAt(cause, `.${key}`);
+            }
+            if (!Object.is(item, converted)) {
+              // the copy owns every key, so this assignment reaches "__proto__" as an entry too
+              if (output === value) output = { ...value };
+              output[key] = converted;
+            }
+          }
+          return output;
+        };
+      }
+      case "json":
+        return (value) => {
+          checkFreeJson(value);
+          return value;
+        };
       case "bytes":
         return (value) => {
           if (typeof value !== "string") return jsonFailure("$", "expected a base64 string");
@@ -620,8 +711,8 @@ export function loadArtifact<T = unknown>(text: string, fingerprint: string, opt
   const root = artifactRecord(parsed, "$", ["wire", "plan", "ir"], ["profile"]);
   if (root.wire !== 1) throw new HyperflyError("ir", "$.wire: must be 1");
   const plan = artifactRecord(root.plan, "$.plan", ["layout", "version"]);
-  if (plan.layout !== "row" && plan.layout !== "columnar") {
-    throw new HyperflyError("ir", "$.plan.layout: must be row or columnar");
+  if (!isPlanLayout(plan.layout)) {
+    throw new HyperflyError("ir", "$.plan.layout: must be row, columnar or pooled");
   }
   if (typeof plan.version !== "number") throw new HyperflyError("ir", "$.plan.version: must be a number");
   let profile: Profile | undefined;

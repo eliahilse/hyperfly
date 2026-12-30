@@ -1,53 +1,139 @@
 use hyperfly_core::{
     fingerprint_of, serialize_artifact, Codec, CompileOptions, Derivation, ErrorCode, Field,
-    GrammarCase, GrammarNum, GrammarToken, Limits, Literal, Node, Plan, Profile, ProfileColumn,
-    Value,
+    GrammarCase, GrammarNum, GrammarToken, Limits, Literal, Named, Node, Plan, Profile,
+    ProfileColumn, Value,
 };
 use serde_json::Value as Json;
 
-fn node_of(json: &Json) -> Result<Node, String> {
-    fn required<'a>(json: &'a Json, key: &str) -> Result<&'a Json, String> {
-        json.get(key).ok_or_else(|| format!("missing IR key {key}"))
-    }
+fn required<'a>(json: &'a Json, key: &str) -> Result<&'a Json, String> {
+    json.get(key).ok_or_else(|| format!("missing IR key {key}"))
+}
 
-    fn string(json: &Json) -> Result<String, String> {
-        json.as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| "IR string required (lone surrogates are unrepresentable)".to_owned())
-    }
+fn string(json: &Json) -> Result<String, String> {
+    json.as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "IR string required (lone surrogates are unrepresentable)".to_owned())
+}
 
-    fn flag(field: &Json, name: &str) -> Result<bool, String> {
-        field.get(name).map_or(Ok(false), |value| {
-            value
-                .as_bool()
-                .ok_or_else(|| format!("{name} flag must be a boolean"))
+fn flag(field: &Json, name: &str) -> Result<bool, String> {
+    field.get(name).map_or(Ok(false), |value| {
+        value
+            .as_bool()
+            .ok_or_else(|| format!("{name} flag must be a boolean"))
+    })
+}
+
+fn known(json: &Json, allowed: &[&str]) -> Result<(), String> {
+    match json.as_object() {
+        Some(object) => match object.keys().find(|key| !allowed.contains(&key.as_str())) {
+            Some(key) => Err(format!("unknown IR key {key}")),
+            None => Ok(()),
+        },
+        None => Err("IR objects required".to_owned()),
+    }
+}
+
+fn list<'a>(json: &'a Json, key: &str) -> Result<&'a [Json], String> {
+    required(json, key)?
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| format!("{key} must be an array"))
+}
+
+fn named(json: &Json, key: &str) -> Result<Vec<Named>, String> {
+    list(json, key)?
+        .iter()
+        .map(|entry| {
+            known(entry, &["name", "type"])?;
+            Ok(Named {
+                name: string(required(entry, "name")?)?,
+                ty: node_of(required(entry, "type")?)?,
+            })
         })
-    }
+        .collect()
+}
 
-    fn known(json: &Json, allowed: &[&str]) -> Result<(), String> {
-        match json.as_object() {
-            Some(object) => match object.keys().find(|key| !allowed.contains(&key.as_str())) {
-                Some(key) => Err(format!("unknown IR key {key}")),
-                None => Ok(()),
-            },
-            None => Err("IR objects required".to_owned()),
+fn node_of(mut json: &Json) -> Result<Node, String> {
+    enum Wrapper {
+        Map,
+        Array(Option<u64>),
+        Nullable,
+    }
+    let mut wrappers = Vec::new();
+    loop {
+        match json["kind"].as_str() {
+            Some("array") => {
+                known(json, &["kind", "element", "length"])?;
+                let length = json
+                    .get("length")
+                    .map(|v| {
+                        natural(v)
+                            .ok_or_else(|| "array length must be a non-negative integer".to_owned())
+                    })
+                    .transpose()?;
+                wrappers.push(Wrapper::Array(length));
+                json = required(json, "element")?;
+            }
+            Some("map") => {
+                known(json, &["kind", "value"])?;
+                wrappers.push(Wrapper::Map);
+                json = required(json, "value")?;
+            }
+            Some("nullable") => {
+                known(json, &["kind", "inner"])?;
+                wrappers.push(Wrapper::Nullable);
+                json = required(json, "inner")?;
+            }
+            _ => break,
         }
     }
+    let mut ty = inner_node(json)?;
+    for wrapper in wrappers.into_iter().rev() {
+        ty = match wrapper {
+            Wrapper::Map => Node::Map(Box::new(ty)),
+            Wrapper::Array(length) => Node::Array {
+                element: Box::new(ty),
+                length,
+            },
+            Wrapper::Nullable => Node::Nullable(Box::new(ty)),
+        };
+    }
+    Ok(ty)
+}
 
+fn inner_node(json: &Json) -> Result<Node, String> {
     let kind = required(json, "kind")?
         .as_str()
         .ok_or_else(|| "IR kind must be a string".to_owned())?;
     let allowed: &[&str] = match kind {
+        "union" => &["kind", "tag", "variants"],
+        "oneOf" => &["kind", "variants"],
+        "ref" => &["kind", "name"],
+        "defs" => &["kind", "defs", "root"],
         "int" => &["kind", "min", "max"],
         "literal" => &["kind", "value"],
         "enum" => &["kind", "members"],
-        "nullable" => &["kind", "inner"],
-        "array" => &["kind", "element", "length"],
         "struct" => &["kind", "fields"],
         _ => &["kind"],
     };
     known(json, allowed)?;
     Ok(match kind {
+        "union" => Node::Union {
+            tag: string(required(json, "tag")?)?,
+            variants: named(json, "variants")?,
+        },
+        "oneOf" => Node::OneOf(
+            list(json, "variants")?
+                .iter()
+                .map(node_of)
+                .collect::<Result<_, _>>()?,
+        ),
+        "json" => Node::Json,
+        "defs" => Node::Defs {
+            defs: named(json, "defs")?,
+            root: Box::new(node_of(required(json, "root")?)?),
+        },
+        "ref" => Node::Ref(string(required(json, "name")?)?),
         "bool" => Node::Bool,
         "float64" => Node::Float64,
         "string" => Node::Str,
@@ -71,17 +157,6 @@ fn node_of(json: &Json) -> Result<Node, String> {
                 .map(string)
                 .collect::<Result<_, _>>()?,
         ),
-        "nullable" => Node::Nullable(Box::new(node_of(required(json, "inner")?)?)),
-        "array" => Node::Array {
-            element: Box::new(node_of(required(json, "element")?)?),
-            length: json
-                .get("length")
-                .map(|value| {
-                    natural(value)
-                        .ok_or_else(|| "array length must be a non-negative integer".to_owned())
-                })
-                .transpose()?,
-        },
         "struct" => Node::Struct(
             required(json, "fields")?
                 .as_array()
@@ -264,7 +339,12 @@ fn run_invalid_decode(file: &Json, plan: Plan) {
             .code()
             .as_str()
             .to_owned();
-        assert_eq!(errcode, v["error"].as_str().unwrap(), "{name}");
+        let expected = v["error"].as_str().unwrap();
+        if !cfg!(feature = "deflate") && expected == "packed" {
+            assert_eq!(errcode, "unsupported", "{name}");
+        } else {
+            assert_eq!(errcode, expected, "{name}");
+        }
     }
 }
 
@@ -301,11 +381,25 @@ fn columnar_vectors() {
     run_invalid_encode(&file, Plan::Columnar);
     for v in file["packedDecode"].as_array().unwrap() {
         let codec = compile(&v["ir"], Plan::Columnar);
+        if !cfg!(feature = "deflate") {
+            assert_unsupported(&codec, v);
+            continue;
+        }
         let decoded = codec
             .decode_body(&from_hex(v["hex"].as_str().unwrap()))
             .unwrap();
         assert!(deep_eq(&decoded, &value_of(&v["value"])), "{}", v["name"]);
     }
+}
+
+fn assert_unsupported(codec: &Codec, vector: &Json) {
+    let body = from_hex(vector["hex"].as_str().unwrap());
+    assert_eq!(
+        codec.decode_body(&body).unwrap_err().code(),
+        ErrorCode::Unsupported,
+        "{}",
+        vector["name"]
+    );
 }
 
 fn limits_codec(vector: &Json) -> Codec {
@@ -314,6 +408,10 @@ fn limits_codec(vector: &Json) -> Codec {
         "columnar" => Plan::Columnar,
         other => panic!("unknown plan {other}"),
     };
+    codec_with_limits(vector, plan)
+}
+
+fn codec_with_limits(vector: &Json, plan: Plan) -> Codec {
     let mut limits = Limits::default();
     if let Some(overrides) = vector.get("limits") {
         for (key, value) in overrides.as_object().unwrap() {
@@ -371,6 +469,14 @@ fn run_limit_vectors(file: &Json) {
         for vector in vectors.as_array().unwrap() {
             let name = vector["name"].as_str().unwrap();
             let codec = limits_codec(vector);
+            // Without inflate, the decoder stops before the blob length.
+            if !cfg!(feature = "deflate")
+                && (section == "packedDecode"
+                    || name == "packed-blob-length-over-max-byte-length-before-read")
+            {
+                assert_unsupported(&codec, vector);
+                continue;
+            }
             match section {
                 "valid" => {
                     let value = value_of(&vector["value"]);
@@ -517,6 +623,13 @@ fn packed_string_column_before_truncated_int_column() {
     assert_eq!(body[1], 0x02);
     body.extend_from_slice(&[0x00, 0x02, 0x04]);
     let value = value_of(&serde_json::json!([{"s": "hi", "n": 1}, {"s": "yo", "n": 2}]));
+    if !cfg!(feature = "deflate") {
+        assert_eq!(
+            codec.decode_body(&body).unwrap_err().code(),
+            ErrorCode::Unsupported
+        );
+        return;
+    }
     assert!(deep_eq(&codec.decode_body(&body).unwrap(), &value));
     *body.last_mut().unwrap() = 0x80;
     assert_eq!(
@@ -530,6 +643,15 @@ fn packed_string_column_validates_each_utf8_slice() {
     let file = load("columnar.json");
     let codec = compile(&file["packedDecode"][0]["ir"], Plan::Columnar);
     let valid = from_hex("0202000207010200fdffc3a9");
+    if !cfg!(feature = "deflate") {
+        for body in [valid, from_hex("0202010107010200fdffc3a9")] {
+            assert_eq!(
+                codec.decode_body(&body).unwrap_err().code(),
+                ErrorCode::Unsupported
+            );
+        }
+        return;
+    }
     let value = value_of(&serde_json::json!([{"s": ""}, {"s": "é"}]));
     assert!(deep_eq(&codec.decode_body(&valid).unwrap(), &value));
     let invalid = from_hex("0202010107010200fdffc3a9");
@@ -1071,4 +1193,80 @@ fn columnar_bytes_and_literal_leaves_round_trip() {
     assert!(deep_eq(&codec.decode_body(&body).unwrap(), &value));
     let truncated = codec.decode_body(&body[..body.len() - 1]).unwrap_err();
     assert_eq!(truncated.code().as_str(), "truncated");
+}
+
+#[test]
+fn pooled_ir_vectors() {
+    let file = load("pooled.json");
+    let options = CompileOptions::new().with_plan(Plan::Pooled);
+    for v in file["validIR"].as_array().unwrap() {
+        let name = &v["name"];
+        let codec = Codec::compile(node_of(&v["ir"]).unwrap(), options.clone())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(codec.artifact(), v["canonical"], "{name}");
+        assert_eq!(codec.fingerprint(), v["fingerprint"], "{name}");
+    }
+    for v in file["invalidIR"].as_array().unwrap() {
+        let result = node_of(&v["ir"])
+            .map_err(|_| ErrorCode::Ir)
+            .and_then(|ir| Codec::compile(ir, options.clone()).map_err(|e| e.code()));
+        assert_eq!(result.unwrap_err().as_str(), v["error"], "{}", v["name"]);
+    }
+}
+
+#[test]
+fn pooled_encode_vectors() {
+    let file = load("pooled.json");
+    for v in file["valid"].as_array().unwrap() {
+        let name = &v["name"];
+        let codec = codec_with_limits(v, Plan::Pooled);
+        assert_eq!(codec.fingerprint(), v["fingerprint"], "{name}");
+        let bytes = codec
+            .encode_body(&value_of(&v["value"]))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(to_hex(&bytes), v["hex"], "{name}");
+    }
+    for v in file["invalidEncode"].as_array().unwrap() {
+        let codec = codec_with_limits(v, Plan::Pooled);
+        // Rust strings cannot contain a lone surrogate, even as a map key.
+        let value = &v["value"];
+        if let Some(units) = value
+            .get("$utf16")
+            .or_else(|| value["$entries"][0][0].get("$utf16"))
+        {
+            let units: Vec<_> = units
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| u16::try_from(n.as_u64().unwrap()).unwrap())
+                .collect();
+            assert!(String::from_utf16(&units).is_err());
+            assert_eq!(v["error"], "utf8");
+            continue;
+        }
+        let error = codec.encode_body(&value_of(value)).unwrap_err();
+        assert_eq!(error.code().as_str(), v["error"], "{}", v["name"]);
+    }
+}
+
+#[test]
+fn pooled_decode_vectors() {
+    let file = load("pooled.json");
+    for v in file["valid"].as_array().unwrap() {
+        let name = &v["name"];
+        let codec = codec_with_limits(v, Plan::Pooled);
+        let body = from_hex(v["hex"].as_str().unwrap());
+        let value = codec
+            .decode_body(&body)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(deep_eq(&value, &value_of(&v["value"])), "{name}: {value:?}");
+        assert_eq!(codec.encode_body(&value).unwrap(), body, "{name}");
+    }
+    for v in file["invalidDecode"].as_array().unwrap() {
+        let codec = codec_with_limits(v, Plan::Pooled);
+        let error = codec
+            .decode_body(&from_hex(v["hex"].as_str().unwrap()))
+            .unwrap_err();
+        assert_eq!(error.code().as_str(), v["error"], "{}", v["name"]);
+    }
 }

@@ -6,7 +6,8 @@ repository through Changesets. Their versions do not have to match.
 
 ## Public API
 
-- TypeScript: the `hyperfly`, `hyperfly/zod` and `hyperfly/http` entry points,
+- TypeScript: the `hyperfly`, `hyperfly/pooled`, `hyperfly/zod` and
+  `hyperfly/http` entry points,
   including their exported types.
 - Python: the names in `hyperfly.__all__`, plus the non-underscore names in
   `hyperfly.registry`, `hyperfly.http` and `hyperfly.pydantic`.

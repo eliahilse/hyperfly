@@ -1,5 +1,6 @@
 use crate::wire::{err, ErrorCode, Result, INT_MAX, INT_MIN};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 
 /// A schema constant that occupies no body bytes.
 #[non_exhaustive]
@@ -30,7 +31,7 @@ pub enum Node {
     },
     /// A finite IEEE 754 binary64 number; encoding normalizes negative zero.
     Float64,
-    /// A length-prefixed UTF-8 string.
+    /// A UTF-8 string, length-prefixed or pooled according to the plan.
     Str,
     /// Length-prefixed raw bytes.
     Bytes,
@@ -49,6 +50,37 @@ pub enum Node {
     },
     /// An object whose fields are encoded in declared order.
     Struct(Vec<Field>),
+    /// One of several structs told apart by a string field; [`Plan::Pooled`] only.
+    Union {
+        /// The name of the field that tells the variants apart.
+        tag: String,
+        /// The variants, indexed in declared order; each type is a struct or a reference to one.
+        variants: Vec<Named>,
+    },
+    /// One of several types told apart by the host type of the value; [`Plan::Pooled`] only.
+    OneOf(Vec<Node>),
+    /// String keys with values of one type; [`Plan::Pooled`] only.
+    Map(Box<Node>),
+    /// Any JSON value; [`Plan::Pooled`] only.
+    Json,
+    /// Named definitions and the node that uses them, at the root of a schema; [`Plan::Pooled`] only.
+    Defs {
+        /// The definitions, in declared order.
+        defs: Vec<Named>,
+        /// The schema of the value.
+        root: Box<Node>,
+    },
+    /// The definition of this name; [`Plan::Pooled`] only.
+    Ref(String),
+}
+
+/// A named schema: a variant of a [`Node::Union`] or a definition of a [`Node::Defs`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Named {
+    /// Unique, nonempty name.
+    pub name: String,
+    /// The schema it names.
+    pub ty: Node,
 }
 
 /// A named struct field with independent absence and null permissions.
@@ -61,7 +93,7 @@ pub struct Field {
     /// Whether the field may be absent; false makes it required.
     pub optional: bool,
     /// Whether a present field may be null via the struct's null bitmap.
-    /// Cannot wrap a nullable node or a null literal.
+    /// Cannot wrap a type that admits null, including JSON or a reference to such a type.
     pub nullable: bool,
 }
 
@@ -183,6 +215,15 @@ fn validate_node<'a>(node: &'a Node, path: String, stack: &mut Vec<Pending<'a>>)
             ));
             Ok(())
         }
+        Node::Union { .. }
+        | Node::OneOf(_)
+        | Node::Map(_)
+        | Node::Json
+        | Node::Defs { .. }
+        | Node::Ref(_) => err(
+            ErrorCode::Ir,
+            format!("{path}: this kind needs the pooled plan"),
+        ),
     }
 }
 
@@ -225,6 +266,231 @@ fn validate_field<'a>(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Class {
+    Boolean,
+    Number,
+    String,
+    Bytes,
+    Array,
+    Object,
+}
+
+pub(crate) fn class(node: &Node) -> Option<Class> {
+    Some(match node {
+        Node::Bool | Node::Literal(Literal::Bool(_)) => Class::Boolean,
+        Node::Int { .. } | Node::Float64 | Node::Literal(Literal::Int(_)) => Class::Number,
+        Node::Str | Node::Enum(_) | Node::Literal(Literal::Str(_)) => Class::String,
+        Node::Bytes => Class::Bytes,
+        Node::Array { .. } => Class::Array,
+        Node::Struct(_) | Node::Union { .. } | Node::Map(_) => Class::Object,
+        _ => return None,
+    })
+}
+
+pub(crate) fn admits_null(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::Json | Node::Nullable(_) | Node::Literal(Literal::Null)
+    )
+}
+
+/// A fact becomes true once enough children prove it. Each edge fires at
+/// most once, even across cycles and long chains of named definitions.
+#[derive(Default)]
+struct Rule {
+    needed: usize,
+    parents: Vec<usize>,
+}
+
+fn propagate(rules: &mut [Rule]) {
+    let mut ready: Vec<_> = (0..rules.len()).filter(|&i| rules[i].needed == 0).collect();
+    while let Some(i) = ready.pop() {
+        for parent in std::mem::take(&mut rules[i].parents) {
+            let needed = &mut rules[parent].needed;
+            if *needed > 0 {
+                *needed -= 1;
+                if *needed == 0 {
+                    ready.push(parent);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Graph<'a> {
+    pending: Vec<(usize, &'a Node)>,
+    finite: Vec<Rule>,
+    payload: Vec<Rule>,
+}
+
+impl<'a> Graph<'a> {
+    fn add(&mut self, node: &'a Node) -> usize {
+        let i = self.finite.len();
+        self.finite.push(Rule::default());
+        self.payload.push(Rule::default());
+        self.pending.push((i, node));
+        i
+    }
+}
+
+pub(crate) fn validate_pooled<'a>(ir: &'a Node) -> Result<HashMap<String, usize>> {
+    let (defs, root): (&[Named], &Node) = match ir {
+        Node::Defs { defs, root } if !defs.is_empty() => (defs, root),
+        Node::Defs { .. } => return err(ErrorCode::Ir, "empty definitions"),
+        _ => (&[], ir),
+    };
+    let mut names = HashMap::new();
+    let mut graph = Graph::default();
+    for (i, def) in defs.iter().enumerate() {
+        if def.name.is_empty()
+            || names.insert(def.name.clone(), i).is_some()
+            || matches!(def.ty, Node::Ref(_))
+        {
+            return err(ErrorCode::Ir, "invalid definition name or alias");
+        }
+    }
+    // Reserve the first slots for definitions, visiting each on its first reference.
+    graph.finite.resize_with(defs.len(), Rule::default);
+    graph.payload.resize_with(defs.len(), Rule::default);
+    graph.add(root);
+    let mut reached = vec![false; defs.len()];
+    let mut elements = Vec::new();
+    while let Some((i, node)) = graph.pending.pop() {
+        let resolve = |node: &'a Node| -> Result<&'a Node> {
+            if let Node::Ref(name) = node {
+                let Some(&j) = names.get(name) else {
+                    return err(ErrorCode::Ir, "unknown definition");
+                };
+                Ok(&defs[j].ty)
+            } else {
+                Ok(node)
+            }
+        };
+        match node {
+            Node::Defs { .. } => return err(ErrorCode::Ir, "defs must be the root"),
+            Node::Ref(name) => {
+                let target = resolve(node)?;
+                let j = names[name];
+                if !reached[j] {
+                    graph.pending.push((j, target));
+                    reached[j] = true;
+                }
+                graph.finite[i].needed = 1;
+                graph.finite[j].parents.push(i);
+                graph.payload[i].needed = 1;
+                graph.payload[j].parents.push(i);
+            }
+            Node::Nullable(inner) => {
+                if admits_null(resolve(inner)?) {
+                    return err(ErrorCode::Ir, "nullable has two encodings for null");
+                }
+                graph.add(inner);
+            }
+            Node::Map(value) => {
+                graph.add(value);
+            }
+            Node::Array { element, length } => {
+                if length.is_some_and(|n| n > INT_MAX as u64) {
+                    return err(ErrorCode::Ir, "array length outside the v0 domain");
+                }
+                let j = graph.add(element);
+                elements.push(j);
+                // A positive array has payload because every element type must have it.
+                match length {
+                    Some(0) => graph.payload[i].needed = 1,
+                    Some(_) => {
+                        graph.finite[i].needed = 1;
+                        graph.finite[j].parents.push(i);
+                    }
+                    None => {}
+                }
+            }
+            Node::Struct(fields) => {
+                let mut seen = HashSet::new();
+                graph.payload[i].needed = 1;
+                for f in fields {
+                    if f.name.is_empty() || !portable_field_name(&f.name) || !seen.insert(&f.name) {
+                        return err(ErrorCode::Ir, "invalid field name");
+                    }
+                    if f.nullable && admits_null(resolve(&f.ty)?) {
+                        return err(ErrorCode::Ir, "field has two encodings for null");
+                    }
+                    let j = graph.add(&f.ty);
+                    if f.optional || f.nullable {
+                        graph.payload[i].needed = 0;
+                    } else {
+                        graph.finite[i].needed += 1;
+                        graph.finite[j].parents.push(i);
+                        graph.payload[j].parents.push(i);
+                    }
+                }
+            }
+            Node::Union { tag, variants } => {
+                if tag.is_empty() || !portable_field_name(tag) || variants.is_empty() {
+                    return err(ErrorCode::Ir, "invalid union tag or empty variants");
+                }
+                let mut seen = HashSet::new();
+                graph.finite[i].needed = 1;
+                for v in variants {
+                    let Node::Struct(fields) = resolve(&v.ty)? else {
+                        return err(ErrorCode::Ir, "union variant must be a struct");
+                    };
+                    if v.name.is_empty()
+                        || !seen.insert(&v.name)
+                        || fields.iter().any(|f| f.name == *tag)
+                    {
+                        return err(ErrorCode::Ir, "invalid union variant name or tag collision");
+                    }
+                    let j = graph.add(&v.ty);
+                    graph.finite[j].parents.push(i);
+                }
+            }
+            Node::OneOf(variants) => {
+                let mut seen = HashSet::new();
+                graph.finite[i].needed = 1;
+                for v in variants {
+                    let Some(kind) = class(resolve(v)?) else {
+                        return err(ErrorCode::Ir, "oneOf variant has no class");
+                    };
+                    if !seen.insert(kind) {
+                        return err(ErrorCode::Ir, "repeated oneOf class");
+                    }
+                    let j = graph.add(v);
+                    graph.finite[j].parents.push(i);
+                }
+                if seen.len() < 2 || (seen.contains(&Class::String) && seen.contains(&Class::Bytes))
+                {
+                    return err(ErrorCode::Ir, "invalid oneOf classes");
+                }
+            }
+            Node::Json => {}
+            leaf => {
+                validate(leaf, "$")?;
+                if matches!(leaf, Node::Literal(_)) {
+                    graph.payload[i].needed = 1;
+                }
+            }
+        }
+    }
+    if reached.contains(&false) {
+        return err(ErrorCode::Ir, "unreachable definition");
+    }
+    propagate(&mut graph.finite);
+    if graph.finite[..defs.len()]
+        .iter()
+        .any(|rule| rule.needed > 0)
+    {
+        return err(ErrorCode::Ir, "definition has no finite value");
+    }
+    propagate(&mut graph.payload);
+    if elements.iter().any(|&i| graph.payload[i].needed > 0) {
+        return err(ErrorCode::Ir, "array element has no payload");
+    }
+    Ok(names)
+}
+
 const MAX_ARTIFACT_NESTING: usize = 512;
 
 fn profile_nesting(profile: &Profile) -> usize {
@@ -258,7 +524,18 @@ pub fn check_artifact_nesting(ir: &Node, profile: Option<&Profile>) -> Result<()
         deepest = deepest.max(depth);
         match node {
             Node::Enum(_) => deepest = deepest.max(depth + 1),
-            Node::Nullable(inner) => stack.push((inner, depth + 1)),
+            Node::Nullable(inner) | Node::Map(inner) => stack.push((inner, depth + 1)),
+            Node::OneOf(variants) => {
+                deepest = deepest.max(depth + 1);
+                stack.extend(variants.iter().map(|v| (v, depth + 2)));
+            }
+            Node::Union { variants, .. } | Node::Defs { defs: variants, .. } => {
+                deepest = deepest.max(depth + 1);
+                stack.extend(variants.iter().map(|v| (&v.ty, depth + 3)));
+                if let Node::Defs { root, .. } = node {
+                    stack.push((root, depth + 1));
+                }
+            }
             Node::Array { element, .. } => stack.push((element, depth + 1)),
             Node::Struct(fields) => {
                 deepest = deepest.max(if fields.is_empty() {
@@ -288,6 +565,13 @@ pub fn dismantle(node: Node) {
             Node::Nullable(inner) => stack.push(*inner),
             Node::Array { element, .. } => stack.push(*element),
             Node::Struct(fields) => stack.extend(fields.into_iter().map(|f| f.ty)),
+            Node::Union { variants, .. } => stack.extend(variants.into_iter().map(|v| v.ty)),
+            Node::OneOf(variants) => stack.extend(variants),
+            Node::Map(value) => stack.push(*value),
+            Node::Defs { defs, root } => {
+                stack.extend(defs.into_iter().map(|d| d.ty));
+                stack.push(*root);
+            }
             _ => {}
         }
     }
@@ -306,78 +590,144 @@ fn esc(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// Appends canonical schema JSON to `out`, preserving declared field and member order.
-/// Does not validate `node` and recurses over it; use [`crate::Codec::compile`] first to
-/// validate a schema and bound its depth.
+enum Part<'a> {
+    Node(&'a Node),
+    Text(&'static str),
+    Name(&'a str),
+    Length(u64),
+}
+
+fn named_parts<'a>(list: &'a [Named], stack: &mut Vec<Part<'a>>) {
+    for (i, entry) in list.iter().enumerate().rev() {
+        stack.push(Part::Text("}"));
+        stack.push(Part::Node(&entry.ty));
+        stack.push(Part::Name(&entry.name));
+        if i > 0 {
+            stack.push(Part::Text(","));
+        }
+    }
+}
+
+/// Appends canonical schema JSON to `out` in declared order, without validation.
 pub fn serialize_node(node: &Node, out: &mut String) {
-    match node {
-        Node::Bool => out.push_str(r#"{"kind":"bool"}"#),
-        Node::Float64 => out.push_str(r#"{"kind":"float64"}"#),
-        Node::Str => out.push_str(r#"{"kind":"string"}"#),
-        Node::Bytes => out.push_str(r#"{"kind":"bytes"}"#),
-        Node::Int { min, max } => {
-            out.push_str(r#"{"kind":"int""#);
-            if let Some(lo) = min {
-                out.push_str(&format!(r#","min":{lo}"#));
+    use Part::{Name, Text};
+    let mut stack = vec![Part::Node(node)];
+    while let Some(part) = stack.pop() {
+        let node = match part {
+            Part::Node(node) => node,
+            Text(text) => {
+                out.push_str(text);
+                continue;
             }
-            if let Some(hi) = max {
-                out.push_str(&format!(r#","max":{hi}"#));
-            }
-            out.push('}');
-        }
-        Node::Literal(v) => {
-            out.push_str(r#"{"kind":"literal","value":"#);
-            match v {
-                Literal::Null => out.push_str("null"),
-                Literal::Bool(true) => out.push_str("true"),
-                Literal::Bool(false) => out.push_str("false"),
-                Literal::Int(n) => out.push_str(&n.to_string()),
-                Literal::Str(s) => esc(s, out),
-            }
-            out.push('}');
-        }
-        Node::Enum(members) => {
-            out.push_str(r#"{"kind":"enum","members":["#);
-            for (i, m) in members.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                esc(m, out);
-            }
-            out.push_str("]}");
-        }
-        Node::Nullable(inner) => {
-            out.push_str(r#"{"kind":"nullable","inner":"#);
-            serialize_node(inner, out);
-            out.push('}');
-        }
-        Node::Array { element, length } => {
-            out.push_str(r#"{"kind":"array","element":"#);
-            serialize_node(element, out);
-            if let Some(n) = length {
-                out.push_str(&format!(r#","length":{n}"#));
-            }
-            out.push('}');
-        }
-        Node::Struct(fields) => {
-            out.push_str(r#"{"kind":"struct","fields":["#);
-            for (i, f) in fields.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
+            Name(name) => {
                 out.push_str(r#"{"name":"#);
-                esc(&f.name, out);
+                esc(name, out);
                 out.push_str(r#","type":"#);
-                serialize_node(&f.ty, out);
-                if f.optional {
-                    out.push_str(r#","optional":true"#);
+                continue;
+            }
+            Part::Length(n) => {
+                out.push_str(&format!(r#","length":{n}"#));
+                continue;
+            }
+        };
+        match node {
+            Node::Bool => out.push_str(r#"{"kind":"bool"}"#),
+            Node::Float64 => out.push_str(r#"{"kind":"float64"}"#),
+            Node::Str => out.push_str(r#"{"kind":"string"}"#),
+            Node::Bytes => out.push_str(r#"{"kind":"bytes"}"#),
+            Node::Int { min, max } => {
+                out.push_str(r#"{"kind":"int""#);
+                if let Some(lo) = min {
+                    out.push_str(&format!(r#","min":{lo}"#));
                 }
-                if f.nullable {
-                    out.push_str(r#","nullable":true"#);
+                if let Some(hi) = max {
+                    out.push_str(&format!(r#","max":{hi}"#));
                 }
                 out.push('}');
             }
-            out.push_str("]}");
+            Node::Literal(v) => {
+                out.push_str(r#"{"kind":"literal","value":"#);
+                match v {
+                    Literal::Null => out.push_str("null"),
+                    Literal::Bool(true) => out.push_str("true"),
+                    Literal::Bool(false) => out.push_str("false"),
+                    Literal::Int(n) => out.push_str(&n.to_string()),
+                    Literal::Str(s) => esc(s, out),
+                }
+                out.push('}');
+            }
+            Node::Enum(members) => {
+                out.push_str(r#"{"kind":"enum","members":["#);
+                for (i, m) in members.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    esc(m, out);
+                }
+                out.push_str("]}");
+            }
+            Node::Nullable(inner) => {
+                out.push_str(r#"{"kind":"nullable","inner":"#);
+                stack.extend([Text("}"), Part::Node(inner)]);
+            }
+            Node::Array { element, length } => {
+                out.push_str(r#"{"kind":"array","element":"#);
+                stack.push(Text("}"));
+                if let Some(n) = length {
+                    stack.push(Part::Length(*n));
+                }
+                stack.push(Part::Node(element));
+            }
+            Node::Struct(fields) => {
+                out.push_str(r#"{"kind":"struct","fields":["#);
+                stack.push(Text("]}"));
+                for (i, f) in fields.iter().enumerate().rev() {
+                    stack.push(Text("}"));
+                    if f.nullable {
+                        stack.push(Text(r#","nullable":true"#));
+                    }
+                    if f.optional {
+                        stack.push(Text(r#","optional":true"#));
+                    }
+                    stack.push(Part::Node(&f.ty));
+                    stack.push(Name(&f.name));
+                    if i > 0 {
+                        stack.push(Text(","));
+                    }
+                }
+            }
+            Node::Union { tag, variants } => {
+                out.push_str(r#"{"kind":"union","tag":"#);
+                esc(tag, out);
+                out.push_str(r#","variants":["#);
+                stack.push(Text("]}"));
+                named_parts(variants, &mut stack);
+            }
+            Node::OneOf(variants) => {
+                out.push_str(r#"{"kind":"oneOf","variants":["#);
+                stack.push(Text("]}"));
+                for (i, v) in variants.iter().enumerate().rev() {
+                    stack.push(Part::Node(v));
+                    if i > 0 {
+                        stack.push(Text(","));
+                    }
+                }
+            }
+            Node::Map(value) => {
+                out.push_str(r#"{"kind":"map","value":"#);
+                stack.extend([Text("}"), Part::Node(value)]);
+            }
+            Node::Json => out.push_str(r#"{"kind":"json"}"#),
+            Node::Defs { defs, root } => {
+                out.push_str(r#"{"kind":"defs","defs":["#);
+                stack.extend([Text("}"), Part::Node(root), Text(r#"],"root":"#)]);
+                named_parts(defs, &mut stack);
+            }
+            Node::Ref(name) => {
+                out.push_str(r#"{"kind":"ref","name":"#);
+                esc(name, out);
+                out.push('}');
+            }
         }
     }
 }
@@ -390,6 +740,8 @@ pub enum Plan {
     Row,
     /// Columnar layout version 5 for eligible arrays of structs, with row fallback elsewhere.
     Columnar,
+    /// Pooled layout version 1: every distinct string once, and the node kinds that need it.
+    Pooled,
 }
 
 impl Plan {
@@ -397,6 +749,7 @@ impl Plan {
         match self {
             Plan::Row => "row",
             Plan::Columnar => "columnar",
+            Plan::Pooled => "pooled",
         }
     }
 
@@ -404,6 +757,7 @@ impl Plan {
         match self {
             Plan::Row => 1,
             Plan::Columnar => 5,
+            Plan::Pooled => 1,
         }
     }
 }
@@ -611,7 +965,7 @@ pub fn serialize_shared(profile: &Profile, out: &mut String) {
 }
 
 /// Returns canonical JSON for wire major 1, `plan`, `ir`, and optional shared profile content.
-/// Profile version is not serialized. Does not validate inputs and recurses over `ir`; use
+/// Profile version is not serialized. Does not validate inputs; use
 /// [`crate::Codec::compile`] first to validate them and bound the depth of `ir`.
 pub fn serialize_artifact(ir: &Node, plan: Plan, profile: Option<&Profile>) -> String {
     let mut out = String::new();

@@ -8,6 +8,9 @@ use crate::wire::*;
 use std::collections::HashMap;
 use std::fmt;
 
+#[path = "pooled.rs"]
+mod pooled;
+
 /// Envelope magic bytes, `0x68 0x66` (`hf`).
 pub const MAGIC: [u8; 2] = [0x68, 0x66];
 /// Envelope wire major version, 1.
@@ -395,7 +398,7 @@ pub struct CompileOptions {
     /// Bounds for encoding and decoding; default [`Limits::default`].
     pub limits: Limits,
     /// Enables DEFLATE string-column candidates and acceptance of packed input,
-    /// independently of profile modes; default true. False rejects packed input with
+    /// when built with the default `deflate` feature. Defaults to true. False rejects packed input with
     /// [`ErrorCode::Unsupported`]. Packing does not change the fingerprint.
     pub pack: bool,
     /// Decode-critical profile; default `None`. Profiles apply only to
@@ -421,18 +424,21 @@ impl CompileOptions {
     }
 
     /// Sets the body layout.
+    #[inline(always)]
     pub fn with_plan(mut self, plan: Plan) -> Self {
         self.plan = plan;
         self
     }
 
     /// Sets the encoding and decoding bounds.
+    #[inline(always)]
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
     }
 
     /// Enables or disables packed string columns.
+    #[inline(always)]
     pub fn with_pack(mut self, pack: bool) -> Self {
         self.pack = pack;
         self
@@ -449,6 +455,9 @@ impl CompileOptions {
 #[derive(Clone)]
 pub struct Codec {
     ir: Node,
+    definitions: HashMap<String, usize>,
+    encoder: fn(&Codec, &Value) -> Result<Vec<u8>>,
+    decoder: fn(&Codec, &[u8]) -> Result<Value>,
     plan: Plan,
     limits: Limits,
     pack: bool,
@@ -477,7 +486,7 @@ impl Codec {
     /// Compiles `ir` with the plan, limits, packing, and profile in `options`.
     ///
     /// Returns [`ErrorCode::Ir`] for an invalid schema, layout, profile, or a
-    /// profile supplied with [`Plan::Row`], and for a schema or profile whose
+    /// profile outside [`Plan::Columnar`], and for a schema or profile whose
     /// canonical artifact would nest JSON containers deeper than 512.
     ///
     /// ```
@@ -503,38 +512,64 @@ impl Codec {
     /// assert_eq!(codec.decode(&bytes)?, value);
     /// # Ok::<(), hyperfly_core::Error>(())
     /// ```
+    #[inline(always)]
     pub fn compile(ir: Node, options: CompileOptions) -> Result<Codec> {
-        let CompileOptions {
-            plan,
-            limits,
-            pack,
-            profile,
-        } = options;
-        if let Err(e) = check_artifact_nesting(&ir, profile.as_ref()) {
+        // Keep this dispatch in the caller so a constant pooled plan can
+        // discard all row and columnar body functions without LTO.
+        if options.plan == Plan::Pooled {
+            Self::compile_pooled(ir, options)
+        } else {
+            Self::compile_table(ir, options)
+        }
+    }
+
+    fn bounded(ir: Node, profile: Option<&Profile>) -> Result<Node> {
+        if let Err(e) = check_artifact_nesting(&ir, profile) {
             dismantle(ir);
             return Err(e);
         }
+        Ok(ir)
+    }
+
+    fn compile_pooled(ir: Node, options: CompileOptions) -> Result<Codec> {
+        let ir = Self::bounded(ir, options.profile.as_ref())?;
+        if options.profile.is_some() {
+            return err(ErrorCode::Ir, "profiles apply to the columnar plan only");
+        }
+        let definitions = crate::ir::validate_pooled(&ir)?;
+        Ok(Self::new(
+            ir,
+            options,
+            definitions,
+            pooled::encode,
+            pooled::decode,
+        ))
+    }
+
+    fn compile_table(ir: Node, options: CompileOptions) -> Result<Codec> {
+        let ir = Self::bounded(ir, options.profile.as_ref())?;
+        let plan = options.plan;
         validate(&ir, "$")?;
         if plan == Plan::Columnar {
             validate_columnar_layout(&ir)?;
         }
-        if let Some(p) = &profile {
+        if let Some(p) = &options.profile {
             if plan != Plan::Columnar {
                 return err(ErrorCode::Ir, "profiles apply to the columnar plan only");
             }
             validate_profile(&ir, p)?;
         }
-        let artifact = serialize_artifact(&ir, plan, profile.as_ref());
-        let fp = fingerprint_of(&artifact);
-        let fingerprint = fp.iter().map(|b| format!("{b:02x}")).collect();
-        let mut dicts = HashMap::new();
-        let mut codes = HashMap::new();
-        let mut grammars = HashMap::new();
-        let mut derivations = HashMap::new();
-        if let Some(p) = &profile {
+        let mut codec = Self::new(
+            ir,
+            options,
+            HashMap::new(),
+            Self::encode_table,
+            Self::decode_table,
+        );
+        if let Some(p) = &codec.profile {
             for column in &p.columns {
                 if let Some(dict) = &column.dict {
-                    dicts.insert(column.leaf, dict.clone());
+                    codec.dicts.insert(column.leaf, dict.clone());
                     let mut lookup = HashMap::with_capacity(dict.len());
                     for (index, entry) in dict.iter().enumerate() {
                         let code = u64::try_from(index)
@@ -546,30 +581,52 @@ impl Codec {
                                 )))?;
                         lookup.insert(entry.clone(), code);
                     }
-                    codes.insert(column.leaf, lookup);
+                    codec.codes.insert(column.leaf, lookup);
                 }
                 if let Some(grammar) = &column.grammar {
-                    grammars.insert(column.leaf, grammar.clone());
+                    codec.grammars.insert(column.leaf, grammar.clone());
                 }
                 if let Some(derived) = &column.derived {
-                    derivations.insert(column.leaf, derived.clone());
+                    codec.derivations.insert(column.leaf, derived.clone());
                 }
             }
         }
-        Ok(Codec {
-            ir,
+        Ok(codec)
+    }
+
+    fn new(
+        ir: Node,
+        options: CompileOptions,
+        definitions: HashMap<String, usize>,
+        encoder: fn(&Codec, &Value) -> Result<Vec<u8>>,
+        decoder: fn(&Codec, &[u8]) -> Result<Value>,
+    ) -> Codec {
+        let CompileOptions {
             plan,
             limits,
             pack,
             profile,
-            dicts,
-            codes,
-            grammars,
-            derivations,
+        } = options;
+        let artifact = serialize_artifact(&ir, plan, profile.as_ref());
+        let fp = fingerprint_of(&artifact);
+        let fingerprint = fp.iter().map(|b| format!("{b:02x}")).collect();
+        Codec {
+            ir,
+            definitions,
+            encoder,
+            decoder,
+            plan,
+            limits,
+            pack,
+            profile,
+            dicts: HashMap::new(),
+            codes: HashMap::new(),
+            grammars: HashMap::new(),
+            derivations: HashMap::new(),
             artifact,
             fp,
             fingerprint,
-        })
+        }
     }
 
     /// Returns the locally derived canonical artifact JSON.
@@ -623,6 +680,10 @@ impl Codec {
     /// Returns a typed error for schema mismatches, missing required fields,
     /// out-of-range integers, non-finite floats, or exceeded resource limits.
     pub fn encode_body(&self, value: &Value) -> Result<Vec<u8>> {
+        (self.encoder)(self, value)
+    }
+
+    fn encode_table(&self, value: &Value) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         let mut budget = Budget::new(self.limits.max_total_items, self.limits.max_total_bytes);
         self.enc(&mut out, &self.ir, value, "$", 0, 0, &mut budget)?;
@@ -641,6 +702,10 @@ impl Codec {
     /// input, out-of-range values, or exceeded resource limits. No partial value
     /// is returned; the caller is responsible for selecting the matching codec.
     pub fn decode_body(&self, data: &[u8]) -> Result<Value> {
+        (self.decoder)(self, data)
+    }
+
+    fn decode_table(&self, data: &[u8]) -> Result<Value> {
         let mut r = Reader::new(data, &self.limits);
         let value = self.dec(&mut r, &self.ir, "$", 0, 0)?;
         r.expect_end()?;
@@ -705,6 +770,15 @@ impl Codec {
             );
         }
         match node {
+            Node::Union { .. }
+            | Node::OneOf(_)
+            | Node::Map(_)
+            | Node::Json
+            | Node::Defs { .. }
+            | Node::Ref(_) => err(
+                ErrorCode::Ir,
+                format!("{path}: this kind needs the pooled plan"),
+            ),
             Node::Bool => match value {
                 Value::Bool(b) => {
                     out.push(*b as u8);
@@ -1195,6 +1269,15 @@ impl Codec {
             );
         }
         match node {
+            Node::Union { .. }
+            | Node::OneOf(_)
+            | Node::Map(_)
+            | Node::Json
+            | Node::Defs { .. }
+            | Node::Ref(_) => err(
+                ErrorCode::Ir,
+                format!("{path}: this kind needs the pooled plan"),
+            ),
             Node::Bool => {
                 let b = r.u8()?;
                 if b > 1 {
@@ -2638,7 +2721,7 @@ fn enc_string_column(
     path: &str,
     limits: &Limits,
     budget: &mut Budget,
-    pack: bool,
+    _pack: bool,
     codes_index: Option<&HashMap<String, u64>>,
     grammar: Option<&[GrammarToken]>,
     derivation: Option<&Derivation>,
@@ -2686,7 +2769,8 @@ fn enc_string_column(
         candidates.push((0x01, payload));
     }
 
-    if pack {
+    #[cfg(feature = "deflate")]
+    if _pack {
         let total = values.iter().try_fold(0u64, |sum, value| {
             let len = u64::try_from(value.len()).map_err(|_| {
                 Error::new(
@@ -2806,6 +2890,7 @@ fn enc_string_column(
 
 /// Inflate a raw-DEFLATE blob, requiring it to consume the entire input and produce
 /// exactly `expected` bytes — rejects truncation, over-long output, and trailing bytes.
+#[cfg(feature = "deflate")]
 fn inflate_exact(blob: &[u8], expected: usize) -> std::result::Result<Vec<u8>, ()> {
     use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
     use miniz_oxide::inflate::TINFLStatus;
@@ -2927,7 +3012,7 @@ fn dec_string_column(
     ordinal_base: usize,
     path: &str,
     limits: &Limits,
-    pack: bool,
+    _pack: bool,
     dict: Option<&[String]>,
     grammar: Option<&[GrammarToken]>,
     derivation: Option<&Derivation>,
@@ -3200,12 +3285,24 @@ fn dec_string_column(
         })?);
     }
     r.charge_bytes(total, path)?;
-    if !pack {
-        return err(
-            ErrorCode::Unsupported,
-            format!("{path}: packed string column requires an inflate hook"),
-        );
+    #[cfg(feature = "deflate")]
+    if _pack {
+        return decode_packed(r, limits, path, total, lengths);
     }
+    err(
+        ErrorCode::Unsupported,
+        format!("{path}: packed string column requires an inflate hook"),
+    )
+}
+
+#[cfg(feature = "deflate")]
+fn decode_packed(
+    r: &mut Reader,
+    limits: &Limits,
+    path: &str,
+    total: u64,
+    mut lengths: Vec<usize>,
+) -> Result<StrColumn> {
     let blob_len = read_uleb(r)?;
     if blob_len > limits.max_byte_length {
         return err(

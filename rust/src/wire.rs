@@ -40,6 +40,8 @@ pub enum ErrorCode {
     Packed,
     /// `unsupported`: packed input is disabled or a column requires a missing profile entry.
     Unsupported,
+    /// `duplicate`: a map or JSON object repeats a key.
+    Duplicate,
 }
 
 impl ErrorCode {
@@ -65,6 +67,7 @@ impl ErrorCode {
             ErrorCode::Ir => "ir",
             ErrorCode::Packed => "packed",
             ErrorCode::Unsupported => "unsupported",
+            ErrorCode::Duplicate => "duplicate",
         }
     }
 }
@@ -90,6 +93,15 @@ impl Error {
             message: message.into(),
             mismatch: None,
         }
+    }
+
+    /// The error as seen from the enclosing value: `segment` leads from there to where it happened.
+    pub(crate) fn within(mut self, segment: &str) -> Error {
+        self.message = match self.message.strip_prefix('$') {
+            Some(rest) => format!("${segment}{rest}"),
+            None => format!("${segment}: {}", self.message),
+        };
+        self
     }
 
     pub(crate) fn fingerprint(expected: &str, actual: String) -> Error {
@@ -179,13 +191,13 @@ const MAX_ULEB_BYTES: usize = 8;
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Limits {
-    /// Maximum nesting depth from root depth zero; default 64. Structs, arrays, and nullable nodes count.
+    /// Maximum nesting depth from root depth zero; default 64. Structs, arrays, nullable nodes, maps and JSON containers count.
     /// Compiling any schema within the 512 artifact-nesting bound, and encoding or decoding at
     /// default limits, fit a 2 MiB thread stack in debug and release builds. Encoding and
-    /// decoding recurse once per level, so a value far above the default needs proportionally
-    /// more stack, roughly 9 KiB per level in a debug build.
+    /// decoding need proportionally more stack above the default. Pooled references and
+    /// variant selection do not add stack levels.
     pub max_depth: u32,
-    /// Maximum number of elements per array; default `2^24`.
+    /// Maximum number of elements per array, map or JSON container; default `2^24`.
     pub max_items: u64,
     /// Maximum bytes per string or byte value, and per packed blob and inflated column; default `2^28`.
     pub max_byte_length: u64,
@@ -193,14 +205,16 @@ pub struct Limits {
     /// default 32. On decode it bounds columnar arrays and row arrays of zero-bit elements;
     /// other row arrays are held to the stricter one-bit floor, `count <= remaining_bytes * 8`.
     /// Encoding applies it to every array, with the array's own bytes after its count in place
-    /// of remaining bytes.
+    /// of remaining bytes. Pooled uses a one-byte floor and ignores this multiplier.
     pub max_amplification: u64,
     /// Maximum sum of the element counts of every array in one body; default `2^24`. The
     /// effective item budget is `min(max_total_items, max_amplification * (body_length + 1))`,
     /// charged as each array's count is read and checked against the final body on encode.
+    /// Pooled uses this limit directly, including map and JSON container counts.
     pub max_total_items: u64,
     /// Maximum decoded bytes of every string and bytes value in one body, including
-    /// reconstructed values; default `2^26`. The effective byte budget is
+    /// reconstructed values; default `2^26`. Pooled charges keys and repeats but exempts
+    /// literals, enum members and tags. The effective byte budget is
     /// `min(max_total_bytes, max_byte_amplification * (body_length + 1))`.
     pub max_total_bytes: u64,
     /// Body length multiplier bounding decoded bytes of every string and bytes value,
@@ -279,10 +293,17 @@ pub struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     pub fn new(buf: &'a [u8], limits: &Limits) -> Self {
+        Self::with_budget(
+            buf,
+            Budget::new(limits.item_budget(buf.len()), limits.byte_budget(buf.len())),
+        )
+    }
+
+    pub fn with_budget(buf: &'a [u8], budget: Budget) -> Self {
         Reader {
             buf,
             pos: 0,
-            budget: Budget::new(limits.item_budget(buf.len()), limits.byte_budget(buf.len())),
+            budget,
         }
     }
 

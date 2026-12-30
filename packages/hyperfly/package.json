@@ -26,6 +26,10 @@
       "types": "./dist/http.d.ts",
       "import": "./dist/http.js"
     },
+    "./pooled": {
+      "types": "./dist/pooled.d.ts",
+      "import": "./dist/pooled.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [

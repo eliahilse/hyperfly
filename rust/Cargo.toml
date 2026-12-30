@@ -16,9 +16,13 @@ include = ["src/**/*.rs", "Cargo.toml", "README.md", "LICENSE", "NOTICE"]
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]
 
+[features]
+default = ["deflate"]
+deflate = ["dep:miniz_oxide"]
+
 [dependencies]
 sha2 = "0.10"
-miniz_oxide = "0.8"
+miniz_oxide = { version = "0.8", optional = true }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }

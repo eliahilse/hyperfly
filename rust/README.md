@@ -3,9 +3,9 @@
 Rust codec for the [hyperfly](https://hyperfly.dev) wire format.
 
 The crate compiles a canonical IR into a `Codec` that encodes and decodes
-hyperfly bodies, row or columnar, with or without a trained profile. It is
-verified against the same golden vectors as the TypeScript and Python
-implementations, so all three agree byte-for-byte.
+row, columnar or pooled bodies. Columnar codecs can use a trained profile.
+The Rust, TypeScript and Python implementations share golden vectors to
+verify byte-for-byte agreement.
 
 For 1.0 the crate is codec-only. HTTP negotiation, schema adapters and profile
 training live in the TypeScript and Python packages; a Rust peer builds the IR
@@ -39,6 +39,44 @@ fn main() -> Result<(), hyperfly_core::Error> {
 ```
 
 `codec.fingerprint()` is the hex fingerprint peers negotiate on.
+
+## Pooled plan
+
+`Plan::Pooled` writes each distinct string once per body, including map keys.
+It supports `Node::Union` for structs with a string tag, `Node::OneOf` for
+alternatives distinguished by value type, `Node::Map`, `Node::Json` and
+recursive schemas with `Node::Defs` and `Node::Ref`. A pooled schema cannot
+use a profile. Its array elements must have a payload, so an array of literals
+is invalid.
+
+```rust
+use hyperfly_core::{Codec, CompileOptions, Node, Plan, Value};
+
+let codec = Codec::compile(
+    Node::Map(Box::new(Node::Json)),
+    CompileOptions::new().with_plan(Plan::Pooled),
+)?;
+let page = Value::Object(vec![
+    ("title".into(), Value::Str("Notes".into())),
+    ("labels".into(), Value::Array(vec![Value::Str("Notes".into())])),
+]);
+assert_eq!(codec.decode(&codec.encode(&page)?)?, page);
+# Ok::<(), hyperfly_core::Error>(())
+```
+
+Maps and JSON objects use `Value::Object` in entry order. Repeated keys
+return `ErrorCode::Duplicate`. Under `Node::Json`, safe integer values decode
+as `Value::Int`, even when encoded from `Value::Float`. Other finite floats
+decode as `Value::Float`. The string pool borrows the body during decoding.
+The returned `Value` owns its strings, including repeated text and schema
+constants.
+
+For a small WebAssembly build, select `Plan::Pooled` directly at the call
+to `Codec::compile` so the optimizer can discard columnar code. Use
+`hyperfly-core = { version = "1", default-features = false }` to omit the
+default `deflate` feature. Such builds never pack string columns and return
+`ErrorCode::Unsupported` for packed input after checking declared lengths
+and the byte budget, even with `with_pack(true)`.
 
 ## Columnar plan and profiles
 
@@ -117,15 +155,22 @@ fn main() -> Result<(), hyperfly_core::Error> {
 - `max_amplification` and `max_byte_amplification` scale item and byte budgets
   with the body length, so a short body cannot declare a large result.
 
+Under the pooled plan, maps and JSON containers count toward depth and
+item limits. Each count must fit in the remaining value bytes, one byte per
+entry. The item budget is `max_total_items` and `max_amplification` has no
+effect. Each occurrence of pooled text, including keys and repeats, counts
+toward the byte budget. Literals, enum members and tags are exempt.
+
 Schemas have their own bound, independent of `max_depth`: `Codec::compile`
 returns `ErrorCode::Ir` for a schema or profile whose canonical artifact would
 nest JSON containers deeper than 512.
 
 Compiling any schema within that bound, and encoding or decoding at default
 limits, fit a 2 MiB thread stack in debug and release builds. Encoding and
-decoding recurse once per nesting level, so raising `max_depth` far above the
-default needs proportionally more stack, roughly 9 KiB per level in a debug
-build.
+decoding need proportionally more stack when raising `max_depth` far
+above the default. Row and columnar code use roughly 9 KiB per level in a
+debug build. Pooled traversal handles definitions, references and variant
+selection in a loop, so only depth-counting nodes add recursion.
 
 ## Errors
 
@@ -162,7 +207,7 @@ and the public API are stable; the minimum supported Rust version is covered by
 its own policy below. Enums and option structs marked
 `#[non_exhaustive]` may gain variants or fields in minor releases, so match
 them with a wildcard arm and build options from `Default` or `new()`. The crate
-has no `unsafe` code and no cargo features.
+has no `unsafe` code.
 
 ## Minimum supported Rust version
 
@@ -174,6 +219,7 @@ never in a patch release.
 
 The normative documents are
 [wire v0](https://github.com/eliahilse/hyperfly/blob/main/spec/wire-v0.md),
+[plan pooled v1](https://github.com/eliahilse/hyperfly/blob/main/spec/plan-pooled-v1.md),
 [plan columnar v5](https://github.com/eliahilse/hyperfly/blob/main/spec/plan-columnar-v5.md)
 and [negotiation v1](https://github.com/eliahilse/hyperfly/blob/main/spec/negotiation-v1.md),
 with golden vectors in

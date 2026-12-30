@@ -461,6 +461,8 @@ below mean plan-columnar-v5.
 - `unsupported` (decode; compile in host-language schema adapters): missing
   inflate capability or a required profile entry (plan §3), or a host schema
   construct with no IR equivalent.
+- `duplicate` (encode, decode): a map or JSON object repeats a key
+  (plan-pooled-v1 §4.3).
 - `artifact` (artifact loading): a discovery response or loaded artifact
   cannot be read: a non-2xx status other than the `404` miss of
   negotiation-v1 §3, an unreadable, oversized or non-UTF-8 body, or text that
@@ -560,6 +562,8 @@ The JSON files under `spec/vectors/` are the 1.x compatibility suite:
 - `http.json` — JSON body representation, response decoding and request bounds
   (negotiation-v1 §§2, 4).
 - `ir.json` — invalid IR and valid near misses (§4, plan-columnar-v5 §6.2).
+- `pooled.json` — IR, bodies, artifacts and limits of the pooled plan
+  (plan-pooled-v1).
 - `limits.json` — limits at and past their bounds, encode and decode (§6).
 - `vectors.json` — row encode/decode pairs and invalid inputs (§3–§4).
 
