@@ -108,7 +108,7 @@ was created, including `Buffer` and values from other realms. Raw `ArrayBuffer` 
 views (including `DataView`) raise code `json` with their path, like Python's unsupported `memoryview`;
 wrap the desired range in a `Uint8Array` to send it as bytes.
 
-On the JSON fallback path an accessor property may be read twice; a getter that returns a different value per read serializes the later one.
+On the JSON fallback path an accessor property may be read more than once, so a getter should return the same value every time.
 Without runtime proxy detection, an empty-target Proxy that supplies `toJSON` through its `get` trap follows native `JSON.stringify` behavior.
 
 A client that holds nothing gets JSON plus a `Hyperfly-Offer` naming an artifact it could fetch; once it has it, the

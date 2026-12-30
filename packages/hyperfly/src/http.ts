@@ -504,8 +504,8 @@ function jsonBody(value: unknown): string {
 
 /**
  * Encode one value according to a negotiation decision; JSON bytes are schema-independent.
- * On the JSON fallback path an accessor property may be read twice; a getter that
- * returns a different value per read serializes the later one.
+ * On the JSON fallback path an accessor property may be read more than once, so a
+ * getter should return the same value every time.
  */
 export function encodeFor<T>(decision: Negotiation<T>, value: NoInfer<T>, options: EncodeOptions = {}): Encoded {
   if (decision.kind === "hyperfly") {
@@ -814,8 +814,8 @@ export interface RespondOptions extends NegotiateOptions, EncodeOptions {
  * Answer one request with `value`, in binary when the client can read it. Fetch-API
  * glue: one function covers Hono, Cloudflare Workers, Bun.serve, Deno and Next route
  * handlers, because they all speak Request and Response.
- * On the JSON fallback path an accessor property may be read twice; a getter that
- * returns a different value per read serializes the later one.
+ * On the JSON fallback path an accessor property may be read more than once, so a
+ * getter should return the same value every time.
  */
 export function respond<T>(
   request: Request,
