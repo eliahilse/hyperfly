@@ -184,7 +184,8 @@ impl Hasher {
             Event::Null => self.mix(1, 0),
             Event::Bool(value) => self.mix(2, value.into()),
             Event::Unsigned(value) => self.mix(3, value),
-            Event::Signed(value) => self.mix(3, value as u64),
+            // Not the kind of an unsigned number: -1 and the largest of those have the same bits.
+            Event::Signed(value) => self.mix(11, value as u64),
             Event::Float(value) => self.mix(4, value.to_bits()),
             Event::Str(value) => self.bytes(5, value.as_bytes()),
             Event::Bytes(value) => self.bytes(6, value),

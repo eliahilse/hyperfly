@@ -48,8 +48,8 @@ fn view(number: &Number) -> Ref<'static> {
     if let Some(value) = number.as_i64() {
         return Ref::Signed(value);
     }
-    if number.is_u64() {
-        return Ref::Signed(i64::MAX);
+    if let Some(value) = number.as_u64() {
+        return Ref::Unsigned(value);
     }
     let value = number.as_f64().unwrap_or(f64::NAN);
     whole(value).map_or(Ref::Float(value), Ref::Signed)
