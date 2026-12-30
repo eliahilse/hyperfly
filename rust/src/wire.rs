@@ -40,6 +40,8 @@ pub enum ErrorCode {
     Packed,
     /// `unsupported`: packed input is disabled or a column requires a missing profile entry.
     Unsupported,
+    /// `duplicate`: a map or JSON object repeats a key.
+    Duplicate,
 }
 
 impl ErrorCode {
@@ -65,6 +67,7 @@ impl ErrorCode {
             ErrorCode::Ir => "ir",
             ErrorCode::Packed => "packed",
             ErrorCode::Unsupported => "unsupported",
+            ErrorCode::Duplicate => "duplicate",
         }
     }
 }

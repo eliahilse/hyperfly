@@ -257,12 +257,16 @@ variant's fields as a struct does; a `map` checks depth, the host type,
 the one-bit floor as a completion check. A string is checked for its type,
 then for lone surrogates (`utf8`), then against `maxByteLength`, then charged.
 
-## 8. Non-finite numbers from JSON-minded hosts
+## 8. Conveniences for JSON-minded hosts
 
-`JSON.stringify` writes NaN and the infinities as `null`, and some programs
-rely on it. An encoder MAY offer, off by default, to write a non-finite
-number as null where the schema admits null for a `float64`. The wire holds an
-ordinary null.
+Programs that move here from `JSON.stringify` often rely on two of its
+habits. An encoder MAY offer them, each off by default. Neither shows on the
+wire.
+
+- A non-finite number is written as null where the schema admits null for a
+  `float64`.
+- A null is treated as absent for an `optional` field whose schema does not
+  admit null.
 
 ## 9. Stability
 

@@ -49,6 +49,37 @@ pub enum Node {
     },
     /// An object whose fields are encoded in declared order.
     Struct(Vec<Field>),
+    /// One of several structs told apart by a string field; [`Plan::Pooled`] only.
+    Union {
+        /// The name of the field that tells the variants apart.
+        tag: String,
+        /// The variants, indexed in declared order; each type is a struct or a reference to one.
+        variants: Vec<Named>,
+    },
+    /// One of several types told apart by the host type of the value; [`Plan::Pooled`] only.
+    OneOf(Vec<Node>),
+    /// String keys with values of one type; [`Plan::Pooled`] only.
+    Map(Box<Node>),
+    /// Any JSON value; [`Plan::Pooled`] only.
+    Json,
+    /// Named definitions and the node that uses them, at the root of a schema; [`Plan::Pooled`] only.
+    Defs {
+        /// The definitions, in declared order.
+        defs: Vec<Named>,
+        /// The schema of the value.
+        root: Box<Node>,
+    },
+    /// The definition of this name; [`Plan::Pooled`] only.
+    Ref(String),
+}
+
+/// A named schema: a variant of a [`Node::Union`] or a definition of a [`Node::Defs`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Named {
+    /// Unique, nonempty name.
+    pub name: String,
+    /// The schema it names.
+    pub ty: Node,
 }
 
 /// A named struct field with independent absence and null permissions.
@@ -183,6 +214,15 @@ fn validate_node<'a>(node: &'a Node, path: String, stack: &mut Vec<Pending<'a>>)
             ));
             Ok(())
         }
+        Node::Union { .. }
+        | Node::OneOf(_)
+        | Node::Map(_)
+        | Node::Json
+        | Node::Defs { .. }
+        | Node::Ref(_) => err(
+            ErrorCode::Ir,
+            format!("{path}: this kind needs the pooled plan"),
+        ),
     }
 }
 
@@ -288,6 +328,13 @@ pub fn dismantle(node: Node) {
             Node::Nullable(inner) => stack.push(*inner),
             Node::Array { element, .. } => stack.push(*element),
             Node::Struct(fields) => stack.extend(fields.into_iter().map(|f| f.ty)),
+            Node::Union { variants, .. } => stack.extend(variants.into_iter().map(|v| v.ty)),
+            Node::OneOf(variants) => stack.extend(variants),
+            Node::Map(value) => stack.push(*value),
+            Node::Defs { defs, root } => {
+                stack.extend(defs.into_iter().map(|d| d.ty));
+                stack.push(*root);
+            }
             _ => {}
         }
     }
@@ -304,6 +351,21 @@ fn esc(s: &str, out: &mut String) {
         }
     }
     out.push('"');
+}
+
+fn serialize_named(list: &[Named], out: &mut String) {
+    out.push('[');
+    for (i, entry) in list.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(r#"{"name":"#);
+        esc(&entry.name, out);
+        out.push_str(r#","type":"#);
+        serialize_node(&entry.ty, out);
+        out.push('}');
+    }
+    out.push(']');
 }
 
 /// Appends canonical schema JSON to `out`, preserving declared field and member order.
@@ -379,6 +441,41 @@ pub fn serialize_node(node: &Node, out: &mut String) {
             }
             out.push_str("]}");
         }
+        Node::Union { tag, variants } => {
+            out.push_str(r#"{"kind":"union","tag":"#);
+            esc(tag, out);
+            out.push_str(r#","variants":"#);
+            serialize_named(variants, out);
+            out.push('}');
+        }
+        Node::OneOf(variants) => {
+            out.push_str(r#"{"kind":"oneOf","variants":["#);
+            for (i, v) in variants.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                serialize_node(v, out);
+            }
+            out.push_str("]}");
+        }
+        Node::Map(value) => {
+            out.push_str(r#"{"kind":"map","value":"#);
+            serialize_node(value, out);
+            out.push('}');
+        }
+        Node::Json => out.push_str(r#"{"kind":"json"}"#),
+        Node::Defs { defs, root } => {
+            out.push_str(r#"{"kind":"defs","defs":"#);
+            serialize_named(defs, out);
+            out.push_str(r#","root":"#);
+            serialize_node(root, out);
+            out.push('}');
+        }
+        Node::Ref(name) => {
+            out.push_str(r#"{"kind":"ref","name":"#);
+            esc(name, out);
+            out.push('}');
+        }
     }
 }
 
@@ -390,6 +487,8 @@ pub enum Plan {
     Row,
     /// Columnar layout version 5 for eligible arrays of structs, with row fallback elsewhere.
     Columnar,
+    /// Pooled layout version 1: every distinct string once, and the node kinds that need it.
+    Pooled,
 }
 
 impl Plan {
@@ -397,6 +496,7 @@ impl Plan {
         match self {
             Plan::Row => "row",
             Plan::Columnar => "columnar",
+            Plan::Pooled => "pooled",
         }
     }
 
@@ -404,6 +504,7 @@ impl Plan {
         match self {
             Plan::Row => 1,
             Plan::Columnar => 5,
+            Plan::Pooled => 1,
         }
     }
 }

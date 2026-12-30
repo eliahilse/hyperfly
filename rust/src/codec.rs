@@ -705,6 +705,15 @@ impl Codec {
             );
         }
         match node {
+            Node::Union { .. }
+            | Node::OneOf(_)
+            | Node::Map(_)
+            | Node::Json
+            | Node::Defs { .. }
+            | Node::Ref(_) => err(
+                ErrorCode::Ir,
+                format!("{path}: this kind needs the pooled plan"),
+            ),
             Node::Bool => match value {
                 Value::Bool(b) => {
                     out.push(*b as u8);
@@ -1195,6 +1204,15 @@ impl Codec {
             );
         }
         match node {
+            Node::Union { .. }
+            | Node::OneOf(_)
+            | Node::Map(_)
+            | Node::Json
+            | Node::Defs { .. }
+            | Node::Ref(_) => err(
+                ErrorCode::Ir,
+                format!("{path}: this kind needs the pooled plan"),
+            ),
             Node::Bool => {
                 let b = r.u8()?;
                 if b > 1 {
