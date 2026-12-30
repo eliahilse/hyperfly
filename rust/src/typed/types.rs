@@ -299,7 +299,10 @@ impl<T: Typed> Typed for Vec<T> {
     fn read(&mut self, reader: &mut Reader<'_>) {
         self.clear();
         let count = reader.items();
-        if self.try_reserve_exact(reader.room(count, size_of::<T>())).is_err() {
+        if self
+            .try_reserve_exact(reader.room(count, size_of::<T>()))
+            .is_err()
+        {
             reader.fail(ErrorCode::Limit);
         }
         for _ in 0..count {
@@ -465,7 +468,7 @@ macro_rules! view_map {
                 }
             }
         }
-        fn entry(&self, key: &str) -> Option<Ref<'_>> {
+        fn find(&self, key: &str) -> Option<Ref<'_>> {
             self.get(&K::parse(key)?).map(V::view)
         }
     };
@@ -604,10 +607,8 @@ impl<T: Typed> Typed for Range<T> {
 
 impl<T: Typed> Fields for Range<T> {
     const NAMES: &'static [&'static str] = &["start", "end"];
-    const TABLE: &'static Table = &Table::new(
-        &entries::<2>(&range_parts::<T>()),
-        &range_parts::<T>(),
-    );
+    const TABLE: &'static Table =
+        &Table::new(&entries::<2>(&range_parts::<T>()), &range_parts::<T>());
 
     fn fields(shapes: &mut Shapes) -> Vec<Field> {
         let mut fields = Vec::new();

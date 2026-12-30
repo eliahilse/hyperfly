@@ -1,6 +1,7 @@
 //! Walkers that go through a value as the encoder does and write nothing: for hashing, for
 //! comparing, and for anything else that needs what a type puts on the wire.
 
+use super::table::{INDEX, NULLABLE};
 use super::view::{Ref, Struct};
 use super::Typed;
 
@@ -66,10 +67,13 @@ fn walk_struct(value: &dyn Struct, visit: &mut dyn FnMut(Event<'_>)) {
     visit(Event::Close);
 }
 
-/// The fields of a struct in wire order.
+/// The fields of a struct in wire order. A null that the encoder leaves out counts as absent.
 fn fields(value: &dyn Struct) -> impl Iterator<Item = Ref<'_>> {
     let entries = value.table().entries.iter();
-    entries.map(|entry| value.at(usize::from(entry & super::table::INDEX)))
+    entries.map(|entry| match value.at(usize::from(entry & INDEX)) {
+        Ref::Null if entry & NULLABLE == 0 => Ref::Absent,
+        field => field,
+    })
 }
 
 fn step(value: Ref<'_>, visit: &mut dyn FnMut(Event<'_>)) {
@@ -282,7 +286,7 @@ fn same_ref(left: Ref<'_>, right: Ref<'_>) -> bool {
             let mut equal = left.count() == right.count();
             if equal {
                 left.each(&mut |key, left| {
-                    equal = right.entry(key).is_some_and(|right| same_ref(left, right));
+                    equal = right.find(key).is_some_and(|right| same_ref(left, right));
                     equal
                 });
             }
@@ -299,10 +303,15 @@ fn same_json(left: &serde_json::Value, right: &serde_json::Value) -> bool {
     use serde_json::Value;
     match (left, right) {
         // `1.0` and `1` are one number on the wire.
-        (Value::Number(left), Value::Number(right)) => left == right || left.as_f64() == right.as_f64(),
+        (Value::Number(left), Value::Number(right)) => {
+            left == right || left.as_f64() == right.as_f64()
+        }
         (Value::Array(left), Value::Array(right)) => {
             left.len() == right.len()
-                && left.iter().zip(right).all(|(left, right)| same_json(left, right))
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| same_json(left, right))
         }
         (Value::Object(left), Value::Object(right)) => {
             left.len() == right.len()

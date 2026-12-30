@@ -1,9 +1,29 @@
-use super::{write, Reader, Typed};
-use crate::codec::{HEADER_SIZE, MAGIC, WIRE_VERSION};
+use super::{schema, write, Reader, Typed};
+use crate::codec::{Codec, CompileOptions, HEADER_SIZE, MAGIC, WIRE_VERSION};
+use crate::ir::{fingerprint_of, Node, Plan};
 use crate::wire::{Error, ErrorCode, Limits, Result};
 use std::marker::PhantomData;
 
 /// Reads and writes values of one [`Typed`] type.
+///
+/// [`Self::new`] derives the fingerprint from the type. A program that must stay small passes a
+/// constant to [`Self::with_fingerprint`] instead, which leaves the schema, its names and SHA-256
+/// out of the binary, and compares the two in a test with [`Self::check`].
+///
+/// ```
+/// use hyperfly_core::{typed::TypedCodec, Limits};
+///
+/// const WORDS: [u8; 16] = [
+///     0x67, 0x28, 0xba, 0xe9, 0x17, 0x50, 0xa6, 0xc3, 0x1b, 0xfb, 0x4a, 0x1a, 0x07, 0xa5, 0x40, 0x68,
+/// ];
+/// let codec = TypedCodec::<Vec<String>>::with_fingerprint(WORDS, Limits::default());
+/// let words = vec!["one".to_owned(), "two".to_owned()];
+/// assert_eq!(codec.decode(&codec.encode(&words)?)?, words);
+///
+/// // in a test:
+/// codec.check()?;
+/// # Ok::<(), hyperfly_core::Error>(())
+/// ```
 pub struct TypedCodec<T> {
     fingerprint: [u8; 16],
     limits: Limits,
@@ -35,8 +55,52 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+fn mismatch(expected: &[u8], actual: &[u8]) -> Error {
+    let (expected, actual) = (hex(expected), hex(actual));
+    Error {
+        code: ErrorCode::Fingerprint,
+        message: ["codec fingerprint ", &expected, " does not match ", &actual].concat(),
+        mismatch: Some(Box::new((expected, actual))),
+    }
+}
+
 impl<T: Typed> TypedCodec<T> {
-    /// A codec with a fingerprint known when the program is built.
+    /// A codec with the fingerprint of the type. Returns [`ErrorCode::Ir`] when its schema is not
+    /// valid, for example because an array holds constants only.
+    pub fn new(limits: Limits) -> Result<TypedCodec<T>> {
+        let fingerprint = Self::derive_fingerprint()?;
+        Ok(Self::with_fingerprint(fingerprint, limits))
+    }
+
+    fn derive_fingerprint() -> Result<[u8; 16]> {
+        let options = CompileOptions::new().with_plan(Plan::Pooled);
+        let codec = Codec::compile(Self::schema(), options)?;
+        Ok(fingerprint_of(codec.artifact()))
+    }
+
+    /// The schema of the type, for a peer in another language.
+    ///
+    /// ```
+    /// use hyperfly_core::{typed::TypedCodec, Node};
+    ///
+    /// assert_eq!(TypedCodec::<bool>::schema(), Node::Bool);
+    /// ```
+    pub fn schema() -> Node {
+        schema::schema::<T>()
+    }
+
+    /// Compares the fingerprint with the one of the type; meant for a test beside a constant
+    /// fingerprint. Returns [`ErrorCode::Fingerprint`] with both when they differ.
+    pub fn check(&self) -> Result<()> {
+        let expected = Self::derive_fingerprint()?;
+        if expected != self.fingerprint {
+            return Err(mismatch(&expected, &self.fingerprint));
+        }
+        Ok(())
+    }
+
+    /// A codec with a fingerprint known when the program is built, such as the `fingerprint` of a
+    /// codec compiled from [`Self::schema`].
     pub const fn with_fingerprint(fingerprint: [u8; 16], limits: Limits) -> TypedCodec<T> {
         TypedCodec {
             fingerprint,
@@ -81,11 +145,7 @@ impl<T: Typed> TypedCodec<T> {
             return Err(Error::new(ErrorCode::Header, "unsupported wire major"));
         }
         if *fingerprint != self.fingerprint {
-            return Err(Error {
-                code: ErrorCode::Fingerprint,
-                message: "codec fingerprint does not match payload".into(),
-                mismatch: Some(Box::new((hex(&self.fingerprint), hex(fingerprint)))),
-            });
+            return Err(mismatch(&self.fingerprint, fingerprint));
         }
         self.decode_body(body)
     }

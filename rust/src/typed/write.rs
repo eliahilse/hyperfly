@@ -1,10 +1,17 @@
 //! The writing half of the interpreter: one function that writes any [`Ref`].
 
-use super::table::{NULLABLE, OPTIONAL};
+use super::table::{INDEX, NULLABLE, OPTIONAL};
 use super::view::{Ref, Struct};
 use crate::wire::{ErrorCode, Limits, INT_MAX, INT_MIN};
 
 type Step = std::result::Result<(), ErrorCode>;
+
+/// What a struct field turned out to be.
+enum State {
+    Absent,
+    Null,
+    Value,
+}
 
 /// The strings of a body: their text, one after the other, and where each one stands in it.
 #[derive(Default)]
@@ -155,31 +162,44 @@ impl Writer<'_> {
         self.out.resize(null + table.nullable.div_ceil(8), 0);
         let (mut optional, mut nullable) = (0, 0);
         for &entry in table.entries {
-            let field = value.at(usize::from(entry & super::table::INDEX));
-            if entry & OPTIONAL != 0 {
-                if !matches!(field, Ref::Absent) {
-                    self.flag(present, optional);
+            let field = value.at(usize::from(entry & INDEX));
+            match self.field(entry, field)? {
+                State::Value => self.flag(entry & OPTIONAL != 0, present, optional),
+                State::Null => {
+                    self.flag(entry & OPTIONAL != 0, present, optional);
+                    self.flag(true, null, nullable);
                 }
-                optional += 1;
+                State::Absent => {}
             }
-            if entry & NULLABLE != 0 {
-                if matches!(field, Ref::Null) {
-                    self.flag(null, nullable);
-                }
-                nullable += 1;
-            }
-            match field {
-                Ref::Absent => {}
-                Ref::Null if entry & NULLABLE != 0 => {}
-                field => self.child(field)?,
-            }
+            optional += usize::from(entry & OPTIONAL != 0);
+            nullable += usize::from(entry & NULLABLE != 0);
         }
         Ok(())
     }
 
-    fn flag(&mut self, bitmap: usize, bit: usize) {
+    /// Writes the value of a field, if it has one.
+    fn field(&mut self, entry: u16, field: Ref<'_>) -> Result<State, ErrorCode> {
+        match field {
+            Ref::Absent => Ok(State::Absent),
+            Ref::Null if entry & NULLABLE != 0 => Ok(State::Null),
+            // Where a field that is left out reads as null, the schema has no null for it.
+            Ref::Null if entry & OPTIONAL != 0 => Ok(State::Absent),
+            Ref::Null => Err(ErrorCode::Type),
+            Ref::Via(owner, number) => {
+                let mut state = Ok(State::Absent);
+                owner.with(number, &mut |field| state = self.field(entry, field));
+                state
+            }
+            field => {
+                self.child(field)?;
+                Ok(State::Value)
+            }
+        }
+    }
+
+    fn flag(&mut self, set: bool, bitmap: usize, bit: usize) {
         if let Some(byte) = self.out.get_mut(bitmap + (bit >> 3)) {
-            *byte |= 1 << (bit & 7);
+            *byte |= u8::from(set) << (bit & 7);
         }
     }
 

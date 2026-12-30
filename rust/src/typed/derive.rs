@@ -92,8 +92,24 @@ pub fn variant<T: Fields>(reader: &mut Reader<'_>) -> T {
     T::take(reader)
 }
 
+/// The index past the fields of a flattened `T`, or `None` for one of its own.
+#[inline]
+pub fn beyond<T: Fields>(index: usize) -> Option<usize> {
+    let span = T::TABLE.span;
+    (index & usize::from(INDEX) >= span).then(|| index - span)
+}
+
+/// Refuses an option as the type another one travels as: which of the two is null would be lost.
+pub const fn assert_via<W: Typed>() {
+    assert!(
+        !W::MAY_MISS,
+        "a type cannot travel as an `Option`; put `via` on an optional field instead"
+    );
+}
+
 /// Reads a value that travels as a `W`. A `W` that is no `T` is a value outside its range.
 pub fn read_via<T: TryFrom<W>, W: Typed>(field: &mut T, reader: &mut Reader<'_>) {
+    const { assert_via::<W>() };
     let value = W::take(reader);
     if reader.failed() {
         return;
@@ -106,7 +122,9 @@ pub fn read_via<T: TryFrom<W>, W: Typed>(field: &mut T, reader: &mut Reader<'_>)
 
 /// Reads an optional value that travels as a `W`.
 pub fn read_via_option<T: TryFrom<W>, W: Typed>(field: &mut Option<T>, reader: &mut Reader<'_>) {
-    let value = Option::<W>::take_field(reader);
+    const { assert_via::<W>() };
+    let mut value = None::<W>;
+    value.read_field(reader);
     let Some(value) = value else {
         *field = None;
         return;
@@ -117,25 +135,6 @@ pub fn read_via_option<T: TryFrom<W>, W: Typed>(field: &mut Option<T>, reader: &
     match T::try_from(value) {
         Ok(value) => *field = Some(value),
         Err(_) => reader.fail(ErrorCode::Range),
-    }
-}
-
-trait TakeField: Typed {
-    fn take_field(reader: &mut Reader<'_>) -> Self {
-        let mut value = Self::blank();
-        value.read_field(reader);
-        value
-    }
-}
-
-impl<T: Typed> TakeField for Option<T> {}
-
-/// A field that its predicate keeps although it is null: it is left out, which reads the same.
-#[inline]
-pub fn kept(field: Ref<'_>) -> Ref<'_> {
-    match field {
-        Ref::Null => Ref::Absent,
-        field => field,
     }
 }
 

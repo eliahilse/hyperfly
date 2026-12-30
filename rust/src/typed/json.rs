@@ -1,6 +1,6 @@
 //! [`Typed`] for the values of `serde_json` (feature `serde_json`).
 
-use super::{Class, Reader, Ref, Shapes, Typed};
+use super::{Class, Entries, Reader, Ref, Shapes, Typed};
 use crate::ir::Node;
 use crate::wire::{ErrorCode, INT_MAX, INT_MIN};
 use serde_json::{map::Entry, Map, Number, Value};
@@ -106,28 +106,64 @@ fn read(reader: &mut Reader<'_>) -> Value {
             reader.leave();
             Value::Array(items)
         }
-        7 => {
-            let mut entries = Map::new();
-            for _ in 0..reader.items() {
-                let key = reader.str();
-                if reader.failed() {
-                    break;
-                }
-                match entries.entry(key) {
-                    Entry::Occupied(_) => reader.fail(ErrorCode::Duplicate),
-                    Entry::Vacant(entry) => {
-                        if reader.child() {
-                            entry.insert(read(reader));
-                        }
-                    }
-                }
-            }
-            reader.leave();
-            Value::Object(entries)
-        }
+        7 => Value::Object(read_object(reader)),
         _ => {
             reader.fail(ErrorCode::Marker);
             Value::Null
         }
+    }
+}
+
+fn read_object(reader: &mut Reader<'_>) -> Map<String, Value> {
+    let mut entries = Map::new();
+    for _ in 0..reader.items() {
+        let key = reader.str();
+        if reader.failed() {
+            break;
+        }
+        match entries.entry(key) {
+            Entry::Occupied(_) => reader.fail(ErrorCode::Duplicate),
+            Entry::Vacant(entry) => {
+                if reader.child() {
+                    entry.insert(read(reader));
+                }
+            }
+        }
+    }
+    reader.leave();
+    entries
+}
+
+/// Reads as a `map` of `json`.
+impl Typed for Map<String, Value> {
+    const CLASS: Class = Class::Object;
+
+    fn blank() -> Self {
+        Map::new()
+    }
+    fn node(_: &mut Shapes) -> Node {
+        Node::Map(Box::new(Node::Json))
+    }
+    fn read(&mut self, reader: &mut Reader<'_>) {
+        *self = read_object(reader);
+    }
+    fn view(&self) -> Ref<'_> {
+        Ref::Map(self)
+    }
+}
+
+impl Entries for Map<String, Value> {
+    fn count(&self) -> usize {
+        self.len()
+    }
+    fn each(&self, visit: &mut dyn FnMut(&str, Ref<'_>) -> bool) {
+        for (key, value) in self {
+            if !visit(key, Ref::Json(value)) {
+                break;
+            }
+        }
+    }
+    fn find(&self, key: &str) -> Option<Ref<'_>> {
+        self.get(key).map(Ref::Json)
     }
 }

@@ -72,7 +72,7 @@ pub trait Entries {
     /// Calls `visit` with every entry, in the order of the map, until it returns false.
     fn each(&self, visit: &mut dyn FnMut(&str, Ref<'_>) -> bool);
     /// The value under `key`.
-    fn entry(&self, key: &str) -> Option<Ref<'_>>;
+    fn find(&self, key: &str) -> Option<Ref<'_>>;
 }
 
 /// The owner of values that travel as another type, made for the time of a call.

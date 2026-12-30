@@ -15,7 +15,8 @@ pub enum Value {
     Bytes(Vec<u8>),
     /// An ordered sequence of values.
     Array(Vec<Value>),
-    /// Named fields; decoding emits present fields in schema order.
+    /// Named fields in schema order on decode. Pooled maps and JSON objects retain
+    /// entry order and reject duplicate keys.
     Object(Vec<(String, Value)>),
 }
 
