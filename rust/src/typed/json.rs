@@ -1,6 +1,7 @@
 //! [`Typed`] for the values of `serde_json` (feature `serde_json`).
 
-use super::{Reader, Ref, Typed};
+use super::{Class, Reader, Ref, Shapes, Typed};
+use crate::ir::Node;
 use crate::wire::{ErrorCode, INT_MAX, INT_MIN};
 use serde_json::{map::Entry, Map, Number, Value};
 
@@ -31,6 +32,11 @@ fn number(value: f64) -> Number {
 
 /// Reads as a `float64`.
 impl Typed for Number {
+    const CLASS: Class = Class::Number;
+
+    fn node(_: &mut Shapes) -> Node {
+        Node::Float64
+    }
     fn blank() -> Self {
         0.into()
     }
@@ -50,10 +56,14 @@ impl Typed for Number {
 
 /// Reads as a `json`.
 impl Typed for Value {
+    const CLASS: Class = Class::None;
     const OWN_NULL: bool = true;
 
     fn blank() -> Self {
         Value::Null
+    }
+    fn node(_: &mut Shapes) -> Node {
+        Node::Json
     }
     #[inline(never)]
     fn read(&mut self, reader: &mut Reader<'_>) {

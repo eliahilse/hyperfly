@@ -233,9 +233,10 @@ impl Writer<'_> {
                 });
                 step?;
             }
-            Ref::Via(value) => {
+            Ref::Unfit => return Err(ErrorCode::Type),
+            Ref::Via(owner, number) => {
                 let mut step = Ok(());
-                value.with(&mut |value| step = self.value(value));
+                owner.with(number, &mut |value| step = self.value(value));
                 step?;
             }
             #[cfg(feature = "serde_json")]

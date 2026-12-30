@@ -39,8 +39,10 @@ pub enum Ref<'a> {
     OneOf(u32, &'a dyn Items),
     /// A `map`.
     Map(&'a dyn Entries),
-    /// A value that travels as another type.
-    Via(&'a dyn Via),
+    /// A value that travels as another type, with the number to ask for it.
+    Via(&'a dyn Via, usize),
+    /// A value of a type that has no place in its schema, such as a variant serde skips.
+    Unfit,
     /// A `json`.
     #[cfg(feature = "serde_json")]
     Json(&'a serde_json::Value),
@@ -69,10 +71,12 @@ pub trait Entries {
     fn count(&self) -> usize;
     /// Calls `visit` with every entry, in the order of the map, until it returns false.
     fn each(&self, visit: &mut dyn FnMut(&str, Ref<'_>) -> bool);
+    /// The value under `key`.
+    fn entry(&self, key: &str) -> Option<Ref<'_>>;
 }
 
-/// A value that travels as another type, made for the time of a call.
+/// The owner of values that travel as another type, made for the time of a call.
 pub trait Via {
-    /// Calls `visit` with the value as the other type shows it.
-    fn with(&self, visit: &mut dyn FnMut(Ref<'_>));
+    /// Calls `visit` with the value of this number as the other type shows it.
+    fn with(&self, number: usize, visit: &mut dyn FnMut(Ref<'_>));
 }

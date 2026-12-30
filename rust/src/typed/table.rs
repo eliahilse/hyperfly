@@ -61,7 +61,7 @@ pub const fn holds(names: &[&str], name: &str) -> bool {
 
 /// Whether a flattened field of this name is taken: by a field of the struct itself, wherever it
 /// stands, or by a struct flattened before it. serde hands out names in the same order.
-const fn taken(parts: &[Part], at: usize, name: &str) -> bool {
+pub const fn taken(parts: &[Part], at: usize, name: &str) -> bool {
     let mut i = 0;
     while i < parts.len() {
         let hit = match &parts[i] {
