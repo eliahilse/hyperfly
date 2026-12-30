@@ -130,7 +130,10 @@ const page = pooledWriter<Page>(schema);
 const bytes = page.write({ title: "One", items: [{ kind: "break" }] });
 
 // or straight into WebAssembly memory, with one copy
-const size = page.writeInto({ title: "Two", items: [] }, (size) => new Uint8Array(memory.buffer, alloc(size), size));
+const size = page.writeInto({ title: "Two", items: [] }, (size) => {
+  const ptr = alloc(size); // first: a memory that grows here gets a new buffer, and the old one is detached
+  return new Uint8Array(memory.buffer, ptr, size);
+});
 
 const read = pooledReader<Page>(schema);
 const value = read(bytes);
@@ -139,6 +142,8 @@ const value = read(bytes);
 `alloc` runs once, with the exact number of bytes, and may grow the memory before it returns its view. A reader or
 writer is meant to be kept: compiling one costs more than a small message, and a writer reuses one buffer as large as
 its largest message. Messages are the same envelopes a codec reads and writes, in every language.
+The strings of a decoded value can share one text, so a small string kept for long can keep the whole text of its
+message alive; copy it if that matters.
 
 A value may hold more than the schema names, and its keys may come in any order; keys in schema order are fastest.
 Only own enumerable properties count, and an `undefined` field or map entry is absent. A getter runs again when a
