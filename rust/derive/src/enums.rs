@@ -10,7 +10,7 @@ use syn::{DataEnum, Error, Fields, Ident, Result, Type};
 
 enum Content<'t> {
     Unit,
-    Newtype(Type),
+    Newtype(Box<Type>),
     Record(Record<'t>),
 }
 
@@ -61,7 +61,7 @@ pub fn expand(target: &Target, data: DataEnum) -> Result<TokenStream> {
         let content = match &variant.fields {
             Fields::Unit => Content::Unit,
             Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
-                Content::Newtype(fields.unnamed[0].ty.clone())
+                Content::Newtype(Box::new(fields.unnamed[0].ty.clone()))
             }
             Fields::Unnamed(fields) => {
                 return Err(Error::new_spanned(
@@ -158,7 +158,7 @@ fn blank_variant<'v, 't>(variants: &'v [Variant<'t>], own: &Ident) -> &'v Varian
     };
     let other = |variant: &&Variant| match &variant.content {
         Content::Unit => true,
-        Content::Newtype(ty) => !crate::record::mentions(ty, own),
+        Content::Newtype(ty) => !crate::record::mentions(&**ty, own),
         Content::Record(record) => !record.mentions(own),
     };
     let marked = variants.iter().find(|variant| variant.blank);
@@ -407,7 +407,7 @@ fn asserts(target: &Target, form: &Form, variants: &[Variant]) -> TokenStream {
             let tag = &target.attrs.tag;
             let structs = variants.iter().flat_map(|variant| match &variant.content {
                 Content::Unit => Vec::new(),
-                Content::Newtype(ty) => vec![ty],
+                Content::Newtype(ty) => vec![&**ty],
                 Content::Record(record) => record.flat_types().collect(),
             });
             quote! {

@@ -5,6 +5,57 @@
 //! schema carries the names and optional fields of its JSON. One shared reader and one shared
 //! writer do the work; a type adds only the code that reaches its fields. That keeps a program
 //! with many types small, which matters most in WebAssembly.
+//!
+#![cfg_attr(feature = "derive", doc = "```")]
+#![cfg_attr(not(feature = "derive"), doc = "```ignore")]
+//! use hyperfly_core::typed::{Typed, TypedCodec};
+//! use hyperfly_core::Limits;
+//!
+//! #[derive(Typed, Debug, PartialEq)]
+//! #[serde(tag = "kind", rename_all = "camelCase")]
+//! enum Block {
+//!     Paragraph(Paragraph),
+//!     PageBreak,
+//! }
+//!
+//! #[derive(Typed, Debug, PartialEq)]
+//! #[serde(rename_all = "camelCase")]
+//! struct Paragraph {
+//!     plain_text: String,
+//!     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+//!     children: Vec<Block>,
+//!     #[serde(flatten)]
+//!     place: Place,
+//!     /// Not in the schema: a paragraph that is read has the default here.
+//!     #[hyperfly(skip)]
+//!     cached_width: f64,
+//! }
+//!
+//! #[derive(Typed, Debug, PartialEq)]
+//! struct Place {
+//!     page: u32,
+//!     #[serde(skip_serializing_if = "Option::is_none")]
+//!     column: Option<u32>,
+//! }
+//!
+//! fn main() -> Result<(), hyperfly_core::Error> {
+//!     let codec = TypedCodec::<Vec<Block>>::new(Limits::default())?;
+//!     let blocks = vec![
+//!         Block::Paragraph(Paragraph {
+//!             plain_text: "Notes".into(),
+//!             children: vec![Block::PageBreak],
+//!             place: Place { page: 3, column: None },
+//!             cached_width: 0.0,
+//!         }),
+//!         Block::PageBreak,
+//!     ];
+//!     assert_eq!(codec.decode(&codec.encode(&blocks)?)?, blocks);
+//!
+//!     // The schema for a peer in another language, here a union that contains itself.
+//!     println!("{:?}", TypedCodec::<Vec<Block>>::schema());
+//!     Ok(())
+//! }
+//! ```
 
 mod codec;
 #[doc(hidden)]

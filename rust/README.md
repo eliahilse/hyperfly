@@ -76,7 +76,112 @@ to `Codec::compile` so the optimizer can discard columnar code. Use
 `hyperfly-core = { version = "1", default-features = false }` to omit the
 default `deflate` feature. Such builds never pack string columns and return
 `ErrorCode::Unsupported` for packed input after checking declared lengths
-and the byte budget, even with `with_pack(true)`.
+and the byte budget, even with `with_pack(true)`. A program with types of its
+own gets smaller still with [typed structs](#typed-structs).
+
+## Typed structs
+
+With the `derive` feature a Rust type reads and writes pooled bodies itself,
+without a `Value` in between. `#[derive(Typed)]` takes the names, tags,
+defaults and predicates from the serde attributes the type already has, so the
+schema cannot drift from its JSON. The type does not have to derive the serde
+traits.
+
+```toml
+[dependencies]
+hyperfly-core = { version = "1", features = ["derive"] }
+```
+
+```rust,ignore
+use hyperfly_core::typed::{Typed, TypedCodec};
+use hyperfly_core::Limits;
+
+#[derive(Typed, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum Block {
+    Paragraph(Paragraph),
+    PageBreak,
+}
+
+#[derive(Typed, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct Paragraph {
+    plain_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    children: Vec<Block>,
+    #[serde(flatten)]
+    place: Place,
+    /// Not in the schema: a paragraph that is read has the default here.
+    #[hyperfly(skip)]
+    cached_width: f64,
+}
+
+#[derive(Typed, Debug, PartialEq)]
+struct Place {
+    page: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    column: Option<u32>,
+}
+
+fn main() -> Result<(), hyperfly_core::Error> {
+    let codec = TypedCodec::<Vec<Block>>::new(Limits::default())?;
+    let blocks = vec![
+        Block::Paragraph(Paragraph {
+            plain_text: "Notes".into(),
+            children: vec![Block::PageBreak],
+            place: Place { page: 3, column: None },
+            cached_width: 0.0,
+        }),
+        Block::PageBreak,
+    ];
+    assert_eq!(codec.decode(&codec.encode(&blocks)?)?, blocks);
+
+    // The schema for a peer in another language, here a union that contains itself.
+    println!("{:?}", TypedCodec::<Vec<Block>>::schema());
+    Ok(())
+}
+```
+
+A struct is a `struct`, an enum of plain variants an `enum`, one with
+`tag = "…"` a `union` and one with `untagged` a `oneOf`. A field with
+`skip_serializing_if` is optional, an `Option` without it optional and
+nullable, a field with `default` alone optional but always written, and every
+other field required. A type that is used more than once becomes a definition.
+The documentation of the derive lists all attributes.
+
+Attributes the schema cannot express, such as `with`, are compile errors that
+name the field, until `#[hyperfly(via = "Type")]` converts it or
+`#[hyperfly(ignore_serde)]` says that the attribute does not matter.
+`#[hyperfly(skip)]` and `#[hyperfly(only(a, b))]` keep fields out of the
+message.
+
+The `serde_json` feature adds `serde_json::Number` as a `float64`, `Value` as a
+`json` and `Map<String, Value>` as a map of them. An integral `Number` reads
+back as an integer, as it does from JSON text.
+
+`typed::hash`, `typed::same` and `typed::walk` go through what a value would
+write, without writing it.
+
+### Small binaries
+
+One reader and one writer serve all types, and a program links only the half it
+uses. Names are needed for the schema alone: with a constant fingerprint
+neither they nor SHA-256 reach the binary. Compare the constant with the type
+in a test:
+
+```rust
+use hyperfly_core::{typed::TypedCodec, Limits};
+
+fn words() -> TypedCodec<Vec<String>> {
+    const FINGERPRINT: [u8; 16] = [
+        0x67, 0x28, 0xba, 0xe9, 0x17, 0x50, 0xa6, 0xc3, 0x1b, 0xfb, 0x4a, 0x1a, 0x07, 0xa5, 0x40, 0x68,
+    ];
+    TypedCodec::with_fingerprint(FINGERPRINT, Limits::default())
+}
+
+// in a test:
+words().check().unwrap();
+```
 
 ## Columnar plan and profiles
 

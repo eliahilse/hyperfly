@@ -62,6 +62,7 @@ struct Everything {
     always: bool,
     pair: Option<[i64; 2]>,
     range: Option<Range<usize>>,
+    #[allow(clippy::box_collection)]
     boxed: Option<Box<Vec<Option<bool>>>>,
     by_name: BTreeMap<String, Inner>,
     by_number: HashMap<i32, f64>,
@@ -906,5 +907,26 @@ fn a_constant_fingerprint_is_checked_against_the_type() {
     assert_eq!(
         right.decode(&message[..18]).unwrap_err().code(),
         ErrorCode::Header
+    );
+}
+
+#[test]
+fn the_example_of_the_readme_is_the_tested_one() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let module = std::fs::read_to_string(format!("{root}/src/typed/mod.rs")).unwrap();
+    let lines = module.lines().filter_map(|line| line.strip_prefix("//!"));
+    let docs: Vec<_> = lines
+        .map(|line| line.strip_prefix(' ').unwrap_or(line))
+        .collect();
+    let start = docs
+        .iter()
+        .position(|line| line.starts_with("use "))
+        .unwrap();
+    let end = docs.iter().rposition(|line| *line == "```").unwrap();
+    let example = docs[start..end].join("\n");
+    let readme = std::fs::read_to_string(format!("{root}/README.md")).unwrap();
+    assert!(
+        readme.contains(&format!("```rust,ignore\n{example}\n```")),
+        "{example}"
     );
 }
