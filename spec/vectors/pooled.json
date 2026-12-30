@@ -2130,6 +2130,25 @@
       "error": "limit"
     },
     {
+      "name": "map-count-over-safe-integer",
+      "ir": {
+        "kind": "map",
+        "value": {
+          "kind": "bool"
+        }
+      },
+      "hex": "808080808080801000000000",
+      "error": "limit"
+    },
+    {
+      "name": "string-length-over-safe-integer",
+      "ir": {
+        "kind": "string"
+      },
+      "hex": "808080808080804000000000",
+      "error": "range"
+    },
+    {
       "name": "map-of-constants-count",
       "ir": {
         "kind": "map",
@@ -5476,6 +5495,25 @@
         "element": {
           "kind": "literal",
           "value": 1
+        }
+      },
+      "error": "ir"
+    },
+    {
+      "name": "array-of-null-literal-structs",
+      "ir": {
+        "kind": "array",
+        "element": {
+          "kind": "struct",
+          "fields": [
+            {
+              "name": "x",
+              "type": {
+                "kind": "literal",
+                "value": null
+              }
+            }
+          ]
         }
       },
       "error": "ir"
