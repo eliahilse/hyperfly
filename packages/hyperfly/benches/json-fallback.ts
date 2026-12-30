@@ -16,6 +16,12 @@ const byteRegistry = new CodecRegistry([compileIR({ kind: "array", element: { ki
 ] } })]);
 const rows = Array.from({ length: 10_000 }, (_, id) => ({ id, name: `row ${id}`, active: id % 2 === 0, score: id / 2 }));
 const bytes = rows.map((row) => ({ ...row, data: new Uint8Array([0, 127, 128, 255]) }));
+// shapes the plain-object shortcut does not cover: class instances and the null-prototype objects of graphql-js
+class Row {
+  constructor(readonly id: number, readonly name: string, readonly active: boolean, readonly score: number) {}
+}
+const instances = rows.map((row) => new Row(row.id, row.name, row.active, row.score));
+const nullPrototypes = rows.map((row) => Object.assign(Object.create(null) as object, row));
 const samples = 31;
 const iterations = 5;
 let consumed = 0;
@@ -27,7 +33,10 @@ function time(encode: typeof encodeFor, value: unknown, decision: JsonNegotiatio
 function median(values: number[]) {
   return values.sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
 }
-for (const [name, value, codecs] of [["encode no-bytes", rows, registry], ["encode bytes", bytes, byteRegistry]] as const) {
+for (const [name, value, codecs] of [
+  ["encode no-bytes", rows, registry], ["encode class instances", instances, registry],
+  ["encode null prototypes", nullPrototypes, registry], ["encode bytes", bytes, byteRegistry],
+] as const) {
   const decision = negotiate(null, codecs);
   if (decision.kind !== "json") throw new Error("expected JSON negotiation");
   for (let i = 0; i < 12; i++) {

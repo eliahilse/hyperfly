@@ -348,14 +348,15 @@ const bufferByteLengths = [ArrayBuffer, globalThis.SharedArrayBuffer]
 
 interface JsonIntrinsics {
   isProxy(value: unknown): boolean;
+  isAnyArrayBuffer?(value: unknown): boolean;
   isBoxedPrimitive?(value: unknown): boolean;
 }
 
 /** Runtime slot checks keep the preflight free of observable Proxy traps. */
 function jsonIntrinsics(): JsonIntrinsics | undefined {
-  const get = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process?.getBuiltinModule;
   try {
-    const types = (get?.("node:util") as { types?: JsonIntrinsics } | undefined)?.types;
+    const runtime = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
+    const types = (runtime?.getBuiltinModule?.("node:util") as { types?: JsonIntrinsics } | undefined)?.types;
     if (typeof types?.isProxy === "function") return types;
   } catch {
     // Native JSON traversal remains available without runtime Proxy detection.
@@ -366,15 +367,21 @@ function jsonIntrinsics(): JsonIntrinsics | undefined {
 const jsonSlots = jsonIntrinsics();
 const TypedArray = Object.getPrototypeOf(Uint8Array) as typeof Uint8Array;
 
-/** Intrinsic getters also recognize storage with a null prototype and storage from other realms. */
+/**
+ * Raw storage of any realm, one with a null prototype included. The intrinsic getters throw for every other
+ * object, which costs far more than the traversal itself, so they run only where the runtime has no slot check
+ * and the object could be storage: it has a byteLength, or a null prototype that would hide one.
+ */
 function isRawArrayBuffer(value: object, prototype: object | null): boolean {
   if (prototype === Object.prototype || prototype === Array.prototype) return false;
+  if (jsonSlots?.isAnyArrayBuffer) return jsonSlots.isAnyArrayBuffer(value);
+  if (prototype !== null && !("byteLength" in value)) return false;
   for (const byteLength of bufferByteLengths) {
     try {
       byteLength.call(value);
       return true;
     } catch {
-      // Not this kind of buffer.
+      // Not this kind of ArrayBuffer.
     }
   }
   return false;

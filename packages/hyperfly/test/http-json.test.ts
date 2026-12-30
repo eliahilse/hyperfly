@@ -317,6 +317,13 @@ test.each([new ArrayBuffer(1), new SharedArrayBuffer(1)])("JSON rejects raw stor
   expect(encodeFor(decision, dictionary).body).toBe('{"id":1}');
 });
 
+test("JSON rejects raw storage whose prototype was replaced, where the runtime can check slots", () => {
+  const buffer = Object.setPrototypeOf(new ArrayBuffer(1), {}) as ArrayBuffer;
+  expect(() => encodeFor(negotiate(null, new CodecRegistry()), { data: buffer })).toThrow(expect.objectContaining({
+    code: "json", message: "$.data: unsupported byte storage or view; use Uint8Array",
+  }));
+});
+
 test("JSON conversion preserves sparse arrays, inherited indices, key order and scalar representations", () => {
   const prototype = Object.create(Array.prototype) as unknown[];
   prototype[1] = new Uint8Array([255]);
@@ -467,6 +474,15 @@ test("without runtime Proxy detection, native toJSON behavior and byte-proxy err
     Object.defineProperty(process, "getBuiltinModule", { ...descriptor, value: undefined });
     const path = "../src/http.ts?without-proxy-detection";
     const native = await import(path) as typeof import("../src/http.js");
+    const hidden = Object.setPrototypeOf(new ArrayBuffer(1), null) as ArrayBuffer;
+    for (const data of [new ArrayBuffer(1), new SharedArrayBuffer(1), hidden]) {
+      expect(() => native.encodeFor(negotiate(null, new CodecRegistry()), { data })).toThrow(expect.objectContaining({
+        code: "json", message: "$.data: unsupported byte storage or view; use Uint8Array",
+      }));
+    }
+    class Row { constructor(readonly id: number) {} }
+    const rows = [new Row(1), Object.assign(Object.create(null) as object, { id: 2 })];
+    expect(native.encodeFor(negotiate(null, new CodecRegistry()), rows).body).toBe('[{"id":1},{"id":2}]');
     const decision = negotiate(null, new CodecRegistry());
     const proxy = new Proxy({}, { get: (_target, key) => key === "toJSON" ? () => new Uint8Array([255]) : undefined });
     expect(native.encodeFor(decision, proxy).body).toBe(JSON.stringify(proxy));
