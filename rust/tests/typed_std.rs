@@ -3,12 +3,12 @@
 
 mod typed;
 
-use hyperfly_core::typed::{hash, same, Typed, TypedCodec};
+use hyperfly_core::typed::{hash, same, Key, Typed, TypedCodec};
 use hyperfly_core::{ErrorCode, Limits, Node};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Debug;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -195,4 +195,67 @@ fn a_tuple_of_one_type_is_an_array_with_a_length() {
     assert_eq!(codec.encode_body(&(1, 2)).unwrap(), [1, 2, 0, 0, 0, 0]);
     let error = codec.decode_body(&[1, 0, 0, 0, 0]).unwrap_err();
     assert_eq!(error.code(), ErrorCode::Limit);
+}
+
+/// A key that is text in JSON, of which not every text is one.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+enum Slot {
+    Accent,
+    Hyperlink,
+}
+
+impl Key for Slot {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "accent" => Some(Slot::Accent),
+            "hyperlink" => Some(Slot::Hyperlink),
+            _ => None,
+        }
+    }
+    fn text(&self) -> Cow<'_, str> {
+        Cow::Borrowed(match self {
+            Slot::Accent => "accent",
+            Slot::Hyperlink => "hyperlink",
+        })
+    }
+}
+
+#[test]
+fn a_type_of_the_user_can_be_a_key() {
+    through::<BTreeMap<Slot, u8>>(json!({"accent": 1, "hyperlink": 2}));
+    let value = through::<HashMap<Slot, Vec<u8>>>(json!({"hyperlink": [2]}));
+    assert_eq!(hash(&value), hash(&value.clone()));
+    assert_eq!(
+        schema::<BTreeMap<Slot, u8>>(),
+        schema::<BTreeMap<String, u8>>()
+    );
+    through::<BTreeMap<Arc<str>, BTreeMap<Box<str>, u8>>>(json!({"a": {"b": 1}}));
+    // `{"accept": true}`, a string that is no key.
+    let codec = TypedCodec::<BTreeMap<Slot, bool>>::new(Limits::default()).unwrap();
+    let body = [&[1, 12, 1][..], b"accept", &[6, 0, 0, 0]].concat();
+    let error = codec.decode_body(&body).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Range);
+}
+
+#[cfg(feature = "indexmap")]
+#[test]
+fn an_index_map_keeps_its_order() {
+    use indexmap::IndexMap;
+    let value = through::<IndexMap<String, Option<Point>>>(json!({"b": {"x": 1.5}, "a": null}));
+    assert!(value.keys().eq(["b", "a"]));
+    assert_eq!(
+        schema::<IndexMap<u8, bool>>(),
+        schema::<BTreeMap<u8, bool>>()
+    );
+    // The order is not part of what two maps have in common, as for the map itself.
+    let other: IndexMap<_, _> = value.clone().into_iter().rev().collect();
+    assert_eq!(value, other);
+    assert!(same(&value, &other));
+    assert_eq!(hash(&value), hash(&other));
+    // A repeated key is an error, as in every other map.
+    let twice = [2, 2, 0, 1, 0, b'a', 1, 0, 0, 0];
+    let codec = TypedCodec::<IndexMap<String, bool>>::new(Limits::default()).unwrap();
+    let error = codec.decode_body(&twice).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Duplicate);
 }

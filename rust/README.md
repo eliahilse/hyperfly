@@ -145,7 +145,8 @@ fn main() -> Result<(), hyperfly_core::Error> {
 A struct is a `struct`, an enum of plain variants an `enum`, one with
 `tag = "…"` a `union`, with or without `content`, and one with `untagged` a
 `oneOf`. Sets and tuples of one type are arrays, and `Box`, `Rc`, `Arc` and
-`Cow<'static, …>` are what they hold. A field with
+`Cow<'static, …>` are what they hold. A map has strings or integers as keys, or
+a type of your own that implements `typed::Key`. A field with
 `skip_serializing_if` is optional, an `Option` without it optional and
 nullable, a field with `default` alone optional but always written, and every
 other field required. As with serde, a field that a predicate leaves out needs a
@@ -172,9 +173,27 @@ theme: Option<Option<String>>,
 `#[hyperfly(skip)]` and `#[hyperfly(only(a, b))]` keep fields out of the
 message.
 
+A type that is only written derives `Encode` instead of `Typed`. It has the same
+schema and may borrow what it holds, such as `&'a str`, `&'a [Line]` or
+`Option<&'a Page>`:
+
+```rust,ignore
+#[derive(Encode)]
+struct Page<'a> {
+    title: &'a str,
+    lines: &'a [Line],
+}
+TypedCodec::<Page>::new(Limits::default())?.encode(&Page { title, lines })?;
+```
+
+A definition is called what its type is called in Rust, and its name is part of
+the fingerprint. When a borrowed type stands for an owned one, or when a Rust
+type is renamed, `#[hyperfly(name = "Page")]` says the name instead.
+
 The `serde_json` feature adds `serde_json::Number` as a `float64`, `Value` as a
 `json` and `Map<String, Value>` as a map of them. An integral `Number` reads
-back as an integer, as it does from JSON text.
+back as an integer, as it does from JSON text. The `indexmap` feature adds
+`IndexMap` as a map that keeps its order.
 
 `typed::hash`, `typed::same` and `typed::walk` go through what a value would
 write, without writing it.

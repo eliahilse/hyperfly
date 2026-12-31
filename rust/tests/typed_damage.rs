@@ -4,7 +4,7 @@
 
 mod typed;
 
-use hyperfly_core::typed::{Bytes, Typed, TypedCodec};
+use hyperfly_core::typed::{Bytes, Encode, Typed, TypedCodec};
 use hyperfly_core::{ErrorCode, Limits};
 use serde_json::{json, Value as Json};
 use std::cell::Cell;
@@ -226,21 +226,25 @@ thread_local! {
 #[derive(Clone)]
 struct Counted;
 
-impl Typed for Counted {
+impl Encode for Counted {
     const CLASS: hyperfly_core::typed::derive::Class = hyperfly_core::typed::derive::Class::Boolean;
+    type Identity = Self;
 
+    fn node(_: &mut hyperfly_core::typed::derive::Shapes) -> hyperfly_core::Node {
+        hyperfly_core::Node::Bool
+    }
+    fn view(&self) -> hyperfly_core::typed::derive::Ref<'_> {
+        hyperfly_core::typed::derive::Ref::Bool(true)
+    }
+}
+
+impl Typed for Counted {
     fn blank() -> Self {
         MADE.with(|made| made.set(made.get() + 1));
         Counted
     }
-    fn node(_: &mut hyperfly_core::typed::derive::Shapes) -> hyperfly_core::Node {
-        hyperfly_core::Node::Bool
-    }
     fn read(&mut self, reader: &mut hyperfly_core::typed::derive::Reader<'_>) {
         reader.bool();
-    }
-    fn view(&self) -> hyperfly_core::typed::derive::Ref<'_> {
-        hyperfly_core::typed::derive::Ref::Bool(true)
     }
 }
 

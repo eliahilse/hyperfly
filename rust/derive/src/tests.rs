@@ -4,14 +4,14 @@ use super::expand;
 
 /// The message for a type that must not compile.
 fn refused(source: &str) -> String {
-    match expand(syn::parse_str(source).unwrap()) {
+    match expand(syn::parse_str(source).unwrap(), true) {
         Ok(_) => panic!("compiles: {source}"),
         Err(error) => error.to_string(),
     }
 }
 
 fn accepted(source: &str) {
-    if let Err(error) = expand(syn::parse_str(source).unwrap()) {
+    if let Err(error) = expand(syn::parse_str(source).unwrap(), true) {
         panic!("{error}: {source}");
     }
 }
@@ -283,6 +283,28 @@ fn an_attribute_without_a_meaning_is_refused_by_name() {
 }
 
 #[test]
+fn a_name_belongs_to_a_type() {
+    for source in [
+        "struct S { a: u8 }",
+        "struct S(u8);",
+        "enum E { A }",
+        r#"#[serde(tag = "t")] enum E { A { a: u8 } }"#,
+        r#"#[hyperfly(via = "X")] struct S { a: u8 }"#,
+    ] {
+        accepted(&format!(r#"#[hyperfly(name = "Name")] {source}"#));
+    }
+    for source in [
+        r#"struct S { #[hyperfly(name = "Name")] a: u8 }"#,
+        r#"enum E { #[hyperfly(name = "Name")] A }"#,
+    ] {
+        let message = refused(source);
+        assert!(message.contains("`name`"), "{message}");
+    }
+    let message = refused(r#"#[hyperfly(name = "")] struct S { a: u8 }"#);
+    assert!(message.contains("needs a name"), "{message}");
+}
+
+#[test]
 fn every_refused_attribute_of_a_field_counts() {
     // The conversion answers `with`, and nothing answers the other one.
     let message = refused(&field(
@@ -353,6 +375,108 @@ fn structs_need_named_fields() {
     assert!(refused("struct S<'a> { a: &'a str }").contains("cannot borrow"));
     assert!(refused("union U { a: u8 }").contains("union"));
     accepted("struct S(u8);");
+}
+
+/// The result of `#[derive(Encode)]`: the code, or the message.
+fn written(source: &str) -> Result<String, String> {
+    match expand(syn::parse_str(source).unwrap(), false) {
+        Ok(code) => Ok(code.to_string()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[test]
+fn a_type_that_is_only_written_has_no_code_that_reads() {
+    for source in [
+        "struct S<'a> { a: &'a str }",
+        "struct S<'a>(&'a str);",
+        r#"#[serde(tag = "kind")] enum E<'a> { A { a: &'a str }, B(X<'a>), C }"#,
+        r#"#[serde(tag = "kind", content = "value")] enum E<'a> { A { a: &'a str }, B(u8, u8), C }"#,
+        r#"#[serde(untagged)] enum E<'a> { A { a: &'a str }, B(u8) }"#,
+        "enum E { A, B }",
+        r#"#[serde(into = "u8")] struct S { a: u8 }"#,
+        r#"#[hyperfly(via = "u8")] struct S { a: u8 }"#,
+    ] {
+        let code = written(source).unwrap();
+        for name in ["Reader", "Typed", "blank", "BLANK_DEPTH"] {
+            assert!(!code.contains(name), "`{name}` for {source}: {code}");
+        }
+    }
+    let message = refused("struct S<'a> { a: &'a str }");
+    assert!(message.contains("derive `Encode`"), "{message}");
+}
+
+#[test]
+fn only_attributes_for_reading_are_waved_through() {
+    for attribute in [
+        r#"deserialize_with = "path""#,
+        r#"alias = "w""#,
+        "borrow",
+        "skip_deserializing",
+        "skip_serializing",
+        r#"rename(serialize = "a", deserialize = "b")"#,
+    ] {
+        written(&field(&format!("#[serde({attribute})]"))).unwrap();
+    }
+    for (attribute, key) in [
+        (r#"with = "path""#, "with"),
+        (r#"serialize_with = "path""#, "serialize_with"),
+        (r#"getter = "path""#, "getter"),
+        (r#"brand_new(a = "b")"#, "brand_new"),
+    ] {
+        let message = written(&field(&format!("#[serde({attribute})]"))).unwrap_err();
+        assert!(message.contains(&format!("`{key}`")), "{message}");
+    }
+    let message = written(&field(r#"#[hyperfly(blank = "path")]"#)).unwrap_err();
+    assert!(message.contains("only written"), "{message}");
+}
+
+#[test]
+fn a_field_that_is_not_written_is_left_out_or_refused() {
+    // serde writes such a variant without its data, or the list without the element.
+    let skipped = "#[serde(skip_serializing)]";
+    for source in [
+        format!(r#"#[serde(tag = "kind")] enum E {{ A({skipped} X), B }}"#),
+        format!(r#"#[serde(tag = "kind", content = "c")] enum E {{ A({skipped} X), B }}"#),
+        format!(r#"#[serde(tag = "kind", content = "c")] enum E {{ A(u8, {skipped} u8), B }}"#),
+        format!("#[serde(untagged)] enum E {{ A({skipped} X), B(u8) }}"),
+    ] {
+        let message = written(&source).unwrap_err();
+        assert!(message.contains("`skip_serializing`"), "{message}");
+        assert!(message.contains("variant `A`"), "{message}");
+    }
+    let message = written(&format!("struct S({skipped} u8);")).unwrap_err();
+    assert!(message.contains("no field to send"), "{message}");
+    for source in [
+        format!("struct S {{ a: u8, {skipped} b: Unknown }}"),
+        format!("#[serde(transparent)] struct S(u8, {skipped} Unknown);"),
+        format!(r#"#[serde(tag = "kind")] enum E {{ A {{ a: u8, {skipped} b: Unknown }}, B }}"#),
+        format!(r#"#[serde(tag = "kind")] enum E {{ {skipped} A(Unknown), B }}"#),
+    ] {
+        let code = written(&source).unwrap();
+        assert!(!code.contains("Unknown"), "{code}");
+        // Told that the attribute does not matter, the field travels, as it does for `Typed`.
+        let sent = source.replace(skipped, &format!("{skipped} #[hyperfly(ignore_serde)]"));
+        if !source.contains("transparent") {
+            let code = written(&sent).unwrap();
+            assert!(code.contains("Unknown"), "{code}");
+        }
+    }
+    // What serde has for reading does nothing in these places either.
+    for attribute in [
+        r#"deserialize_with = "path""#,
+        r#"alias = "w""#,
+        "borrow",
+        "skip_deserializing",
+    ] {
+        for source in [
+            r#"#[serde(tag = "kind")] enum E { A(@ X), B }"#,
+            "struct S(@ X);",
+        ] {
+            let code = |attribute: &str| written(&source.replace('@', attribute)).unwrap();
+            assert_eq!(code(&format!("#[serde({attribute})]")), code(""));
+        }
+    }
 }
 
 #[test]

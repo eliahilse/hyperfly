@@ -5,7 +5,6 @@ use crate::record::{Access, Record};
 use crate::Target;
 use proc_macro2::TokenStream;
 use quote::{quote, ToTokens};
-use syn::ext::IdentExt;
 use syn::{DataStruct, Error, Fields, Index, Member, Result, Type};
 
 pub fn expand(target: &Target, data: DataStruct) -> Result<TokenStream> {
@@ -37,7 +36,10 @@ pub fn expand(target: &Target, data: DataStruct) -> Result<TokenStream> {
 
 fn named(target: &Target, record: &Record) -> TokenStream {
     let lib = &target.lib;
-    let name = target.ident.unraw().to_string();
+    let node = target.node(
+        "named",
+        quote!(|shapes| #lib::Node::Struct(<Self as #lib::Fields>::fields(shapes))),
+    );
     let base = target
         .attrs
         .fallback
@@ -52,10 +54,24 @@ fn named(target: &Target, record: &Record) -> TokenStream {
         quote!(<Self as #lib::Fields>::TABLE),
         quote!(#lib::ReadFields::read_at(self, index, reader)),
     );
-    let typed = target.implement(
-        "Typed",
+    let identity = target.identity();
+    let encode = target.implement(
+        "Encode",
         quote! {
             const CLASS: #lib::Class = #lib::Class::Object;
+            type Identity = #identity;
+
+            fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
+                #node
+            }
+            fn view(&self) -> #lib::Ref<'_> {
+                #lib::Ref::Struct(self)
+            }
+        },
+    );
+    let typed = target.implement_read(
+        "Typed",
+        quote! {
             const NEEDS_BLANK: bool = true;
             const BLANK_DEPTH: usize = #lib::deeper(#depths);
 
@@ -63,17 +79,9 @@ fn named(target: &Target, record: &Record) -> TokenStream {
                 const { ::core::assert!(<Self as #lib::Typed>::BLANK_DEPTH > 0) };
                 #blank
             }
-            fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
-                shapes.named::<Self>(#name, |shapes| {
-                    #lib::Node::Struct(<Self as #lib::Fields>::fields(shapes))
-                })
-            }
             #[inline(never)]
             fn read(&mut self, reader: &mut #lib::Reader<'_>) {
                 #walk
-            }
-            fn view(&self) -> #lib::Ref<'_> {
-                #lib::Ref::Struct(self)
             }
         },
     );
@@ -94,7 +102,7 @@ fn named(target: &Target, record: &Record) -> TokenStream {
             }
         },
     );
-    let read = target.implement(
+    let read = target.implement_read(
         "ReadFields",
         quote! {
             #[allow(unused_variables)]
@@ -130,7 +138,7 @@ fn named(target: &Target, record: &Record) -> TokenStream {
             },
         )
     });
-    quote!(#typed #fields #read #shown #via)
+    quote!(#encode #typed #fields #read #shown #via)
 }
 
 /// Whether serde looks past a field of a transparent struct without being told.
@@ -156,7 +164,7 @@ fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
             Some(ident) => Member::Named(ident.clone()),
             None => Member::Unnamed(Index::from(index)),
         };
-        let attrs = Attrs::parse(&field.attrs)?;
+        let attrs = Attrs::parse(&field.attrs, target.reads)?;
         let item = format!("field `{}`", member.to_token_stream());
         let ty = &field.ty;
         if attrs.skip || attrs.unsent.is_some() || is_phantom(ty) {
@@ -187,27 +195,45 @@ fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
     // The other fields start anew with every value that is read, whatever was there before.
     let others = !beside.is_empty();
     let clear = others.then(|| quote!(*self = <Self as #lib::Typed>::blank();));
-    let name = target.ident.unraw().to_string();
+    let encoded = quote!(<#ty as #lib::Encode>);
+    let node = target.node("wrapper", quote!(#encoded::node));
     let ty = quote!(<#ty as #lib::Typed>);
-    Ok(target.implement(
+    let identity = target.identity();
+    let encode = target.implement(
+        "Encode",
+        quote! {
+            const CLASS: #lib::Class = #encoded::CLASS;
+            const MAY_MISS: bool = #encoded::MAY_MISS;
+            const NULLABLE: bool = #encoded::NULLABLE;
+            const OWN_NULL: bool = #encoded::OWN_NULL;
+            type Identity = #identity;
+
+            fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
+                #node
+            }
+            fn field_node(shapes: &mut #lib::Shapes) -> #lib::Node {
+                #encoded::field_node(shapes)
+            }
+            fn view(&self) -> #lib::Ref<'_> {
+                #encoded::view(&self.#member)
+            }
+            fn view_field(&self) -> #lib::Ref<'_> {
+                #encoded::view_field(&self.#member)
+            }
+            fn null() -> #lib::Ref<'static> {
+                #encoded::null()
+            }
+        },
+    );
+    let typed = target.implement_read(
         "Typed",
         quote! {
-            const CLASS: #lib::Class = #ty::CLASS;
-            const MAY_MISS: bool = #ty::MAY_MISS;
-            const NULLABLE: bool = #ty::NULLABLE;
-            const OWN_NULL: bool = #ty::OWN_NULL;
             const NEEDS_BLANK: bool = #others || #ty::NEEDS_BLANK;
             const BLANK_DEPTH: usize = 1 + #ty::BLANK_DEPTH;
 
             fn blank() -> Self {
                 const { ::core::assert!(<Self as #lib::Typed>::BLANK_DEPTH > 0) };
                 Self { #member: #ty::blank(), #(#beside),* }
-            }
-            fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
-                shapes.wrapper::<Self>(#name, #ty::node)
-            }
-            fn field_node(shapes: &mut #lib::Shapes) -> #lib::Node {
-                #ty::field_node(shapes)
             }
             #[inline]
             fn read(&mut self, reader: &mut #lib::Reader<'_>) {
@@ -221,15 +247,7 @@ fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
                 #clear
                 #ty::set_null(&mut self.#member);
             }
-            fn view(&self) -> #lib::Ref<'_> {
-                #ty::view(&self.#member)
-            }
-            fn view_field(&self) -> #lib::Ref<'_> {
-                #ty::view_field(&self.#member)
-            }
-            fn null() -> #lib::Ref<'static> {
-                #ty::null()
-            }
         },
-    ))
+    );
+    Ok(quote!(#encode #typed))
 }

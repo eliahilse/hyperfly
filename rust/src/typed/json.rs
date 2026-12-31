@@ -1,6 +1,6 @@
-//! [`Typed`] for the values of `serde_json` (feature `serde_json`).
+//! [`Encode`] and [`Typed`] for the values of `serde_json` (feature `serde_json`).
 
-use super::{Class, Entries, Items, Reader, Ref, Shapes, Typed};
+use super::{Class, Encode, Entries, Items, Reader, Ref, Shapes, Typed};
 use crate::ir::Node;
 use crate::wire::{ErrorCode, INT_MAX, INT_MIN};
 use serde_json::{map::Entry, Map, Number, Value};
@@ -21,17 +21,21 @@ fn number(value: f64) -> Number {
 
 /// Reads as a `float64`.
 impl Typed for Number {
-    const CLASS: Class = Class::Number;
-
-    fn node(_: &mut Shapes) -> Node {
-        Node::Float64
-    }
     fn blank() -> Self {
         0.into()
     }
     #[inline(never)]
     fn read(&mut self, reader: &mut Reader<'_>) {
         *self = number(reader.float());
+    }
+}
+
+impl Encode for Number {
+    const CLASS: Class = Class::Number;
+    type Identity = Self;
+
+    fn node(_: &mut Shapes) -> Node {
+        Node::Float64
     }
     fn view(&self) -> Ref<'_> {
         match view(self) {
@@ -61,18 +65,22 @@ fn view(number: &Number) -> Ref<'static> {
 
 /// Reads as a `json`.
 impl Typed for Value {
-    const CLASS: Class = Class::None;
-    const OWN_NULL: bool = true;
-
     fn blank() -> Self {
         Value::Null
-    }
-    fn node(_: &mut Shapes) -> Node {
-        Node::Json
     }
     #[inline(never)]
     fn read(&mut self, reader: &mut Reader<'_>) {
         *self = read(reader);
+    }
+}
+
+impl Encode for Value {
+    const CLASS: Class = Class::None;
+    const OWN_NULL: bool = true;
+    type Identity = Self;
+
+    fn node(_: &mut Shapes) -> Node {
+        Node::Json
     }
     fn view(&self) -> Ref<'_> {
         Ref::Json(self)
@@ -138,16 +146,20 @@ fn read_object(reader: &mut Reader<'_>) -> Map<String, Value> {
 
 /// Reads as a `map` of `json`.
 impl Typed for Map<String, Value> {
-    const CLASS: Class = Class::Object;
-
     fn blank() -> Self {
         Map::new()
     }
-    fn node(_: &mut Shapes) -> Node {
-        Node::Map(Box::new(Node::Json))
-    }
     fn read(&mut self, reader: &mut Reader<'_>) {
         *self = read_object(reader);
+    }
+}
+
+impl Encode for Map<String, Value> {
+    const CLASS: Class = Class::Object;
+    type Identity = Self;
+
+    fn node(_: &mut Shapes) -> Node {
+        Node::Map(Box::new(Node::Json))
     }
     fn view(&self) -> Ref<'_> {
         Ref::Map(self)

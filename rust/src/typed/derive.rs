@@ -1,4 +1,4 @@
-//! What the code of `#[derive(Typed)]` calls. Not part of the public API.
+//! What the code of `#[derive(Typed)]` and `#[derive(Encode)]` calls. Not part of the public API.
 
 pub use super::read::Reader;
 pub use super::read::{FieldWalk, DONE};
@@ -7,7 +7,7 @@ pub use super::table::{
     count, entries, holds, names, Part, Table, INDEX, NEEDED, NULLABLE, ON_NULL, OPTIONAL,
 };
 pub use super::view::{Entries, Items, Ref, Struct, Via};
-pub use super::{Class, Fields, ReadFields, Typed};
+pub use super::{Class, Encode, Fields, ReadFields, Typed};
 pub use crate::ir::{Field, Named, Node};
 use crate::wire::ErrorCode;
 use std::marker::PhantomData;
@@ -30,7 +30,7 @@ pub enum Missing {
 
 /// The flags of a field of type `T`. `plain` says that a field left out reads as the blank value
 /// of its type; `finite` that a non-finite number is written as null.
-pub const fn flags<T: Typed>(missing: Missing, plain: bool, finite: bool) -> u16 {
+pub const fn flags<T: Encode>(missing: Missing, plain: bool, finite: bool) -> u16 {
     let optional = match missing {
         Missing::Never => T::MAY_MISS,
         Missing::Refused => {
@@ -108,7 +108,7 @@ pub fn refill<T: Typed>(field: &mut T, reader: &mut Reader<'_>) {
 
 /// Reads the struct of a union variant.
 #[inline]
-pub fn variant<T: Fields>(reader: &mut Reader<'_>) -> T {
+pub fn variant<T: Fields + Typed>(reader: &mut Reader<'_>) -> T {
     T::take(reader)
 }
 
@@ -120,7 +120,7 @@ pub fn beyond<T: Fields>(index: usize) -> Option<usize> {
 }
 
 /// Refuses an option as the type another one travels as: which of the two is null would be lost.
-pub const fn assert_via<W: Typed>() {
+pub const fn assert_via<W: Encode>() {
     assert!(
         !W::MAY_MISS,
         "a type cannot travel as an `Option`; put `via` on an optional field instead"
@@ -129,7 +129,7 @@ pub const fn assert_via<W: Typed>() {
 
 /// Refuses `blank` on a field that reads as `None` when it is missing or null: it would read as the
 /// blank value instead.
-pub const fn assert_blank<T: Typed>() {
+pub const fn assert_blank<T: Encode>() {
     assert!(
         !T::MAY_MISS,
         "an `Option` is read over `None`, so it has no use for `blank`"
@@ -172,7 +172,7 @@ pub fn read_via_option<T: TryFrom<W>, W: Typed>(field: &mut Option<T>, reader: &
     message = "`null_if_not_finite` is for `f32`, `f64` and options of them",
     label = "this field is a `{Self}`"
 )]
-pub trait Finite: Typed {
+pub trait Finite: Encode {
     /// The field, or null in place of a number the wire has no place for.
     fn finite(&self) -> Ref<'_> {
         match self.view_field() {
@@ -203,7 +203,7 @@ finite! { f32 f64 }
 
 /// The flags of a field with `keep_null` that is an `Option<T>`. The blank value is the outer
 /// `None`, so the field must be told about a null, unless the null is one of the type itself.
-pub const fn kept<T: Typed>() -> u16 {
+pub const fn kept<T: Encode>() -> u16 {
     assert!(
         T::MAY_MISS || T::OWN_NULL,
         "`keep_null` is for an `Option` of something that can be null itself, such as an `Option<Option<T>>`; an `Option` with one `None` does without"
@@ -221,21 +221,28 @@ pub const fn kept<T: Typed>() -> u16 {
 )]
 pub trait KeepNull {
     /// The type inside, which is what travels.
-    type Value: Typed;
+    type Value: Encode;
     /// The field, to write it.
     fn kept(&self) -> Ref<'_>;
+}
+
+impl<T: Encode> KeepNull for Option<T> {
+    type Value = T;
+
+    fn kept(&self) -> Ref<'_> {
+        self.as_ref().map_or(Ref::Absent, T::view_field)
+    }
+}
+
+/// The reading half of [`KeepNull`].
+pub trait ReadKept: KeepNull {
     /// Reads the value of a field that is there and not null.
     fn read_kept(&mut self, reader: &mut Reader<'_>);
     /// Makes the field null.
     fn set_kept(&mut self);
 }
 
-impl<T: Typed> KeepNull for Option<T> {
-    type Value = T;
-
-    fn kept(&self) -> Ref<'_> {
-        self.as_ref().map_or(Ref::Absent, T::view_field)
-    }
+impl<T: Typed> ReadKept for Option<T> {
     fn read_kept(&mut self, reader: &mut Reader<'_>) {
         self.insert(T::blank()).read_field(reader);
     }
@@ -260,7 +267,7 @@ impl Struct for Unit {
 /// field, which has no attributes.
 pub struct Held<T>(PhantomData<T>);
 
-impl<T: Typed> Held<T> {
+impl<T: Encode> Held<T> {
     const PARTS: &'static [Part] = &Self::parts("");
     /// The table of the struct.
     pub const TABLE: &'static Table =
@@ -276,7 +283,9 @@ impl<T: Typed> Held<T> {
         shapes.field::<T>(&mut fields, &Self::parts(name), 0);
         fields
     }
+}
 
+impl<T: Typed> Held<T> {
     /// Reads the struct.
     #[inline(never)]
     pub fn read(reader: &mut Reader<'_>) -> T {
@@ -358,7 +367,7 @@ impl Shapes {
     /// Appends the travelling field number `at` of `parts`, unless a struct this one is flattened
     /// into has a field of that name. The type of such a field is not looked at either: it would
     /// count as used, and a schema may not define what nothing reaches.
-    pub fn field<T: Typed>(&mut self, fields: &mut Vec<Field>, parts: &[Part], at: usize) {
+    pub fn field<T: Encode>(&mut self, fields: &mut Vec<Field>, parts: &[Part], at: usize) {
         let Part::Field(name, flags) = &parts[at] else {
             return;
         };
