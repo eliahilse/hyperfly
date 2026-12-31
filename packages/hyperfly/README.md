@@ -175,8 +175,8 @@ anyway: they save the conversion, but they are not always faster to read. In Bun
 from about 10 numbers on. In Node, where creating a typed array is expensive, lists below about 1,000 numbers read faster
 as arrays, and longer ones take the same time. Writing takes the same time from either.
 
-The JSON fallback of `hyperfly/http` does not know the schema when it writes, so it has no lists of numbers in typed
-arrays. Values that can go out as JSON should hold plain arrays.
+A value that `hyperfly/http` may send as JSON should hold plain arrays: the JSON fallback writes a `Uint8Array` as base64
+and refuses every other typed array.
 
 ### Deep values
 
