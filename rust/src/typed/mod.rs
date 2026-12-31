@@ -105,7 +105,8 @@ pub enum Class {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no hyperfly schema",
     label = "`Typed` is not implemented for `{Self}`",
-    note = "derive `hyperfly_core::typed::Typed` for it, or on the field use `#[hyperfly(skip)]` or `#[hyperfly(via = \"Type\")]`"
+    note = "derive `hyperfly_core::typed::Typed` for it, or on the field use `#[hyperfly(skip)]` or `#[hyperfly(via = \"Type\")]`",
+    note = "a tuple has a schema when its elements are all of one type; use a struct for any other"
 )]
 pub trait Typed: Sized + 'static {
     /// The class of the type as a variant of a `oneOf`.
@@ -204,12 +205,21 @@ pub trait Fields: Typed {
     /// The schema of the travelling fields.
     #[doc(hidden)]
     fn fields(shapes: &mut Shapes) -> Vec<Field>;
-    /// Reads the field with this index of the table.
-    #[doc(hidden)]
-    fn read_at(&mut self, index: usize, reader: &mut Reader<'_>);
     /// The value as a struct.
     #[doc(hidden)]
     fn as_struct(&self) -> &dyn Struct;
+}
+
+/// A struct that is read one field at a time, which is what flattening it takes.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be read field by field",
+    label = "only a struct with named fields that derives `Typed`, or a `Box` of one, can be flattened"
+)]
+pub trait ReadFields: Fields {
+    /// Reads the field with this index of the table.
+    #[doc(hidden)]
+    fn read_at(&mut self, index: usize, reader: &mut Reader<'_>);
 }
 
 /// What the derive leaves to the compiler, because it depends on other types. Each example is
@@ -386,6 +396,55 @@ pub trait Fields: Typed {
 /// #[derive(Typed)]
 /// struct Change { #[hyperfly(keep_null)] value: Option<Option<u8>> }
 /// TypedCodec::<Change>::schema();
+/// ```
+/// `keep_null` below a pointer, where a missing field has no `None`:
+/// ```compile_fail
+/// use hyperfly_core::typed::{Typed, TypedCodec};
+/// #[derive(Typed)]
+/// struct Change { #[hyperfly(keep_null)] value: Box<Option<Option<u8>>> }
+/// TypedCodec::<Change>::schema();
+/// ```
+/// ```
+/// use hyperfly_core::typed::{Typed, TypedCodec};
+/// #[derive(Typed)]
+/// struct Change { #[hyperfly(keep_null)] value: Option<Box<Option<u8>>> }
+/// TypedCodec::<Change>::schema();
+/// ```
+/// A tuple of several types:
+/// ```compile_fail
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Typed)]
+/// struct Row { cell: (u32, String) }
+/// ```
+/// ```compile_fail
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Typed)]
+/// #[serde(tag = "kind", content = "value")]
+/// enum Row { Cell(u32, String) }
+/// ```
+/// ```
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Typed)]
+/// struct Row { cell: (u32, u32) }
+/// #[derive(Typed)]
+/// #[serde(tag = "kind", content = "value")]
+/// enum Rows { Cell(u32, u32) }
+/// ```
+/// A shared struct that is flattened, which would have to be filled one field at a time:
+/// ```compile_fail
+/// use hyperfly_core::typed::Typed;
+/// use std::sync::Arc;
+/// #[derive(Typed)]
+/// struct Place { page: u32 }
+/// #[derive(Typed)]
+/// struct Note { #[serde(flatten)] place: Arc<Place> }
+/// ```
+/// ```
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Typed)]
+/// struct Place { page: u32 }
+/// #[derive(Typed)]
+/// struct Note { #[serde(flatten)] place: Box<Place> }
 /// ```
 /// `required` on a field that is required anyway:
 /// ```compile_fail

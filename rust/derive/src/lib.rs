@@ -23,6 +23,7 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 /// | struct of one unnamed field, or `transparent` | that field |
 /// | enum of plain variants | `enum` |
 /// | enum with `tag = "…"` | `union` |
+/// | enum with `tag = "…", content = "…"` | `union`, each variant a `struct` of the one field `content` |
 /// | enum with `untagged` | `oneOf` |
 ///
 /// | field | in the schema | when written |
@@ -33,6 +34,10 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 /// | `Option<Option<T>>` with `#[hyperfly(keep_null)]` | optional and nullable | left out for `None`, null for `Some(None)` |
 /// | with `default` alone | optional | always there |
 /// | any other | required | always there |
+///
+/// A list, a set and a slice in a `Box`, `Rc` or `Arc` are an `array`, and an array or a tuple is
+/// one with a `length`. A tuple of several types is a mixed list, which has no schema; use a struct.
+/// `Box`, `Rc`, `Arc` and `Cow<'static, …>` are what they hold.
 ///
 /// A field that its predicate has left out reads as its serde default, or as `None` when it is an
 /// `Option`. Without either, a message that lacks the field cannot be read: the error is
@@ -54,7 +59,7 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 ///   what a `deserialize_with` does that only calls `Option::deserialize`, because serde then
 ///   reports a missing field.
 /// - `#[hyperfly(keep_null)]` on an `Option<Option<T>>` field: `None` is a field that is not
-///   there, and `Some(None)` is null. serde reads null as `None`, unless a `deserialize_with`
+///   there, and `Some(None)` is null. In an `Option<serde_json::Value>` that is `Value::Null`. serde reads null as `None`, unless a `deserialize_with`
 ///   wraps what it has read in `Some`. A missing field reads as its serde default as always, so
 ///   with such code the field or the struct needs `#[serde(default)]`. For serde to write the same,
 ///   add `skip_serializing_if = "Option::is_none"`.
@@ -80,6 +85,8 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 /// - A field whose type is a struct of one unnamed `Option` may be missing, like the `Option`.
 /// - An `f32` is sent as the number it is. JSON text rounds it to fewer digits, so a peer reads
 ///   0.10000000149011612 here where it reads 0.1 there.
+/// - A `HashSet` is written in an order that depends on its elements alone, so that equal sets
+///   give equal bytes.
 /// - A map that repeats a key is an error, and so is an `Option` of an `Option`, which has two
 ///   nulls and one JSON form. The latter does not compile, except as a field with `keep_null`.
 ///

@@ -50,7 +50,7 @@ fn named(target: &Target, record: &Record) -> TokenStream {
     let depths = record.depths();
     let walk = record.walk(
         quote!(<Self as #lib::Fields>::TABLE),
-        quote!(#lib::Fields::read_at(self, index, reader)),
+        quote!(#lib::ReadFields::read_at(self, index, reader)),
     );
     let typed = target.implement(
         "Typed",
@@ -89,12 +89,17 @@ fn named(target: &Target, record: &Record) -> TokenStream {
             fn fields(shapes: &mut #lib::Shapes) -> ::std::vec::Vec<#lib::Field> {
                 #schema
             }
+            fn as_struct(&self) -> &dyn #lib::Struct {
+                self
+            }
+        },
+    );
+    let read = target.implement(
+        "ReadFields",
+        quote! {
             #[allow(unused_variables)]
             fn read_at(&mut self, index: usize, reader: &mut #lib::Reader<'_>) {
                 #read
-            }
-            fn as_struct(&self) -> &dyn #lib::Struct {
-                self
             }
         },
     );
@@ -125,7 +130,7 @@ fn named(target: &Target, record: &Record) -> TokenStream {
             },
         )
     });
-    quote!(#typed #fields #shown #via)
+    quote!(#typed #fields #read #shown #via)
 }
 
 /// Whether serde looks past a field of a transparent struct without being told.

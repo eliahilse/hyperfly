@@ -4,13 +4,15 @@ use crate::attrs::{Attrs, Place, Rule};
 use crate::record::{check_name, Access, Record};
 use crate::Target;
 use proc_macro2::{Literal, TokenStream};
-use quote::quote;
+use quote::{format_ident, quote};
 use syn::ext::IdentExt;
-use syn::{DataEnum, Error, Fields, Ident, Result, Type};
+use syn::{DataEnum, Error, Fields, Ident, LitStr, Result, Type};
 
 enum Content<'t> {
     Unit,
     Newtype(Box<Type>),
+    /// Several unnamed fields.
+    Tuple(Vec<Type>),
     Record(Record<'t>),
 }
 
@@ -25,18 +27,31 @@ struct Variant<'t> {
 enum Form {
     /// Names only.
     Plain,
-    /// Told apart by a field.
+    /// Told apart by a field beside those of the variant.
     Tagged,
+    /// Told apart by a field beside one other, which holds the variant.
+    Adjacent,
     /// Told apart by the kind of value.
     Untagged,
 }
 
 /// Converted fields of different variants need different numbers.
 const VARIANT: usize = 1 << 16;
+/// The number of what a variant holds, above those of its fields.
+const CONTENT: usize = VARIANT - 1;
 
 pub fn expand(target: &Target, data: DataEnum) -> Result<TokenStream> {
     let attrs = &target.attrs;
     attrs.check_place(Place::Enum, &format!("the enum `{}`", target.ident))?;
+    if let (Some(content), None) = (&attrs.content, &attrs.tag) {
+        return Err(Error::new_spanned(
+            content,
+            format!(
+                "serde attribute `content` on the enum `{}` needs `tag` as well",
+                target.ident
+            ),
+        ));
+    }
     if let (Some(tag), true) = (&attrs.tag, attrs.untagged) {
         return Err(Error::new_spanned(
             tag,
@@ -76,12 +91,22 @@ pub fn expand(target: &Target, data: DataEnum) -> Result<TokenStream> {
         };
         let content = match &variant.fields {
             Fields::Unit => Content::Unit,
-            Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
-                let inner = Attrs::parse(&fields.unnamed[0].attrs)?;
+            Fields::Unnamed(fields)
+                if fields.unnamed.len() == 1
+                    || (attrs.content.is_some() && !fields.unnamed.is_empty()) =>
+            {
                 let item = format!("the field of variant `{}`", variant.ident);
-                inner.check(&item)?;
-                inner.check_place(Place::Inner, &item)?;
-                Content::Newtype(Box::new(fields.unnamed[0].ty.clone()))
+                let mut types = Vec::new();
+                for field in &fields.unnamed {
+                    let inner = Attrs::parse(&field.attrs)?;
+                    inner.check(&item)?;
+                    inner.check_place(Place::Inner, &item)?;
+                    types.push(field.ty.clone());
+                }
+                match types.pop() {
+                    Some(ty) if types.is_empty() => Content::Newtype(Box::new(ty)),
+                    last => Content::Tuple(types.into_iter().chain(last).collect()),
+                }
             }
             Fields::Unnamed(fields) => {
                 return Err(Error::new_spanned(
@@ -117,6 +142,7 @@ pub fn expand(target: &Target, data: DataEnum) -> Result<TokenStream> {
         .iter()
         .all(|variant| matches!(variant.content, Content::Unit));
     let form = match (&attrs.tag, attrs.untagged) {
+        (Some(_), _) if attrs.content.is_some() => Form::Adjacent,
         (Some(_), _) => Form::Tagged,
         (None, true) => Form::Untagged,
         (None, false) if units => Form::Plain,
@@ -134,6 +160,15 @@ pub fn expand(target: &Target, data: DataEnum) -> Result<TokenStream> {
 fn check(target: &Target, form: &Form, variants: &[Variant]) -> Result<()> {
     if let Some(tag) = &target.attrs.tag {
         check_name(&tag.value(), tag)?;
+        if let Some(content) = &target.attrs.content {
+            check_name(&content.value(), content)?;
+            if content.value() == tag.value() {
+                return Err(Error::new_spanned(
+                    content,
+                    "the `tag` and the `content` of an enum need two names",
+                ));
+            }
+        }
     }
     if *form == Form::Untagged && variants.len() < 2 {
         return Err(Error::new_spanned(
@@ -174,11 +209,13 @@ fn blank_variant<'v, 't>(variants: &'v [Variant<'t>], own: &Ident) -> &'v Varian
     let shallow = |variant: &&Variant| match &variant.content {
         Content::Unit => true,
         Content::Newtype(ty) => crate::record::is_shallow(ty),
+        Content::Tuple(types) => types.iter().all(crate::record::is_shallow),
         Content::Record(record) => record.is_shallow(),
     };
     let other = |variant: &&Variant| match &variant.content {
         Content::Unit => true,
         Content::Newtype(ty) => !crate::record::mentions(&**ty, own),
+        Content::Tuple(types) => !types.iter().any(|ty| crate::record::mentions(ty, own)),
         Content::Record(record) => !record.mentions(own),
     };
     let marked = variants.iter().find(|variant| variant.blank);
@@ -197,14 +234,17 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
 
     let class = match form {
         Form::Plain => quote!(String),
-        Form::Tagged => quote!(Object),
+        Form::Tagged | Form::Adjacent => quote!(Object),
         Form::Untagged => quote!(None),
     };
     let node = match form {
         Form::Plain => quote!(#lib::Node::Enum(::std::vec![#(#names.to_owned()),*])),
-        Form::Tagged => {
+        Form::Tagged | Form::Adjacent => {
             let tag = &target.attrs.tag;
-            let nodes = variants.iter().map(|variant| node(lib, variant));
+            let nodes = variants.iter().map(|variant| match &target.attrs.content {
+                Some(content) => content_node(lib, variant, content),
+                None => node(lib, variant),
+            });
             quote! {
                 #lib::Node::Union {
                     tag: #tag.to_owned(),
@@ -229,6 +269,10 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
                 quote!(Self::#ident(<#ty as #lib::Typed>::blank())),
                 quote!(&[<#ty as #lib::Typed>::BLANK_DEPTH]),
             ),
+            Content::Tuple(types) => (
+                quote!(Self::#ident(#(<#types as #lib::Typed>::blank()),*)),
+                quote!(&[#(<#types as #lib::Typed>::BLANK_DEPTH),*]),
+            ),
             Content::Record(record) => (
                 record.build_blank(quote!(Self::#ident), None),
                 record.depths(),
@@ -250,11 +294,22 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
             (Content::Unit, Form::Plain) => quote!(Self::#ident),
             // A variant without data is an empty struct, one level deeper than nothing.
             (Content::Unit, _) => quote!(Self::#ident),
+            (Content::Newtype(ty), Form::Adjacent) => {
+                quote!(Self::#ident(#lib::Held::<#ty>::read(reader)))
+            }
+            (Content::Tuple(types), _) => {
+                let places = (0..types.len()).map(Literal::usize_unsuffixed);
+                quote! {{
+                    let value = #lib::Held::<(#(#types),*)>::read(reader);
+                    Self::#ident(#(value.#places),*)
+                }}
+            }
+            (Content::Record(record), Form::Adjacent) => record.take(quote!(Self::#ident), true),
             (Content::Newtype(ty), Form::Tagged) => {
                 quote!(Self::#ident(#lib::variant::<#ty>(reader)))
             }
             (Content::Newtype(ty), _) => quote!(Self::#ident(<#ty as #lib::Typed>::take(reader))),
-            (Content::Record(record), _) => record.take(quote!(Self::#ident)),
+            (Content::Record(record), _) => record.take(quote!(Self::#ident), false),
         };
         quote!(#pattern => #take,)
     });
@@ -267,10 +322,11 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
             (Content::Unit, _) => {
                 quote!(Self::#ident => #lib::Ref::Union(#at, &#lib::Unit),)
             }
+            (_, Form::Adjacent) => quote!(Self::#ident { .. } => #lib::Ref::Union(#at, self),),
             (Content::Newtype(_), _) => quote! {
                 Self::#ident(value) => #lib::Ref::Union(#at, #lib::Fields::as_struct(value)),
             },
-            (Content::Record(_), _) => {
+            (Content::Record(_) | Content::Tuple(_), _) => {
                 quote!(Self::#ident { .. } => #lib::Ref::Union(#at, self),)
             }
         }
@@ -342,6 +398,15 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
         }
     });
     let records: Vec<_> = records.collect();
+    // With `content` the fields of a variant are a struct of their own, inside the one of the enum.
+    let (outer, lent) = match form {
+        Form::Adjacent => content(target, variants),
+        _ => (None, Vec::new()),
+    };
+    let own = match form {
+        Form::Adjacent => "Below",
+        _ => "Struct",
+    };
     let shown = (!records.is_empty()).then(|| {
         let tables = records.iter().map(|(_, path, record)| {
             let table = record.table();
@@ -353,7 +418,7 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
             quote!(#pattern => #view,)
         });
         target.implement(
-            "Struct",
+            own,
             quote! {
                 fn table(&self) -> &'static #lib::Table {
                     match self {
@@ -390,12 +455,13 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
             })
         })
         .collect();
-    let via = (!converted.is_empty()).then(|| {
+    let via = (!converted.is_empty() || !lent.is_empty()).then(|| {
         target.implement(
             "Via",
             quote! {
                 fn with(&self, number: usize, visit: &mut dyn ::core::ops::FnMut(#lib::Ref<'_>)) {
                     match self {
+                        #(#lent)*
                         #(#converted)*
                         #[allow(unreachable_patterns)]
                         _ => {}
@@ -404,13 +470,95 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
             },
         )
     });
-    quote!(#typed #items #shown #via)
+    quote!(#typed #items #outer #shown #via)
+}
+
+/// Shows the variants of an enum with `content`. Each is a struct of one field, whose value is the
+/// field of the variant, the list of its fields or the struct of its fields. The last two exist
+/// only while they are written; the second result are the arms that make them.
+fn content(target: &Target, variants: &[Variant]) -> (Option<TokenStream>, Vec<TokenStream>) {
+    let lib = &target.lib;
+    let (mut tables, mut views, mut lent) = (Vec::new(), Vec::new(), Vec::new());
+    for (at, variant) in variants.iter().enumerate() {
+        let ident = &variant.ident;
+        let number = Literal::usize_unsuffixed(at * VARIANT + CONTENT);
+        match &variant.content {
+            Content::Unit => continue,
+            Content::Newtype(ty) => {
+                tables.push(quote!(Self::#ident { .. } => #lib::Held::<#ty>::TABLE,));
+                views.push(quote!(Self::#ident(value) => #lib::Typed::view_field(value),));
+                continue;
+            }
+            Content::Tuple(types) => {
+                let names: Vec<_> = (0..types.len())
+                    .map(|at| format_ident!("__field{at}"))
+                    .collect();
+                lent.push(quote! {
+                    Self::#ident(#(#names),*) if number == #number => {
+                        visit(#lib::Ref::Fixed(&#lib::List([#(#lib::Typed::view(#names)),*])));
+                    }
+                });
+            }
+            Content::Record(_) => lent.push(quote! {
+                Self::#ident { .. } if number == #number => {
+                    visit(#lib::Ref::Struct(&#lib::Inside(self)));
+                }
+            }),
+        }
+        tables.push(quote!(Self::#ident { .. } => #lib::Table::ONE,));
+        views.push(quote!(Self::#ident { .. } => #lib::Ref::Via(self, #number),));
+    }
+    let shown = (!tables.is_empty()).then(|| {
+        target.implement(
+            "Struct",
+            quote! {
+                fn table(&self) -> &'static #lib::Table {
+                    match self {
+                        #(#tables)*
+                        #[allow(unreachable_patterns)]
+                        _ => #lib::Table::EMPTY,
+                    }
+                }
+                fn at(&self, _: usize) -> #lib::Ref<'_> {
+                    match self {
+                        #(#views)*
+                        #[allow(unreachable_patterns)]
+                        _ => #lib::Ref::Absent,
+                    }
+                }
+            },
+        )
+    });
+    (shown, lent)
+}
+
+/// The struct of a variant that stands in the field `content`.
+fn content_node(lib: &TokenStream, variant: &Variant, content: &LitStr) -> TokenStream {
+    let held =
+        |ty: TokenStream| quote!(#lib::Node::Struct(#lib::Held::<#ty>::fields(shapes, #content)));
+    match &variant.content {
+        Content::Unit => node(lib, variant),
+        Content::Newtype(ty) => held(quote!(#ty)),
+        Content::Tuple(types) => held(quote!((#(#types),*))),
+        Content::Record(_) => {
+            let node = node(lib, variant);
+            quote! {
+                #lib::Node::Struct(::std::vec![#lib::Field {
+                    name: #content.to_owned(),
+                    ty: #node,
+                    optional: false,
+                    nullable: false,
+                }])
+            }
+        }
+    }
 }
 
 fn node(lib: &TokenStream, variant: &Variant) -> TokenStream {
     match &variant.content {
         Content::Unit => quote!(#lib::Node::Struct(::std::vec::Vec::new())),
         Content::Newtype(ty) => quote!(<#ty as #lib::Typed>::node(shapes)),
+        Content::Tuple(types) => quote!(<(#(#types),*) as #lib::Typed>::node(shapes)),
         Content::Record(record) => {
             let schema = record.schema();
             quote!(#lib::Node::Struct(#schema))
@@ -422,11 +570,11 @@ fn node(lib: &TokenStream, variant: &Variant) -> TokenStream {
 fn asserts(target: &Target, form: &Form, variants: &[Variant]) -> TokenStream {
     let lib = &target.lib;
     match form {
-        Form::Plain => TokenStream::new(),
+        Form::Plain | Form::Adjacent => TokenStream::new(),
         Form::Tagged => {
             let tag = &target.attrs.tag;
             let structs = variants.iter().flat_map(|variant| match &variant.content {
-                Content::Unit => Vec::new(),
+                Content::Unit | Content::Tuple(_) => Vec::new(),
                 Content::Newtype(ty) => vec![&**ty],
                 Content::Record(record) => record.flat_types().collect(),
             });

@@ -309,6 +309,21 @@ fn walkers_see_a_null_that_is_kept() {
     assert_eq!((fields, nulls), (vec![1], vec![1]));
 }
 
+#[test]
+fn a_type_with_a_null_of_its_own_can_keep_it() {
+    #[derive(Typed, Serialize, Debug, PartialEq, Clone)]
+    struct Loose {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[hyperfly(keep_null)]
+        any: Option<Value>,
+    }
+    assert_eq!(flags::<Loose>(), [flag("any", true, false)]);
+    for any in [None, Some(Value::Null), Some(json!([null, 1]))] {
+        let value = Loose { any };
+        assert_eq!(round_trip(&value), value);
+    }
+}
+
 fn five() -> Override<u8> {
     Some(Some(5))
 }
