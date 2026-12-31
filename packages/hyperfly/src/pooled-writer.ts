@@ -2,7 +2,7 @@ import { EncodeError } from "./errors.js";
 import type { IRNode } from "./ir.js";
 import type { Limits } from "./limits.js";
 import { admitsNull, compile, fail, Fault, isStackOverflow, layoutOf, resolver, utf8Size, within, type Field } from "./pooled-schema.js";
-import { isUint8Array, typedArrayLengthOf } from "./typed-array.js";
+import { isUint8Array, numbersLengthOf } from "./typed-array.js";
 
 /** What an encoder does with values that `JSON.stringify` would let pass. */
 export interface PooledWriteOptions {
@@ -22,7 +22,7 @@ type Write = (value: unknown, depth: number, tag?: string) => void;
 const SLACK = 64;
 
 const OBJECT = "[object Object]";
-const ARRAY = "[object Array]";
+const ARRAY = "array";
 const BYTES = "bytes";
 /** The types a `oneOf` tells apart: `BYTES`, or what `typeOf` gives (plan-pooled-v1 §4.2). Every other kind is an object. */
 const TYPES: Partial<Record<IRNode["kind"], string>> = {
@@ -36,13 +36,15 @@ const TYPES: Partial<Record<IRNode["kind"], string>> = {
 };
 
 /**
- * `typeof`, and for objects their tag: Map, Date, typed arrays and boxed primitives are no struct values. A proxy that
- * is revoked or throws instead of answering has no type, so no node accepts it.
+ * `typeof`, and for objects `ARRAY`, nothing for a view, or their tag. Any object can choose its tag, so an array and a
+ * view are told by what they are, and no tag equals `ARRAY`. For the others the tag tells: Map, Date and boxed
+ * primitives are no struct values. A proxy that is revoked or throws instead of answering has no type, so no node
+ * accepts it.
  */
 const typeOf = (x: unknown): string => {
   if (typeof x !== "object") return typeof x;
   try {
-    return Array.isArray(x) ? ARRAY : Object.prototype.toString.call(x);
+    return Array.isArray(x) ? ARRAY : ArrayBuffer.isView(x) ? "" : Object.prototype.toString.call(x);
   } catch {
     return "";
   }
@@ -154,7 +156,7 @@ export function pooledEncoder(
   /** A list of numbers is `numeric`: a typed array is one too, and is written like the plain array of its numbers. */
   const list = (write: Write, length?: number, numeric?: boolean): Write => (value, depth) => {
     const x = value as unknown[];
-    const count = (numeric && ArrayBuffer.isView(x) ? typedArrayLengthOf(x) : typeOf(x) === ARRAY ? x.length : -1) as number;
+    const count = (numeric && ArrayBuffer.isView(x) ? numbersLengthOf(x) : typeOf(x) === ARRAY ? x.length : -1) as number;
     // a proxy can report anything
     if (count !== count >>> 0) fail("type");
     const child = below(depth);
@@ -163,12 +165,12 @@ export function pooledEncoder(
     try {
       while (write === float64 && child && i < count) {
         // Finite numbers are written here without a call for each, which takes half the time, as far as there is room.
-        // The one that ends this loop, the last one at the latest, is written like any other element: that makes room
-        // or fails.
+        // The one behind them, the last one at the latest, is written like any other element, which makes room.
         const stop = Math.min(count - 1, i + (b.length - SLACK - n) / 8);
         for (; i < stop; n += 8, i++) {
           const y = x[i] as number;
-          if (!Number.isFinite(y)) break;
+          // fails with the value that was read: a getter may give another one next time
+          if (!Number.isFinite(y)) float64(y, child);
           view.setFloat64(n, y + 0, true);
         }
         room(0);

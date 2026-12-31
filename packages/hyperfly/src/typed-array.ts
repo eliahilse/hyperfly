@@ -25,11 +25,13 @@ export function checkEmptyBytes(value: Uint8Array): void {
   typedArraySet.call(empty, value, 0);
 }
 
-/** The real length of a typed array of any realm, or undefined for a detached one and for any other value. */
-export function typedArrayLengthOf(value: unknown): number | undefined {
+/** The real length of a typed array of numbers of any realm, or undefined for a detached one and for any other value. */
+export function numbersLengthOf(value: unknown): number | undefined {
   try {
     // the getter throws for a value without the slots, and the constructor for a detached buffer, which has length zero
-    return (typedArrayLength.call(value) as number) || new Uint8Array(value as Uint8Array).length;
+    const length = (typedArrayLength.call(value) as number) || new Uint8Array(value as Uint8Array).length;
+    // BigInt64Array and BigUint64Array hold no numbers
+    return (typedArrayTag.call(value) as string).startsWith("Big") ? undefined : length;
   } catch {
     return undefined;
   }

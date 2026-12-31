@@ -123,12 +123,12 @@ export function pooledDecoder(
     try {
       if (count && !child) fail("depth");
       if (read === float64) {
-        // Numbers are read here without a call for each, which takes half the time. The first one that is wrong or cut
-        // off is left to the loop below, which fails there.
+        // Numbers are read here without a call for each, which takes half the time. One that is cut off is left to the
+        // loop below, which fails there.
         const numbers = data();
         for (; i < count && p + 8 <= end; p += 8) {
           const x = numbers.getFloat64(p, true);
-          if (x - x !== 0 || Object.is(x, -0)) break;
+          if (x - x !== 0 || Object.is(x, -0)) fail("float");
           out[i++] = x;
         }
       }

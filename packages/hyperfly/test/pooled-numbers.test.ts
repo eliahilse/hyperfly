@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import vectors from "../../../spec/vectors/pooled.json" with { type: "json" };
-import { compileIR, HyperflyError, type IRField, type IRNode, type Limits } from "../src/index.js";
+import { encodeFor, negotiate } from "../src/http.js";
+import { CodecRegistry, compileIR, HyperflyError, type IRField, type IRNode, type Limits } from "../src/index.js";
 import { pooledReader, pooledWriter, type PooledReaderOptions } from "../src/pooled.js";
 import { mulberry32, randomIR, randomValue } from "./pooled-random.js";
 import { loadableIR } from "./pooled-support.js";
@@ -12,7 +13,7 @@ import { fromHex } from "./vector-values.js";
 const F: IRNode = { kind: "float64" };
 const I: IRNode = { kind: "int" };
 const S: IRNode = { kind: "string" };
-const list = (element: IRNode, length?: number): IRNode => (length === undefined ? { kind: "array", element } : { kind: "array", element, length });
+const list = (element: IRNode, length?: number): Extract<IRNode, { kind: "array" }> => (length === undefined ? { kind: "array", element } : { kind: "array", element, length });
 const struct = (...fields: IRField[]): IRNode => ({ kind: "struct", fields });
 const ints = (min?: number, max?: number): IRNode => list({ kind: "int", ...(min === undefined ? {} : { min }), ...(max === undefined ? {} : { max }) });
 const typedLists: PooledReaderOptions = { float64Arrays: true };
@@ -156,8 +157,42 @@ describe("writing typed arrays as lists of numbers", () => {
       expect(write(ir, typed)).toBe("type $: type");
       expect(write(ir, new Float64Array(0))).toBe("type $: type");
     }
-    const others = [new BigInt64Array(2), new BigUint64Array(0), new DataView(new ArrayBuffer(8)), new ArrayBuffer(8), { length: 1, 0: 1 }, { [Symbol.toStringTag]: "Float64Array", length: 0 }, new Proxy(typed, {})];
-    for (const ir of [list(F), list(I)]) for (const value of others) expect(write(ir, value)).toStartWith("type ");
+    const others = [new DataView(new ArrayBuffer(8)), new ArrayBuffer(8), { length: 1, 0: 1 }, { [Symbol.toStringTag]: "Float64Array", length: 0 }, new Proxy(typed, {})];
+    for (const ir of [list(F), list(I)]) for (const value of others) expect(write(ir, value)).toBe("type $: type");
+  });
+
+  test("an array of bigints is type itself, before any limit and whatever its length", () => {
+    const foreign = runInNewContext("BigInt64Array.of(1n, 2n)") as BigInt64Array;
+    const either = (element: IRNode): IRNode => ({ kind: "oneOf", variants: [list(element), S] });
+    for (const value of [new BigInt64Array(2), new BigUint64Array(2), new BigInt64Array(0), new BigUint64Array(0), foreign]) {
+      for (const ir of [list(F), list(I), list(F, 1), either(F), either(I)]) {
+        for (const limits of [undefined, { maxItems: 1 }, { maxTotalItems: 1 }, { maxDepth: 0 }]) expect(write(ir, value, limits)).toBe("type $: type");
+      }
+    }
+    // a limit would send the value out as JSON instead
+    const codec = compileIR(list(F), { plan: "pooled", limits: { maxItems: 1 } });
+    const fallbacks: string[] = [];
+    const send = () => encodeFor(negotiate(codec.fingerprint, new CodecRegistry([codec])), new BigInt64Array(2), { onFallback: (error) => fallbacks.push(error.code) });
+    expect(send).toThrow(failure("type"));
+    expect(fallbacks).toEqual([]);
+  });
+
+  test("an element is read once in a pass, wherever it stands and whatever it is", () => {
+    for (const ir of [list(F), list(I)]) {
+      for (const at of [0, 1, 2]) {
+        for (const [wrong, code] of [[NaN, ir.element === F ? "float" : "type"], ["1", "type"]] as const) {
+          let reads = 0;
+          // the message is written twice when the first try fails, so a third read would see a number that fits
+          const value = Object.defineProperty([0, 1, 2], at, { get: () => (reads++ < 2 ? wrong : 1) });
+          expect(outcome(() => pooledWriter(schemaOf(ir)).write(value))).toBe(`${code} $[${at}]: ${code}`);
+          expect(reads).toBe(2);
+        }
+        let reads = 0;
+        const value = Object.defineProperty([0, 1, 2], at, { get: () => (reads++, 1) });
+        expect(outcome(() => pooledWriter(schemaOf(ir)).write(value))).toBe(outcome(() => pooledWriter(schemaOf(ir)).write([0, 1, 2].map((y, i) => (i === at ? 1 : y)))));
+        expect(reads).toBe(1);
+      }
+    }
   });
 
   test("a oneOf takes a Uint8Array as bytes alone and every other class as an array", () => {
