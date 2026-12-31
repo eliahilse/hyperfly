@@ -202,6 +202,40 @@ describe("pooled values of a host", () => {
     expect(trip({ kind: "array", element: F }, array)).toEqual([1]);
   });
 
+  test("a tag makes no list of an object, and nothing but bytes and numbers of a view", () => {
+    const claim = (tag: string, value: object): object => Object.defineProperty(value, Symbol.toStringTag, { value: tag, configurable: true });
+    const gone = new Float64Array(2);
+    structuredClone(gone.buffer, { transfer: [gone.buffer] });
+    class Short extends Float64Array { override get length() { return 1; } }
+    const array = (element: IRNode): IRNode => ({ kind: "array", element });
+    const maybe: IRNode = { kind: "nullable", inner: F };
+    const x = struct(field("x", F, optional));
+    const lists = [array(S), array(maybe), array(x), { kind: "json" } as const, { kind: "oneOf", variants: [array(maybe), S] } as const];
+    const objects: IRNode[] = [
+      x, struct(), { kind: "map", value: F }, { kind: "json" }, { kind: "union", tag: "k", variants: [{ name: "a", type: x }] },
+      { kind: "oneOf", variants: [x, F] }, { kind: "oneOf", variants: [{ kind: "map", value: F }, F] },
+    ];
+    const views = (): object[] => [new Float64Array([1]), new Short([1, 2, 3]), gone, new Uint8Array(1), new Uint8Array(0), new BigInt64Array(1), new DataView(new ArrayBuffer(8))]
+      .map((view) => (view === gone ? view : Object.assign(view, { x: 1, k: "a" })));
+    for (const tag of ["Array", "Object", "Uint8Array", "Float64Array"]) {
+      for (const node of [...lists, ...objects]) for (const view of views()) expect(() => writerOf(node).write(claim(tag, view))).toThrow(failure("type", "$: type"));
+    }
+    for (const make of [() => ({ length: 1, 0: null }), () => ({ length: 0 }), () => new Map(), () => new Date(0)]) {
+      for (const node of [...lists, array(F), array(I)]) expect(() => writerOf(node).write(claim("Array", make()))).toThrow(failure("type", "$: type"));
+    }
+    // an object that claims to be bytes is neither bytes nor an object
+    for (const node of [...lists, ...objects, array(F), { kind: "bytes" } as const, { kind: "oneOf", variants: [{ kind: "bytes" }, x] } as const]) {
+      expect(() => writerOf(node).write(claim("Uint8Array", { x: 1, k: "a", length: 0 }))).toThrow(failure("type", "$: type"));
+    }
+    // what a value is counts, so a real array or typed array may claim anything
+    for (const tag of ["Object", "Uint8Array", "Map"]) {
+      expect(trip(array(maybe), claim(tag, [1, null]))).toEqual([1, null]);
+      expect(trip({ kind: "json" }, claim(tag, [1, null]))).toEqual([1, null]);
+      expect(trip(array(F), claim(tag, new Short([1, 2, 3])))).toEqual([1, 2, 3]);
+      expect(trip({ kind: "oneOf", variants: [array(F), x] }, claim(tag, new Short([1, 2, 3])))).toEqual([1, 2, 3]);
+    }
+  });
+
   test("a length no array can have is type, and takes nothing off the item count", () => {
     const lying = (length: unknown): unknown => new Proxy([1, 2], { get: (target, key, receiver) => (key === "length" ? length : Reflect.get(target, key, receiver) as unknown) });
     for (const node of [{ kind: "array", element: F }, { kind: "json" }] as const) {

@@ -94,8 +94,8 @@ schemas and the other plans do not have:
 | `{ kind: "defs", defs, root }`, `{ kind: "ref", name }` | Named nodes, for types that contain themselves. |
 
 `compileIR(ir, { plan: "pooled" })` gives a codec like any other, for registries and HTTP too. For a browser there is
-`hyperfly/pooled`, which leaves out everything but the plan itself: a reader and a writer of about 3 KB each,
-minified and gzipped, 5 KB together. It does not check schemas, so check them where you build:
+`hyperfly/pooled`, which leaves out everything but the plan itself: a reader of about 3 KB and a writer of about 4 KB,
+minified and gzipped, 5.5 KB together. It does not check schemas, so check them where you build:
 
 ```ts
 // build step
@@ -155,6 +155,25 @@ message has to be started over. Options of `pooledWriter`:
 | `nonFiniteAsNull: true` | `false` | Writes `NaN` and the infinities as null in a nullable `float64`, as `JSON.stringify` does. |
 | `nullAsAbsent: true` | `false` | Leaves out a null in an optional field that does not admit null. The null is lost. |
 | `limits` | [defaults](#limits) | Also an option of `pooledReader`. |
+
+### Lists of numbers
+
+Writing takes a typed array of numbers wherever the schema has an `array` of `float64` or `int`, from `pooledWriter` and
+from a codec alike. The bytes and the errors are those of the plain array of the same numbers. A `BigInt64Array`, a
+`DataView`, and a typed array in place of any other list are `type`. In a `oneOf` a `Uint8Array` is always bytes, so it is
+`type` where the only fitting variant is an `array`; every other typed array counts as an array there.
+
+**Over HTTP, keep lists of numbers in plain arrays.** The JSON fallback of `hyperfly/http` does not take typed arrays as
+lists: it writes a `Uint8Array` as base64, which the other side then refuses with `json`, and fails with `json` on every
+other one. Such a value works while the answer is binary and breaks for the first client that gets JSON.
+
+Reading returns plain arrays. With the option `float64Arrays: true`, `pooledReader` returns every `array` of `float64` as
+a `Float64Array` with a buffer of its own, never a view of the message. Ask for it when the program needs typed arrays
+anyway: it saves the conversion, but it is not always faster to read. In Bun a `Float64Array` is ahead of an array
+from about 10 numbers on. In Node, where creating a typed array is expensive, lists below about 1,000 numbers read faster
+as arrays, and longer ones take the same time. Writing takes the same time from either.
+
+### Deep values
 
 Trees deeper than 64 levels need a higher `maxDepth` on both sides, and many repeats of long strings a higher
 `maxByteAmplification`. Reading and writing recurse, and the default stack of Node 24 holds about 2,000 levels: a body

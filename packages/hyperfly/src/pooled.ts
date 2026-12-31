@@ -2,11 +2,12 @@ import { checkHeader, envelopeHeader } from "./envelope.js";
 import { HyperflyError } from "./errors.js";
 import type { IRNode } from "./ir.js";
 import { DEFAULT_LIMITS, type Limits } from "./limits.js";
-import { pooledDecoder } from "./pooled-reader.js";
+import { pooledDecoder, type PooledReadOptions } from "./pooled-reader.js";
 import { pooledEncoder, type PooledWriteOptions } from "./pooled-writer.js";
 
 export { DecodeError, EncodeError, FingerprintMismatchError, HyperflyError, type ErrorCode } from "./errors.js";
 export type { Limits } from "./limits.js";
+export type { PooledReadOptions } from "./pooled-reader.js";
 export type { PooledWriteOptions } from "./pooled-writer.js";
 
 /**
@@ -22,16 +23,21 @@ export interface PooledSchema {
   readonly plan?: string;
 }
 
-/** Options of `pooledReader`. */
-export interface PooledReaderOptions {
+interface LimitOptions {
   /** Resource caps; omitted entries use the defaults of `DEFAULT_LIMITS` (plan-pooled-v1 §7). */
   limits?: Partial<Limits>;
 }
 
-/** Options of `pooledWriter`. */
-export interface PooledWriterOptions extends PooledReaderOptions, PooledWriteOptions {}
+/** Options of `pooledReader`. */
+export interface PooledReaderOptions extends LimitOptions, PooledReadOptions {}
 
-/** Writes envelopes of one schema. It keeps one buffer, as large as its largest message. */
+/** Options of `pooledWriter`. */
+export interface PooledWriterOptions extends LimitOptions, PooledWriteOptions {}
+
+/**
+ * Writes envelopes of one schema. It keeps one buffer, as large as its largest message. An `array` of `float64` or `int`
+ * also takes a typed array of numbers and gives the bytes and errors of the plain array of the same numbers.
+ */
 export interface PooledWriter<T = unknown> {
   /** Encodes a value into a new envelope. */
   write(value: T): Uint8Array;
@@ -44,7 +50,7 @@ export interface PooledWriter<T = unknown> {
   writeInto(value: T, alloc: (size: number) => Uint8Array): number;
 }
 
-function limitsOf(options: PooledReaderOptions): Limits {
+function limitsOf(options: LimitOptions): Limits {
   const limits: Record<string, number> = { ...DEFAULT_LIMITS };
   for (const [key, value] of Object.entries(options.limits ?? {})) {
     if (value === undefined) continue;
@@ -62,7 +68,7 @@ function headerOf({ plan = "pooled", fingerprint }: PooledSchema): Uint8Array {
 
 /** Compiles a reader of envelopes: it checks the header and fingerprint, then decodes the complete body. */
 export function pooledReader<T = unknown>(schema: PooledSchema, options: PooledReaderOptions = {}): (bytes: Uint8Array) => T {
-  const decode = pooledDecoder(schema.ir as IRNode, limitsOf(options));
+  const decode = pooledDecoder(schema.ir as IRNode, limitsOf(options), options);
   const header = headerOf(schema);
   return (bytes) => {
     checkHeader(bytes, header);

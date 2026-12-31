@@ -7,6 +7,12 @@ type Struct = Record<string, unknown>;
 /** Reads one value at a depth. A union tells its variant the tag and its value, the first field of the object. */
 type Read = (depth: number, tag?: string, name?: string) => unknown;
 
+/** What a decoder returns for lists of numbers. */
+export interface PooledReadOptions {
+  /** Returns every `array` of `float64` as a Float64Array with a buffer of its own. Default: false. */
+  float64Arrays?: boolean;
+}
+
 /** Text blocks below this many bytes are converted here: a call into the platform costs as much as about 12 characters. */
 const SHORT = 12;
 
@@ -17,7 +23,11 @@ const SHORT = 12;
  * Bodies may be tiny and frequent, so a call pays only for what its body holds: no view, array or conversion of text
  * before something needs it.
  */
-export function pooledDecoder(ir: IRNode, limits: Limits): (bytes: Uint8Array, start: number) => unknown {
+export function pooledDecoder(
+  ir: IRNode,
+  limits: Limits,
+  { float64Arrays }: PooledReadOptions = {},
+): (bytes: Uint8Array, start: number) => unknown {
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   let b: Uint8Array;
   let view: DataView | undefined;
@@ -63,9 +73,9 @@ export function pooledDecoder(ir: IRNode, limits: Limits): (bytes: Uint8Array, s
     const half = ((c & 127) >> 1) + (c < 128 ? 0 : rest() * 64);
     return integer(c & 1 ? -half - 1 : half);
   };
+  const data = (): DataView => (view ??= new DataView(b.buffer, b.byteOffset));
   const float64 = (): number => {
-    view ??= new DataView(b.buffer, b.byteOffset);
-    const x = view.getFloat64(skip(8), true);
+    const x = data().getFloat64(skip(8), true);
     return x - x !== 0 || Object.is(x, -0) ? fail("float") : x;
   };
   const flag = (): boolean => {
@@ -107,10 +117,22 @@ export function pooledDecoder(ir: IRNode, limits: Limits): (bytes: Uint8Array, s
 
   const list = (read: Read, length?: number): Read => (depth) => {
     const child = below(depth);
-    const out = new Array<unknown>(enter(length ?? uvarint()));
+    const count = enter(length ?? uvarint());
+    const out = new (float64Arrays && read === float64 ? Float64Array : Array)(count) as unknown[];
     let i = 0;
     try {
-      for (; i < out.length; i++) out[i] = read(child || fail("depth"));
+      if (count && !child) fail("depth");
+      if (read === float64) {
+        // Numbers are read here without a call for each, which takes half the time. One that is cut off is left to the
+        // loop below, which fails there.
+        const numbers = data();
+        for (; i < count && p + 8 <= end; p += 8) {
+          const x = numbers.getFloat64(p, true);
+          if (x - x !== 0 || Object.is(x, -0)) fail("float");
+          out[i++] = x;
+        }
+      }
+      for (; i < count; i++) out[i] = read(child);
     } catch (e) {
       within(e, `[${i}]`);
     }

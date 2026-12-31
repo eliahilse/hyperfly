@@ -2,7 +2,7 @@ import { EncodeError } from "./errors.js";
 import type { IRNode } from "./ir.js";
 import type { Limits } from "./limits.js";
 import { admitsNull, compile, fail, Fault, isStackOverflow, layoutOf, resolver, utf8Size, within, type Field } from "./pooled-schema.js";
-import { isUint8Array } from "./typed-array.js";
+import { isUint8Array, numbersLengthOf } from "./typed-array.js";
 
 /** What an encoder does with values that `JSON.stringify` would let pass. */
 export interface PooledWriteOptions {
@@ -22,7 +22,7 @@ type Write = (value: unknown, depth: number, tag?: string) => void;
 const SLACK = 64;
 
 const OBJECT = "[object Object]";
-const ARRAY = "[object Array]";
+const ARRAY = "array";
 const BYTES = "bytes";
 /** The types a `oneOf` tells apart: `BYTES`, or what `typeOf` gives (plan-pooled-v1 §4.2). Every other kind is an object. */
 const TYPES: Partial<Record<IRNode["kind"], string>> = {
@@ -36,13 +36,15 @@ const TYPES: Partial<Record<IRNode["kind"], string>> = {
 };
 
 /**
- * `typeof`, and for objects their tag: Map, Date, typed arrays and boxed primitives are no struct values. A proxy that
- * is revoked or throws instead of answering has no type, so no node accepts it.
+ * `typeof`, and for objects `ARRAY`, nothing for a view, or their tag. Any object can choose its tag, so an array and a
+ * view are told by what they are, and no tag equals `ARRAY`. For the others the tag tells: Map, Date and boxed
+ * primitives are no struct values. A proxy that is revoked or throws instead of answering has no type, so no node
+ * accepts it.
  */
 const typeOf = (x: unknown): string => {
   if (typeof x !== "object") return typeof x;
   try {
-    return Array.isArray(x) ? ARRAY : Object.prototype.toString.call(x);
+    return Array.isArray(x) ? ARRAY : ArrayBuffer.isView(x) ? "" : Object.prototype.toString.call(x);
   } catch {
     return "";
   }
@@ -151,16 +153,30 @@ export function pooledEncoder(
     }
   };
 
-  const list = (write: Write, length?: number): Write => (value, depth) => {
-    if (typeOf(value) !== ARRAY) fail("type");
+  /** A list of numbers is `numeric`: a typed array is one too, and is written like the plain array of its numbers. */
+  const list = (write: Write, length?: number, numeric?: boolean): Write => (value, depth) => {
     const x = value as unknown[];
-    const count = x.length;
+    const count = (numeric && ArrayBuffer.isView(x) ? numbersLengthOf(x) : typeOf(x) === ARRAY ? x.length : -1) as number;
     // a proxy can report anything
     if (count !== count >>> 0) fail("type");
     const child = below(depth);
     enter(count, length);
     let i = 0;
     try {
+      while (write === float64 && child && i < count) {
+        // Finite numbers are written here without a call for each, which takes half the time, as far as there is room.
+        // The one behind them, the last one at the latest, is written like any other element, which makes room.
+        const stop = Math.min(count - 1, i + (b.length - SLACK - n) / 8);
+        for (; i < stop; n += 8, i++) {
+          const y = x[i] as number;
+          // fails with the value that was read: a getter may give another one next time
+          if (!Number.isFinite(y)) float64(y, child);
+          view.setFloat64(n, y + 0, true);
+        }
+        room(0);
+        float64(x[i], child);
+        i++;
+      }
       for (; i < count; i++) {
         room(0);
         write(x[i], child || fail("depth"));
@@ -247,7 +263,7 @@ export function pooledEncoder(
         if (present) value(x, below(depth) || fail("depth"));
       };
     },
-    array: ({ element, length }) => list(write(element), length),
+    array: ({ element, length }) => list(write(element), length, TYPES[resolve(element).kind] === "number"),
     map: ({ value }) => record(write(value)),
     json: () => json,
     oneOf: ({ variants }) => {
@@ -257,7 +273,9 @@ export function pooledEncoder(
         return node.kind === "literal" ? typeof node.value : (TYPES[node.kind] ?? OBJECT);
       });
       return (x, depth) => {
-        const i = types.indexOf(isUint8Array(x) ? BYTES : typeOf(x));
+        // A Uint8Array is bytes whatever the variants are, since the class of a value is its own (plan-pooled-v1 §4.2).
+        // Every other view counts as an array, and an array node that does not take it fails with the same code.
+        const i = types.indexOf(isUint8Array(x) ? BYTES : ArrayBuffer.isView(x) ? ARRAY : typeOf(x));
         if (i < 0) fail("type");
         uvarint(i);
         writes[i]!(x, depth);
