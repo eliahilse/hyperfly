@@ -5,7 +5,6 @@ use crate::record::{Access, Record};
 use crate::Target;
 use proc_macro2::TokenStream;
 use quote::{quote, ToTokens};
-use syn::ext::IdentExt;
 use syn::{DataStruct, Error, Fields, Index, Member, Result, Type};
 
 pub fn expand(target: &Target, data: DataStruct) -> Result<TokenStream> {
@@ -37,7 +36,10 @@ pub fn expand(target: &Target, data: DataStruct) -> Result<TokenStream> {
 
 fn named(target: &Target, record: &Record) -> TokenStream {
     let lib = &target.lib;
-    let name = target.ident.unraw().to_string();
+    let node = target.node(
+        "named",
+        quote!(|shapes| #lib::Node::Struct(<Self as #lib::Fields>::fields(shapes))),
+    );
     let base = target
         .attrs
         .fallback
@@ -60,9 +62,7 @@ fn named(target: &Target, record: &Record) -> TokenStream {
             type Identity = #identity;
 
             fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
-                shapes.named::<Self>(#name, |shapes| {
-                    #lib::Node::Struct(<Self as #lib::Fields>::fields(shapes))
-                })
+                #node
             }
             fn view(&self) -> #lib::Ref<'_> {
                 #lib::Ref::Struct(self)
@@ -195,8 +195,8 @@ fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
     // The other fields start anew with every value that is read, whatever was there before.
     let others = !beside.is_empty();
     let clear = others.then(|| quote!(*self = <Self as #lib::Typed>::blank();));
-    let name = target.ident.unraw().to_string();
     let encoded = quote!(<#ty as #lib::Encode>);
+    let node = target.node("wrapper", quote!(#encoded::node));
     let ty = quote!(<#ty as #lib::Typed>);
     let identity = target.identity();
     let encode = target.implement(
@@ -209,7 +209,7 @@ fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
             type Identity = #identity;
 
             fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
-                shapes.wrapper::<Self>(#name, #encoded::node)
+                #node
             }
             fn field_node(shapes: &mut #lib::Shapes) -> #lib::Node {
                 #encoded::field_node(shapes)

@@ -186,6 +186,10 @@ struct Page<'a> {
 TypedCodec::<Page>::new(Limits::default())?.encode(&Page { title, lines })?;
 ```
 
+A definition is called what its type is called in Rust, and its name is part of
+the fingerprint. When a borrowed type stands for an owned one, or when a Rust
+type is renamed, `#[hyperfly(name = "Page")]` says the name instead.
+
 The `serde_json` feature adds `serde_json::Number` as a `float64`, `Value` as a
 `json` and `Map<String, Value>` as a map of them. An integral `Number` reads
 back as an integer, as it does from JSON text. The `indexmap` feature adds

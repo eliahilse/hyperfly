@@ -52,7 +52,7 @@ pub enum Place {
 impl Place {
     /// The attributes of serde and those of hyperfly.
     fn allowed(self) -> (&'static [&'static str], &'static [&'static str]) {
-        const BOTH: &[&str] = &["bound", "crate", "ignore_serde"];
+        const BOTH: &[&str] = &["bound", "crate", "ignore_serde", "name"];
         match self {
             Place::Struct => (
                 &[
@@ -64,7 +64,7 @@ impl Place {
                     "crate",
                     "expecting",
                 ],
-                &["bound", "crate", "ignore_serde", "only"],
+                &["bound", "crate", "ignore_serde", "name", "only"],
             ),
             Place::Wrapper => (
                 &[
@@ -93,7 +93,10 @@ impl Place {
                 ],
                 BOTH,
             ),
-            Place::Converted => (&[], &["bound", "crate", "ignore_serde", "via", "blank"]),
+            Place::Converted => (
+                &[],
+                &["bound", "crate", "ignore_serde", "name", "via", "blank"],
+            ),
             Place::Record => (
                 &["rename", "rename_all", "skip", "other", "bound"],
                 &["blank", "ignore_serde", "only"],
@@ -245,6 +248,8 @@ pub struct Attrs {
 
     pub ignore_serde: bool,
     pub krate: Option<Path>,
+    /// The name of the type as a definition of a schema.
+    pub name: Option<LitStr>,
     pub bound: Option<WhereClause>,
     pub via: Option<Type>,
     pub finite: bool,
@@ -445,6 +450,13 @@ impl Attrs {
         match key.as_deref() {
             Some("ignore_serde") => self.ignore_serde = true,
             Some("crate") => self.krate = Some(parsed(meta)?),
+            Some("name") => {
+                let name = text(meta)?;
+                if name.value().is_empty() {
+                    return Err(Error::new(name.span(), "a definition needs a name"));
+                }
+                self.name = Some(name);
+            }
             Some("bound") => {
                 let text = text(meta)?;
                 self.bound = Some(syn::parse_str(&format!("where {}", text.value())).map_err(
@@ -469,7 +481,7 @@ impl Attrs {
             _ => {
                 return Err(meta.error(
                     "expected `skip`, `only`, `required`, `keep_null`, `via`, \
-                     `null_if_not_finite`, `ignore_serde`, `blank`, `bound` or `crate`",
+                     `null_if_not_finite`, `ignore_serde`, `name`, `blank`, `bound` or `crate`",
                 ))
             }
         }

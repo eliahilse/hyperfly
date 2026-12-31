@@ -228,7 +228,6 @@ fn blank_variant<'v, 't>(variants: &'v [Variant<'t>], own: &Ident) -> &'v Varian
 
 fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident]) -> TokenStream {
     let lib = &target.lib;
-    let name = target.ident.unraw().to_string();
     let count = Literal::usize_unsuffixed(variants.len());
     let names = variants.iter().map(|variant| &variant.name);
 
@@ -259,6 +258,8 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
             quote!(#lib::Node::OneOf(::std::vec![#(#nodes),*]))
         }
     };
+
+    let node = target.node("named", quote!(|shapes| #node));
 
     let blank = blank_variant(variants, &target.ident);
     let (blank_value, depths) = {
@@ -340,7 +341,7 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
             type Identity = #identity;
 
             fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
-                shapes.named::<Self>(#name, |shapes| #node)
+                #node
             }
             fn view(&self) -> #lib::Ref<'_> {
                 const { #asserts };

@@ -95,6 +95,11 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 ///
 /// The rest is rarely needed:
 ///
+/// - `#[hyperfly(name = "Name")]` on a type: its name as a definition, in place of the Rust one. A
+///   type that a schema uses more than once, or that contains itself, is a definition, and its name
+///   is part of the fingerprint: without this, renaming the Rust type changes it. Two types that say
+///   one name are one definition. They need the same schema, or a codec refuses them with
+///   [`ErrorCode::Ir`](https://docs.rs/hyperfly-core/latest/hyperfly_core/enum.ErrorCode.html).
 /// - `#[hyperfly(blank)]` on a variant, `#[hyperfly(blank = "path")]` on a field or a type: the
 ///   value that is read over. By itself a type picks an empty one. Say it for a type with
 ///   `try_from` that has no `Default`, and for an enum the compiler reports a cycle in: every
@@ -121,8 +126,9 @@ pub fn derive_typed(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// `borrow`, `skip_deserializing`, `from`, `try_from` and the `deserialize` half of a `rename`. A
 /// field with `skip_serializing` is not in the schema, and `into` needs no way back.
 ///
-/// The peer that reads needs the same schema. A definition carries the name of its Rust type, so
-/// two types that stand for each other need the same name where a schema uses them more than once.
+/// The peer that reads needs the same schema. A type that a schema uses more than once becomes a
+/// definition, which has the name of the Rust type. So two types that stand for each other need one
+/// name: `#[hyperfly(name = "Paragraph")]` on both `Paragraph` and `ParagraphRef<'a>`.
 #[proc_macro_derive(Encode, attributes(serde, hyperfly))]
 pub fn derive_encode(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = syn::parse_macro_input!(input as DeriveInput);
@@ -151,6 +157,23 @@ impl Target {
         quote! {
             #[automatically_derived]
             impl #parameters #lib::#name for #ident #arguments #bounds { #body }
+        }
+    }
+
+    /// An expression for the schema of the type. `build` makes it, and `method` of the shapes takes
+    /// care of its name.
+    fn node(&self, method: &str, build: TokenStream) -> TokenStream {
+        let method = Ident::new(method, proc_macro2::Span::call_site());
+        match &self.attrs.name {
+            Some(name) => quote! {{
+                let node = shapes.#method::<Self>(#name, #build);
+                shapes.say::<Self>();
+                node
+            }},
+            None => {
+                let name = self.ident.unraw().to_string();
+                quote!(shapes.#method::<Self>(#name, #build))
+            }
         }
     }
 
@@ -288,7 +311,7 @@ fn generate(target: &Target, data: Data) -> Result<TokenStream> {
 /// A type that travels as another one.
 fn convert(target: &Target, via: &Type, infallible: bool) -> TokenStream {
     let lib = &target.lib;
-    let name = target.ident.unraw().to_string();
+    let node = target.node("wrapper", quote!(<#via as #lib::Encode>::node));
     let (blank, depth) = match &target.attrs.blank {
         Some(Fallback::Path(path)) => (quote!(#path()), quote!(1)),
         None if infallible => (
@@ -309,7 +332,7 @@ fn convert(target: &Target, via: &Type, infallible: bool) -> TokenStream {
             type Identity = #identity;
 
             fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
-                shapes.wrapper::<Self>(#name, <#via as #lib::Encode>::node)
+                #node
             }
             fn view(&self) -> #lib::Ref<'_> {
                 const { #lib::assert_via::<#via>() };

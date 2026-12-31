@@ -283,6 +283,28 @@ fn an_attribute_without_a_meaning_is_refused_by_name() {
 }
 
 #[test]
+fn a_name_belongs_to_a_type() {
+    for source in [
+        "struct S { a: u8 }",
+        "struct S(u8);",
+        "enum E { A }",
+        r#"#[serde(tag = "t")] enum E { A { a: u8 } }"#,
+        r#"#[hyperfly(via = "X")] struct S { a: u8 }"#,
+    ] {
+        accepted(&format!(r#"#[hyperfly(name = "Name")] {source}"#));
+    }
+    for source in [
+        r#"struct S { #[hyperfly(name = "Name")] a: u8 }"#,
+        r#"enum E { #[hyperfly(name = "Name")] A }"#,
+    ] {
+        let message = refused(source);
+        assert!(message.contains("`name`"), "{message}");
+    }
+    let message = refused(r#"#[hyperfly(name = "")] struct S { a: u8 }"#);
+    assert!(message.contains("needs a name"), "{message}");
+}
+
+#[test]
 fn every_refused_attribute_of_a_field_counts() {
     // The conversion answers `with`, and nothing answers the other one.
     let message = refused(&field(

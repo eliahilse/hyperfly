@@ -1,6 +1,11 @@
 use super::{schema, write, Encode, Reader, Typed};
-use crate::codec::{Codec, CompileOptions, HEADER_SIZE, MAGIC, WIRE_VERSION};
-use crate::ir::{fingerprint_of, Node, Plan};
+#[cfg(doc)]
+use crate::codec::Codec;
+use crate::codec::{HEADER_SIZE, MAGIC, WIRE_VERSION};
+use crate::ir::{
+    check_artifact_nesting, dismantle, fingerprint_of, serialize_artifact, validate_pooled, Node,
+    Plan,
+};
 use crate::wire::{Error, ErrorCode, Limits, Result};
 use std::fmt;
 use std::marker::PhantomData;
@@ -100,9 +105,16 @@ impl<T: Encode> TypedCodec<T> {
     }
 
     fn derive_fingerprint() -> Result<[u8; 16]> {
-        let options = CompileOptions::new().with_plan(Plan::Pooled);
-        let codec = Codec::compile(Self::schema(), options)?;
-        Ok(fingerprint_of(codec.artifact()))
+        let (schema, names) = schema::schema::<T>();
+        // What `Codec::compile` does up to here. A whole codec would bring its own reader and
+        // writer into the program.
+        let valid = names
+            .and_then(|()| check_artifact_nesting(&schema, None))
+            .and_then(|()| validate_pooled(&schema).map(drop));
+        let fingerprint =
+            valid.map(|()| fingerprint_of(&serialize_artifact(&schema, Plan::Pooled, None)));
+        dismantle(schema);
+        fingerprint
     }
 
     /// The schema of the type, for a peer in another language.
@@ -112,8 +124,11 @@ impl<T: Encode> TypedCodec<T> {
     ///
     /// assert_eq!(TypedCodec::<bool>::schema(), Node::Bool);
     /// ```
+    ///
+    /// It is one that [`Codec::compile`] refuses when two types say the same name with
+    /// `#[hyperfly(name = "…")]` and have different schemas; [`Self::new`] says which.
     pub fn schema() -> Node {
-        schema::schema::<T>()
+        schema::schema::<T>().0
     }
 
     /// Compares the fingerprint with the one of the type; meant for a test beside a constant
