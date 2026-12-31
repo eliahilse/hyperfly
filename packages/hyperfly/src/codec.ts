@@ -59,7 +59,8 @@ export interface Codec<T = unknown> {
   /**
    * Encode a value into an envelope. A struct value must be an object whose `Object.prototype.toString` tag is
    * `"[object Object]"` (plain objects, null-prototype objects and class instances); typed arrays, Map, Set, Date and
-   * boxed primitives fail with `type`.
+   * boxed primitives fail with `type`. Under the pooled plan an `array` of `float64` or `int` also takes a typed array
+   * of numbers.
    */
   encode(value: T): Uint8Array;
   /** Checks the envelope header and fingerprint, then decodes the complete body (wire-v0 §2). */

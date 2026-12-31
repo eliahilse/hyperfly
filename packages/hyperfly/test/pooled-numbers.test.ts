@@ -112,6 +112,8 @@ describe("writing typed arrays as lists of numbers", () => {
       }
     }
     expect(write(list(F), new Float64Array(3), { maxDepth: 0 })).toBe("depth $[0]: depth");
+    // no element, no depth
+    expect(write(list(F), new Float64Array(0), { maxDepth: 0 })).toBe(write(list(F), []));
     expect(write(list(F), new Float64Array(3), { maxItems: 2 })).toBe("limit $: limit");
   });
 
