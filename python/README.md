@@ -95,7 +95,7 @@ as `1.0` and decodes it as an int. The integer domain is checked before the boun
 
 Use `plan="pooled"` with raw IR when strings repeat across nested records. Each
 distinct string, including a map key, is written once per body. The decoder shares
-the resulting string across references. Pooled v1 is a prerelease layout.
+the resulting string across references.
 
 ```python
 from hyperfly import compile_ir, load_artifact
