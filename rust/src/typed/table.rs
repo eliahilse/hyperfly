@@ -235,4 +235,7 @@ impl Table {
 
     /// The table of a struct without fields.
     pub const EMPTY: &'static Table = &Table::new(&[], &[]);
+
+    /// The table of a struct with one field, which is required.
+    pub const ONE: &'static Table = &Table::new(&[0], &[Part::Field("", 0)]);
 }

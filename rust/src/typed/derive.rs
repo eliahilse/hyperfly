@@ -7,7 +7,7 @@ pub use super::table::{
     count, entries, holds, names, Part, Table, INDEX, NEEDED, NULLABLE, ON_NULL, OPTIONAL,
 };
 pub use super::view::{Entries, Items, Ref, Struct, Via};
-pub use super::{Class, Fields, Typed};
+pub use super::{Class, Fields, ReadFields, Typed};
 pub use crate::ir::{Field, Named, Node};
 use crate::wire::ErrorCode;
 use std::marker::PhantomData;
@@ -201,23 +201,26 @@ macro_rules! finite {
 
 finite! { f32 f64 }
 
-/// The flags of a field with `keep_null` whose inner option is a `T`. The blank value is the outer
+/// The flags of a field with `keep_null` that is an `Option<T>`. The blank value is the outer
 /// `None`, so the field must be told about a null, unless the null is one of the type itself.
 pub const fn kept<T: Typed>() -> u16 {
-    assert!(T::MAY_MISS, "`keep_null` is for an `Option<Option<T>>`");
+    assert!(
+        T::MAY_MISS || T::OWN_NULL,
+        "`keep_null` is for an `Option` of something that can be null itself, such as an `Option<Option<T>>`; an `Option` with one `None` does without"
+    );
     match T::NULLABLE {
         true => OPTIONAL | NULLABLE | ON_NULL,
         false => OPTIONAL,
     }
 }
 
-/// A field with `keep_null`: the outer `None` is a missing field and the inner one is null.
+/// A field with `keep_null`: `None` is a missing field, and the type inside has a null of its own.
 #[diagnostic::on_unimplemented(
-    message = "`keep_null` is for an `Option<Option<T>>`",
+    message = "`keep_null` needs a field that is an `Option` itself, whose `None` is the missing field",
     label = "this field is a `{Self}`"
 )]
 pub trait KeepNull {
-    /// The inner option, which is what travels.
+    /// The type inside, which is what travels.
     type Value: Typed;
     /// The field, to write it.
     fn kept(&self) -> Ref<'_>;
@@ -250,6 +253,71 @@ impl Struct for Unit {
     }
     fn at(&self, _: usize) -> Ref<'_> {
         Ref::Absent
+    }
+}
+
+/// What a variant of an enum with `content` is on the wire when it holds a `T`: a struct with one
+/// field, which has no attributes.
+pub struct Held<T>(PhantomData<T>);
+
+impl<T: Typed> Held<T> {
+    const PARTS: &'static [Part] = &Self::parts("");
+    /// The table of the struct.
+    pub const TABLE: &'static Table =
+        &Table::new(const { &entries::<1>(Self::PARTS) }, Self::PARTS);
+
+    const fn parts(name: &'static str) -> [Part; 1] {
+        [Part::Field(name, flags::<T>(Missing::Never, true, false))]
+    }
+
+    /// The schema of the field, which is called `name`.
+    pub fn fields(shapes: &mut Shapes, name: &'static str) -> Vec<Field> {
+        let mut fields = Vec::new();
+        shapes.field::<T>(&mut fields, &Self::parts(name), 0);
+        fields
+    }
+
+    /// Reads the struct.
+    #[inline(never)]
+    pub fn read(reader: &mut Reader<'_>) -> T {
+        let mut value = T::blank();
+        let mut walk = reader.fields(Self::TABLE);
+        while reader.next(&mut walk) != DONE {
+            value.read_field(reader);
+        }
+        value
+    }
+}
+
+/// The struct variants of an enum with `content`, whose own struct holds them.
+pub trait Below {
+    /// Which fields of the variant travel.
+    fn table(&self) -> &'static Table;
+    /// The field of the variant with this index of the table.
+    fn at(&self, index: usize) -> Ref<'_>;
+}
+
+/// The fields of a struct variant, as a struct.
+pub struct Inside<'a, T>(pub &'a T);
+
+impl<T: Below> Struct for Inside<'_, T> {
+    fn table(&self) -> &'static Table {
+        self.0.table()
+    }
+    fn at(&self, index: usize) -> Ref<'_> {
+        self.0.at(index)
+    }
+}
+
+/// The fields of a variant with several unnamed ones, as an array.
+pub struct List<'a, const N: usize>(pub [Ref<'a>; N]);
+
+impl<const N: usize> Items for List<'_, N> {
+    fn count(&self) -> usize {
+        N
+    }
+    fn item(&self, index: usize) -> Ref<'_> {
+        self.0.get(index).copied().unwrap_or(Ref::Null)
     }
 }
 

@@ -84,6 +84,7 @@ impl Place {
                     "rename_all",
                     "rename_all_fields",
                     "tag",
+                    "content",
                     "untagged",
                     "deny_unknown_fields",
                     "bound",
@@ -224,6 +225,7 @@ pub struct Attrs {
     pub rename_all: Option<Rule>,
     pub rename_all_fields: Option<Rule>,
     pub tag: Option<LitStr>,
+    pub content: Option<LitStr>,
     pub untagged: bool,
     pub flatten: bool,
     pub transparent: bool,
@@ -337,6 +339,10 @@ impl Attrs {
                 self.tag = Some(text(meta)?);
                 return Ok(());
             }
+            "content" => {
+                self.content = Some(text(meta)?);
+                return Ok(());
+            }
             "untagged" => {
                 self.untagged = true;
                 return Ok(());
@@ -390,7 +396,6 @@ impl Attrs {
                 "is a second name, and the schema has one; add `#[hyperfly(ignore_serde)]` when \
                  no peer writes it any more"
             }
-            "content" => "has no form in the schema; use `tag` alone or `untagged`",
             "skip_serializing" | "skip_deserializing" => {
                 "holds for one direction only; use `#[hyperfly(skip)]` for a field that never \
                  travels, or `#[hyperfly(ignore_serde)]` for one that always does"

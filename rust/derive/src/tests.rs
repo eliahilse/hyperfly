@@ -104,8 +104,11 @@ fn what_a_missing_field_reads_as_is_said_once() {
         "leaves it out",
     );
     refuse("#[hyperfly(required, keep_null)]", "missing field");
-    refuse(r#"#[hyperfly(keep_null, via = "Text")]"#, "converted");
-    refuse("#[hyperfly(keep_null, null_if_not_finite)]", "converted");
+    refuse(r#"#[hyperfly(keep_null, via = "Text")]"#, "is converted");
+    refuse(
+        "#[hyperfly(keep_null, null_if_not_finite)]",
+        "null would mean two things",
+    );
     // A missing field reads as its default, which the blank value would hide.
     refuse(
         r#"#[serde(default)] #[hyperfly(blank = "path")]"#,
@@ -191,8 +194,22 @@ fn enums_need_a_form_the_schema_has() {
     );
     accepted(&format!(r#"#[serde(tag = "kind")] {data}"#));
     accepted(r#"#[serde(untagged)] enum E { A(u8), B { x: u8 } }"#);
-    let message = refused(&format!(r#"#[serde(tag = "t", content = "c")] {data}"#));
+    accepted(&format!(r#"#[serde(tag = "t", content = "c")] {data}"#));
+    accepted(r#"#[serde(tag = "t", content = "c")] enum E { A(X, Y), B {}, C }"#);
+    let message = refused(&format!(r#"#[serde(content = "c")] {data}"#));
     assert!(message.contains("`content`"), "{message}");
+    assert!(message.contains("needs `tag`"), "{message}");
+    let message = refused(&format!(r#"#[serde(tag = "t", content = "t")] {data}"#));
+    assert!(message.contains("two names"), "{message}");
+    let message = refused(&format!(r#"#[serde(tag = "t", content = "0")] {data}"#));
+    assert!(message.contains("`0`"), "{message}");
+    let message = refused(r#"#[serde(tag = "t", content = "c")] enum E { A() }"#);
+    assert!(message.contains("unnamed fields"), "{message}");
+    let message =
+        refused(r#"#[serde(tag = "t", content = "c")] enum E { A(X, #[serde(skip)] Y) }"#);
+    assert!(message.contains("`skip`"), "{message}");
+    // A name below `content` is not beside the tag.
+    accepted(r#"#[serde(tag = "x", content = "c")] enum E { B { x: u8 } }"#);
     let message = refused("#[serde(untagged)] enum E { A(u8), B }");
     assert!(message.contains("null in JSON"), "{message}");
     let message = refused("#[serde(untagged)] enum E { A(u8) }");

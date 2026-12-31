@@ -1,12 +1,18 @@
 //! [`Typed`] for the types of the standard library.
 
 use super::derive::{entries, flags, Missing, Part, DONE};
-use super::{Class, Entries, Fields, Items, Reader, Ref, Shapes, Struct, Table, Typed};
+use super::view::Via;
+use super::{
+    hash, Class, Entries, Fields, Items, ReadFields, Reader, Ref, Shapes, Struct, Table, Typed,
+};
 use crate::ir::{Field, Node};
 use crate::wire::ErrorCode;
-use std::collections::{btree_map, hash_map, BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{btree_map, hash_map, BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash};
 use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
 
 impl Typed for bool {
     const CLASS: Class = Class::Boolean;
@@ -199,13 +205,104 @@ impl<T: Fields> Fields for Box<T> {
     fn fields(shapes: &mut Shapes) -> Vec<Field> {
         T::fields(shapes)
     }
-    fn read_at(&mut self, index: usize, reader: &mut Reader<'_>) {
-        T::read_at(self, index, reader);
-    }
     fn as_struct(&self) -> &dyn Struct {
         T::as_struct(self)
     }
 }
+
+impl<T: ReadFields> ReadFields for Box<T> {
+    fn read_at(&mut self, index: usize, reader: &mut Reader<'_>) {
+        T::read_at(self, index, reader);
+    }
+}
+
+/// A pointer that may be shared: a value that is read is always a new one.
+macro_rules! shared {
+    ($($type:ident)*) => { $(
+        impl<T: Typed> Typed for $type<T> {
+            const CLASS: Class = T::CLASS;
+            const MAY_MISS: bool = T::MAY_MISS;
+            const NULLABLE: bool = T::NULLABLE;
+            const BLANK_DEPTH: usize = 1 + T::BLANK_DEPTH;
+            const OWN_NULL: bool = T::OWN_NULL;
+
+            fn blank() -> Self {
+                $type::new(T::blank())
+            }
+            fn node(shapes: &mut Shapes) -> Node {
+                T::node(shapes)
+            }
+            fn field_node(shapes: &mut Shapes) -> Node {
+                T::field_node(shapes)
+            }
+            fn set_null(&mut self) {
+                let mut value = T::blank();
+                value.set_null();
+                *self = $type::new(value);
+            }
+            fn read(&mut self, reader: &mut Reader<'_>) {
+                *self = Self::take(reader);
+            }
+            fn take(reader: &mut Reader<'_>) -> Self {
+                $type::new(T::take(reader))
+            }
+            fn read_field(&mut self, reader: &mut Reader<'_>) {
+                let mut value = T::blank();
+                value.read_field(reader);
+                *self = $type::new(value);
+            }
+            fn view(&self) -> Ref<'_> {
+                T::view(self)
+            }
+            fn view_field(&self) -> Ref<'_> {
+                T::view_field(self)
+            }
+            fn null() -> Ref<'static> {
+                T::null()
+            }
+        }
+
+        // It cannot be flattened: what is shared cannot be filled one field at a time.
+        impl<T: Fields> Fields for $type<T> {
+            const NAMES: &'static [&'static str] = T::NAMES;
+            const TABLE: &'static Table = T::TABLE;
+
+            fn fields(shapes: &mut Shapes) -> Vec<Field> {
+                T::fields(shapes)
+            }
+            fn as_struct(&self) -> &dyn Struct {
+                T::as_struct(self)
+            }
+        }
+    )* };
+}
+
+shared! { Arc Rc }
+
+/// Text in another place than a `String`.
+macro_rules! texts {
+    ($($type:ty)*) => { $(
+        impl Typed for $type {
+            const CLASS: Class = Class::String;
+
+            fn node(_: &mut Shapes) -> Node {
+                Node::Str
+            }
+            fn blank() -> Self {
+                String::new().into()
+            }
+            #[inline(never)]
+            fn read(&mut self, reader: &mut Reader<'_>) {
+                *self = reader.str().to_owned().into();
+            }
+            fn view(&self) -> Ref<'_> {
+                Ref::Str(self)
+            }
+        }
+    )* };
+}
+
+texts! { Arc<str> Rc<str> Cow<'static, str> }
 
 /// A null of the wire is `None`, also where the inner type has a null of its own: that is what
 /// serde makes of it.
@@ -332,6 +429,200 @@ impl<T: Typed> Items for Vec<T> {
     fn item(&self, index: usize) -> Ref<'_> {
         self.get(index).map_or(Ref::Null, T::view)
     }
+}
+
+/// A list in another place than a `Vec`.
+macro_rules! lists {
+    ($($type:ty $(: $clone:ident)?;)*) => { $(
+        impl<T: Typed $(+ $clone)?> Typed for $type {
+            const CLASS: Class = Class::Array;
+
+            fn node(shapes: &mut Shapes) -> Node {
+                Vec::<T>::node(shapes)
+            }
+            fn blank() -> Self {
+                Vec::new().into()
+            }
+            fn read(&mut self, reader: &mut Reader<'_>) {
+                *self = Vec::take(reader).into();
+            }
+            fn view(&self) -> Ref<'_> {
+                Ref::List(self)
+            }
+        }
+
+        impl<T: Typed $(+ $clone)?> Items for $type {
+            fn count(&self) -> usize {
+                self.len()
+            }
+            fn item(&self, index: usize) -> Ref<'_> {
+                self.get(index).map_or(Ref::Null, T::view)
+            }
+        }
+    )* };
+}
+
+lists! {
+    Box<[T]>;
+    Arc<[T]>;
+    Rc<[T]>;
+    Cow<'static, [T]>: Clone;
+}
+
+/// Reads the elements of a set. As in serde, one that is there already changes nothing.
+fn read_set<T: Typed>(reader: &mut Reader<'_>, mut put: impl FnMut(T)) {
+    for _ in 0..reader.items() {
+        if !reader.child() {
+            break;
+        }
+        put(T::take(reader));
+    }
+    reader.leave();
+}
+
+/// The elements of a set, which has no numbers to ask for them by.
+struct Elements<'a, T>(Vec<&'a T>);
+
+impl<T: Typed> Items for Elements<'_, T> {
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+    fn item(&self, index: usize) -> Ref<'_> {
+        self.0.get(index).map_or(Ref::Null, |item| item.view())
+    }
+}
+
+impl<T: Typed + Ord> Typed for BTreeSet<T> {
+    const CLASS: Class = Class::Array;
+
+    fn node(shapes: &mut Shapes) -> Node {
+        Vec::<T>::node(shapes)
+    }
+    fn blank() -> Self {
+        BTreeSet::new()
+    }
+    fn read(&mut self, reader: &mut Reader<'_>) {
+        self.clear();
+        read_set(reader, |item| {
+            self.insert(item);
+        });
+    }
+    fn view(&self) -> Ref<'_> {
+        Ref::Via(self, 0)
+    }
+}
+
+impl<T: Typed + Ord> Via for BTreeSet<T> {
+    fn with(&self, _: usize, visit: &mut dyn FnMut(Ref<'_>)) {
+        visit(Ref::List(&Elements(self.iter().collect())));
+    }
+}
+
+/// The elements are sorted by what they put on the wire. The order of the set itself changes from
+/// run to run, and two equal sets would neither be [`same`](super::same) nor give the same bytes.
+impl<T, S> Typed for HashSet<T, S>
+where
+    T: Typed + Eq + Hash,
+    S: BuildHasher + Default + 'static,
+{
+    const CLASS: Class = Class::Array;
+
+    fn node(shapes: &mut Shapes) -> Node {
+        Vec::<T>::node(shapes)
+    }
+    fn blank() -> Self {
+        HashSet::default()
+    }
+    fn read(&mut self, reader: &mut Reader<'_>) {
+        self.clear();
+        read_set(reader, |item| {
+            self.insert(item);
+        });
+    }
+    fn view(&self) -> Ref<'_> {
+        Ref::Via(self, 0)
+    }
+}
+
+impl<T, S> Via for HashSet<T, S>
+where
+    T: Typed + Eq + Hash,
+    S: BuildHasher + Default + 'static,
+{
+    fn with(&self, _: usize, visit: &mut dyn FnMut(Ref<'_>)) {
+        let mut items: Vec<_> = self.iter().map(|item| (hash(item), item)).collect();
+        items.sort_unstable_by_key(|(hash, _)| *hash);
+        visit(Ref::List(&Elements(
+            items.into_iter().map(|(_, item)| item).collect(),
+        )));
+    }
+}
+
+/// `T`, for every number of an element.
+macro_rules! element {
+    ($at:tt $type:ident) => {
+        $type
+    };
+}
+
+/// A tuple whose elements are all of one type: an array with a length.
+macro_rules! tuple {
+    ($($at:tt)*) => {
+        impl<T: Typed> Typed for ($(element!($at T),)*) {
+            const CLASS: Class = Class::Array;
+            const NEEDS_BLANK: bool = T::NEEDS_BLANK;
+            const BLANK_DEPTH: usize = 1 + T::BLANK_DEPTH;
+
+            fn blank() -> Self {
+                ($(<element!($at T)>::blank(),)*)
+            }
+            fn node(shapes: &mut Shapes) -> Node {
+                <[T; [$($at),*].len()]>::node(shapes)
+            }
+            fn read(&mut self, reader: &mut Reader<'_>) {
+                read_all(reader, &mut [$(&mut self.$at),*]);
+            }
+            fn view(&self) -> Ref<'_> {
+                Ref::Fixed(self)
+            }
+        }
+
+        impl<T: Typed> Items for ($(element!($at T),)*) {
+            fn count(&self) -> usize {
+                [$($at),*].len()
+            }
+            fn item(&self, index: usize) -> Ref<'_> {
+                match index {
+                    $($at => self.$at.view(),)*
+                    _ => Ref::Null,
+                }
+            }
+        }
+    };
+}
+
+/// Tuples of every length up to the number of elements that are given.
+macro_rules! tuples {
+    ([$($at:tt)*]) => {};
+    ([$($at:tt)*] $next:tt $($rest:tt)*) => {
+        tuple! { $($at)* $next }
+        tuples! { [$($at)* $next] $($rest)* }
+    };
+}
+
+// As many as serde has.
+tuples! { [] 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 }
+
+/// Reads the elements of a tuple.
+fn read_all<T: Typed>(reader: &mut Reader<'_>, items: &mut [&mut T]) {
+    let count = reader.fixed(items.len() as u64);
+    for value in items.iter_mut().take(count) {
+        if !reader.child() {
+            break;
+        }
+        value.read(reader);
+    }
+    reader.leave();
 }
 
 impl<T: Typed, const N: usize> Typed for [T; N] {
@@ -617,14 +908,17 @@ impl<T: Typed> Fields for Range<T> {
         }
         fields
     }
+    fn as_struct(&self) -> &dyn Struct {
+        self
+    }
+}
+
+impl<T: Typed> ReadFields for Range<T> {
     fn read_at(&mut self, index: usize, reader: &mut Reader<'_>) {
         match index {
             0 => self.start.read_field(reader),
             _ => self.end.read_field(reader),
         }
-    }
-    fn as_struct(&self) -> &dyn Struct {
-        self
     }
 }
 

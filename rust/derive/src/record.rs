@@ -69,7 +69,8 @@ fn option(ty: &Type) -> Option<&Type> {
 pub fn is_shallow(ty: &Type) -> bool {
     const SHALLOW: &[&str] = &[
         "bool", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "f32",
-        "f64", "String", "Option", "Vec", "BTreeMap", "HashMap", "Map", "Value", "Number", "Bytes",
+        "f64", "String", "Option", "Vec", "BTreeMap", "HashMap", "BTreeSet", "HashSet", "Map",
+        "Value", "Number", "Bytes",
     ];
     match ty {
         Type::Path(path) => path
@@ -235,8 +236,13 @@ impl<'t> Record<'t> {
         if attrs.required && default {
             return refuse("is `required`, but serde has a default for a message without it");
         }
-        if attrs.keep_null && (attrs.via.is_some() || attrs.finite) {
-            return refuse("keeps null for `None`, so it cannot be converted as well");
+        if attrs.keep_null && attrs.via.is_some() {
+            return refuse("cannot have both `keep_null` and `via`: what is converted is a value, and here null and a missing field are told apart as well");
+        }
+        if attrs.keep_null && attrs.finite {
+            return refuse(
+                "cannot have both `keep_null` and `null_if_not_finite`: null would mean two things",
+            );
         }
         if attrs.blank.is_some() && (default || attrs.required || attrs.keep_null) {
             return refuse(
@@ -461,7 +467,7 @@ impl<'t> Record<'t> {
         let mut rest = TokenStream::new();
         for member in self.flats().collect::<Vec<_>>().into_iter().rev() {
             let (place, ty) = (self.place(member, access), &member.ty);
-            let read = quote!(#lib::Fields::read_at(&mut #place, index, reader));
+            let read = quote!(#lib::ReadFields::read_at(&mut #place, index, reader));
             rest = if rest.is_empty() {
                 read
             } else {
@@ -648,8 +654,9 @@ impl<'t> Record<'t> {
         }
     }
 
-    /// An expression that reads a struct variant.
-    pub fn take(&self, path: TokenStream) -> TokenStream {
+    /// An expression that reads a struct variant, which `held` puts in the only field of another
+    /// struct.
+    pub fn take(&self, path: TokenStream, held: bool) -> TokenStream {
         let lib = &self.target.lib;
         let bindings = self.members.iter().map(|member| &member.binding);
         let idents = self.members.iter().map(|member| &member.ident);
@@ -661,7 +668,15 @@ impl<'t> Record<'t> {
             }
         });
         let table = self.table();
-        let walk = self.walk(quote!(const { #table }), self.read(Access::Values));
+        let mut walk = self.walk(quote!(const { #table }), self.read(Access::Values));
+        if held {
+            walk = quote! {
+                let mut held = reader.fields(#lib::Table::ONE);
+                while reader.next(&mut held) != #lib::DONE {
+                    #walk
+                }
+            };
+        }
         quote! {{
             #[allow(unused_imports)]
             use #lib::{PickBlank as _, PickDefault as _};
