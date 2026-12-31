@@ -161,21 +161,23 @@ export function pooledEncoder(
     enter(count, length);
     let i = 0;
     try {
-      if (count && !child) fail("depth");
-      for (; i < count; i++) {
-        if (write === float64) {
-          // Finite numbers are written here without a call for each, which takes half the time, as far as there is room.
-          // The one that ends this loop, the last one at the latest, goes the way of every other element: that makes
-          // room or fails.
-          const stop = Math.min(count - 1, i + (b.length - SLACK - n) / 8);
-          for (; i < stop; n += 8, i++) {
-            const y = x[i] as number;
-            if (!Number.isFinite(y)) break;
-            view.setFloat64(n, y + 0, true);
-          }
+      while (write === float64 && child && i < count) {
+        // Finite numbers are written here without a call for each, which takes half the time, as far as there is room.
+        // The one that ends this loop, the last one at the latest, is written like any other element: that makes room
+        // or fails.
+        const stop = Math.min(count - 1, i + (b.length - SLACK - n) / 8);
+        for (; i < stop; n += 8, i++) {
+          const y = x[i] as number;
+          if (!Number.isFinite(y)) break;
+          view.setFloat64(n, y + 0, true);
         }
         room(0);
-        write(x[i], child);
+        float64(x[i], child);
+        i++;
+      }
+      for (; i < count; i++) {
+        room(0);
+        write(x[i], child || fail("depth"));
       }
     } catch (e) {
       within(e, `[${i}]`);
