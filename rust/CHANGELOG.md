@@ -1,5 +1,18 @@
 # @hyperfly/rust
 
+## 1.1.0
+
+### Minor Changes
+
+- 6cc56cc: The `pooled` plan is stable. Its schemas, bytes and fingerprints stay the same in every 1.x release.
+- 371e0f1: Derive `Typed` for enums with `tag` and `content`, and use sets, tuples of one type, `Arc`, `Rc`, `Cow<'static, _>` and boxed slices in fields.
+- 3b8282d: Use `IndexMap` in typed structs with `indexmap`, a feature of its own, and implement the documented `Key` trait for map keys of your own types. `#[hyperfly(name = "...")]` keeps a fingerprint when a Rust type is renamed or has a borrowed twin.
+- 1b927b3: Say with `#[hyperfly(required)]` that an `Option` is always sent and may be null, and with `#[hyperfly(keep_null)]` that an `Option<Option<T>>` tells null from a missing field.
+- 178eda9: Use `Plan::Pooled` to share repeated strings and encode recursive data, tagged unions, maps and JSON. Disable the default `deflate` feature to build without packed column support.
+- c28373a: Send an enum whose serde JSON has to stay `{"text": ...}` with `#[hyperfly(tag = "type", content = "value")]`. Peers read a tagged union, and stored JSON does not change.
+- 3b8282d: Derive `Encode` for types that are only written. They may borrow what they hold, such as `&str` and slices, and add no code that reads.
+- 3bdbe82: Derive `Typed` to read and write your own structs and enums with `TypedCodec`, using the serde attributes they already have. Needs the new `derive` feature; `serde_json` adds support for JSON values and numbers.
+
 ## 1.1.0-alpha.2
 
 ### Minor Changes

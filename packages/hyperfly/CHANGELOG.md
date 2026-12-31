@@ -1,5 +1,13 @@
 # hyperfly
 
+## 1.1.0
+
+### Minor Changes
+
+- 6cc56cc: The `pooled` plan is stable. Its schemas, bytes and fingerprints stay the same in every 1.x release.
+- 178eda9: Encode documents, trees and other nested data with the new `pooled` plan, which writes every string once and adds unions, maps, free JSON and recursive types. The new `hyperfly/pooled` entry point brings `pooledReader` and `pooledWriter` to browsers in about 5 KB gzipped.
+- 50450d5: Write lists of numbers straight from typed arrays with the `pooled` plan, and read lists of `float64` as a `Float64Array` with the new `float64Arrays` option of `pooledReader`. Long plain lists of `float64` also take about half the time.
+
 ## 1.1.0-alpha.1
 
 ### Minor Changes

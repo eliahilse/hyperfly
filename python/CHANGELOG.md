@@ -1,5 +1,12 @@
 # @hyperfly/python
 
+## 1.1.0
+
+### Minor Changes
+
+- 6cc56cc: The `pooled` plan is stable. Its schemas, bytes and fingerprints stay the same in every 1.x release.
+- 178eda9: Use `plan="pooled"` with `compile_ir` to share repeated strings and encode recursive data, maps, unions and JSON values. Load a codec from discovery JSON and verify its fingerprint with `load_artifact`.
+
 ## 1.1.0-alpha.0
 
 ### Minor Changes
