@@ -9,6 +9,8 @@ use super::{
 };
 use crate::ir::{Field, Node};
 use crate::wire::ErrorCode;
+#[cfg(feature = "indexmap")]
+use indexmap::{map as index_map, IndexMap};
 use std::borrow::Cow;
 use std::collections::{btree_map, hash_map, BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash};
@@ -803,52 +805,61 @@ impl<K: Key + Ord, V: Encode> Entries for BTreeMap<K, V> {
     view_map!();
 }
 
-impl<K, V, S> Encode for HashMap<K, V, S>
-where
-    K: Key + Eq + Hash,
-    V: Encode,
-    S: BuildHasher,
-{
-    const CLASS: Class = Class::Object;
-    type Identity = Of<BTreeMap<(), ()>, V::Identity>;
+/// Maps that find their keys by hash.
+macro_rules! hash_maps {
+    ($map:ident in $module:ident) => {
+        impl<K, V, S> Encode for $map<K, V, S>
+        where
+            K: Key + Eq + Hash,
+            V: Encode,
+            S: BuildHasher,
+        {
+            const CLASS: Class = Class::Object;
+            type Identity = Of<BTreeMap<(), ()>, V::Identity>;
 
-    fn node(shapes: &mut Shapes) -> Node {
-        Node::Map(Box::new(V::node(shapes)))
-    }
-    fn view(&self) -> Ref<'_> {
-        Ref::Map(self)
-    }
-}
-
-impl<K, V, S> Typed for HashMap<K, V, S>
-where
-    K: Key + Eq + Hash,
-    V: Typed,
-    S: BuildHasher + Default + 'static,
-{
-    fn blank() -> Self {
-        HashMap::default()
-    }
-    fn read(&mut self, reader: &mut Reader<'_>) {
-        self.clear();
-        read_map(reader, |key, reader| match self.entry(key) {
-            hash_map::Entry::Occupied(_) => false,
-            hash_map::Entry::Vacant(entry) => {
-                entry.insert(read_value(reader));
-                true
+            fn node(shapes: &mut Shapes) -> Node {
+                Node::Map(Box::new(V::node(shapes)))
             }
-        });
-    }
+            fn view(&self) -> Ref<'_> {
+                Ref::Map(self)
+            }
+        }
+
+        impl<K, V, S> Typed for $map<K, V, S>
+        where
+            K: Key + Eq + Hash,
+            V: Typed,
+            S: BuildHasher + Default + 'static,
+        {
+            fn blank() -> Self {
+                $map::default()
+            }
+            fn read(&mut self, reader: &mut Reader<'_>) {
+                self.clear();
+                read_map(reader, |key, reader| match self.entry(key) {
+                    $module::Entry::Occupied(_) => false,
+                    $module::Entry::Vacant(entry) => {
+                        entry.insert(read_value(reader));
+                        true
+                    }
+                });
+            }
+        }
+
+        impl<K, V, S> Entries for $map<K, V, S>
+        where
+            K: Key + Eq + Hash,
+            V: Encode,
+            S: BuildHasher,
+        {
+            view_map!();
+        }
+    };
 }
 
-impl<K, V, S> Entries for HashMap<K, V, S>
-where
-    K: Key + Eq + Hash,
-    V: Encode,
-    S: BuildHasher,
-{
-    view_map!();
-}
+hash_maps! { HashMap in hash_map }
+#[cfg(feature = "indexmap")]
+hash_maps! { IndexMap in index_map }
 
 /// Bytes that travel as a `bytes` node. A plain `Vec<u8>` is an array of numbers, as in JSON.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]

@@ -196,3 +196,25 @@ fn a_tuple_of_one_type_is_an_array_with_a_length() {
     let error = codec.decode_body(&[1, 0, 0, 0, 0]).unwrap_err();
     assert_eq!(error.code(), ErrorCode::Limit);
 }
+
+#[cfg(feature = "indexmap")]
+#[test]
+fn an_index_map_keeps_its_order() {
+    use indexmap::IndexMap;
+    let value = through::<IndexMap<String, Option<Point>>>(json!({"b": {"x": 1.5}, "a": null}));
+    assert!(value.keys().eq(["b", "a"]));
+    assert_eq!(
+        schema::<IndexMap<u8, bool>>(),
+        schema::<BTreeMap<u8, bool>>()
+    );
+    // The order is not part of what two maps have in common, as for the map itself.
+    let other: IndexMap<_, _> = value.clone().into_iter().rev().collect();
+    assert_eq!(value, other);
+    assert!(same(&value, &other));
+    assert_eq!(hash(&value), hash(&other));
+    // A repeated key is an error, as in every other map.
+    let twice = [2, 2, 0, 1, 0, b'a', 1, 0, 0, 0];
+    let codec = TypedCodec::<IndexMap<String, bool>>::new(Limits::default()).unwrap();
+    let error = codec.decode_body(&twice).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Duplicate);
+}

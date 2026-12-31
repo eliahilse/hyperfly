@@ -187,7 +187,8 @@ TypedCodec::<Page>::new(Limits::default())?.encode(&Page { title, lines })?;
 
 The `serde_json` feature adds `serde_json::Number` as a `float64`, `Value` as a
 `json` and `Map<String, Value>` as a map of them. An integral `Number` reads
-back as an integer, as it does from JSON text.
+back as an integer, as it does from JSON text. The `indexmap` feature adds
+`IndexMap` as a map that keeps its order.
 
 `typed::hash`, `typed::same` and `typed::walk` go through what a value would
 write, without writing it.
