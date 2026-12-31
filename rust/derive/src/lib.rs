@@ -27,6 +27,24 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 /// | enum with `tag = "…", content = "…"` | `union`, each variant a `struct` of the one field `content` |
 /// | enum with `untagged` | `oneOf` |
 ///
+/// The `tag` and `content` of an enum stand in `#[serde(…)]`, or in `#[hyperfly(…)]` when the JSON
+/// of the enum has to stay in the default form of serde, `{"text": …}`, for which there is no
+/// schema:
+///
+/// ```text
+/// #[derive(Typed, Serialize, Deserialize)]
+/// #[serde(rename_all = "camelCase")]
+/// #[hyperfly(tag = "type", content = "value")]
+/// enum Run { Text(String), Field(String) }
+/// ```
+///
+/// The schema and the bytes are those that the same words in `#[serde(…)]` give, and the names
+/// are still the ones of serde. Its JSON does not change, so what is stored stays readable. The
+/// two differ by intent: a peer, such as one in TypeScript, reads `{type: "text", value: "…"}`
+/// from a message, and `{"text": "…"}` wherever it gets the JSON of serde instead. An enum that has
+/// a `tag`, `content` or `untagged` of serde has a form already, and does not compile with a tag of
+/// hyperfly.
+///
 /// | field | in the schema | when written |
 /// |---|---|---|
 /// | with `skip_serializing_if` | optional | left out when the predicate holds |

@@ -170,6 +170,25 @@ parent: Option<u32>,
 theme: Option<Option<String>>,
 ```
 
+serde writes an enum with data as `{"text": …}` unless it has a tag, and the
+schema has no such form. When that JSON has to stay, because it is stored for
+example, give the enum a tag for hyperfly alone:
+
+```rust,ignore
+#[derive(Typed, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[hyperfly(tag = "type", content = "value")]
+enum Run {
+    Text(String),
+    Field(String),
+}
+```
+
+The schema and the bytes are the ones `#[serde(tag = "type", content = "value")]`
+would give, so a peer in TypeScript reads `{type: "text", value: "Total"}`, while
+serde still reads and writes `{"text": "Total"}`. `content` can be left out when
+every variant is a struct or empty.
+
 `#[hyperfly(skip)]` and `#[hyperfly(only(a, b))]` keep fields out of the
 message.
 
