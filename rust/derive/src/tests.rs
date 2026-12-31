@@ -88,7 +88,7 @@ fn what_happens_to_null_can_be_said_in_place_of_code() {
 }
 
 #[test]
-fn a_required_field_is_never_missing() {
+fn what_a_missing_field_reads_as_is_said_once() {
     let refuse = |attributes: &str, reason: &str| {
         let message = refused(&field(attributes));
         assert!(message.contains("field `width`"), "{message}");
@@ -106,6 +106,14 @@ fn a_required_field_is_never_missing() {
     refuse("#[hyperfly(required, keep_null)]", "missing field");
     refuse(r#"#[hyperfly(keep_null, via = "Text")]"#, "converted");
     refuse("#[hyperfly(keep_null, null_if_not_finite)]", "converted");
+    // A missing field reads as its default, which the blank value would hide.
+    refuse(
+        r#"#[serde(default)] #[hyperfly(blank = "path")]"#,
+        "`blank`",
+    );
+    refuse(r#"#[hyperfly(keep_null, blank = "path")]"#, "`blank`");
+    refuse(r#"#[hyperfly(required, blank = "path")]"#, "`blank`");
+    accepted(&field(r#"#[hyperfly(blank = "path")]"#));
     // serde reports the missing field that this one would read as `None`.
     for key in ["with", "deserialize_with"] {
         refuse(

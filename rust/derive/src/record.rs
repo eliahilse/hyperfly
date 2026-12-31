@@ -215,7 +215,8 @@ impl<'t> Record<'t> {
         Ok(())
     }
 
-    /// Whether `required` and `keep_null` agree with what serde does about a missing field.
+    /// Whether `required`, `keep_null` and `blank` agree with what serde does about a missing
+    /// field.
     fn check_presence(&self, member: &Member) -> Result<()> {
         let (ident, attrs) = (&member.ident, &member.attrs);
         let refuse = |reason: &str| {
@@ -236,6 +237,11 @@ impl<'t> Record<'t> {
         }
         if attrs.keep_null && (attrs.via.is_some() || attrs.finite) {
             return refuse("keeps null for `None`, so it cannot be converted as well");
+        }
+        if attrs.blank.is_some() && (default || attrs.required || attrs.keep_null) {
+            return refuse(
+                "has a value for when it is missing or null, which `blank` would replace",
+            );
         }
         let code = |key: &str| key == "with" || key == "deserialize_with";
         let strict = attrs.refusals.iter().any(|refusal| code(&refusal.key));
@@ -321,12 +327,13 @@ impl<'t> Record<'t> {
                     };
                     let plain = self.is_plain(member);
                     let (wire, finite) = (self.wire(member), attrs.finite);
-                    Some(quote! {
-                        #lib::Part::Field(
-                            #name,
-                            #lib::flags::<#wire>(#lib::Missing::#missing, #plain, #finite),
-                        )
-                    })
+                    let mut flags = quote! {
+                        #lib::flags::<#wire>(#lib::Missing::#missing, #plain, #finite)
+                    };
+                    if attrs.blank.is_some() {
+                        flags = quote!(const { #lib::assert_blank::<#wire>(); #flags });
+                    }
+                    Some(quote!(#lib::Part::Field(#name, #flags)))
                 }
                 Role::Flat => Some(quote! {
                     #lib::Part::Flat(<#ty as #lib::Fields>::NAMES, <#ty as #lib::Fields>::TABLE)

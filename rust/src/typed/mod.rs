@@ -400,6 +400,21 @@ pub trait Fields: Typed {
 /// struct Change { #[hyperfly(required)] value: Option<u8> }
 /// TypedCodec::<Change>::schema();
 /// ```
+/// `blank` on a field that is `None` when it is missing:
+/// ```compile_fail
+/// use hyperfly_core::typed::{Typed, TypedCodec};
+/// fn nine() -> Option<u8> { Some(9) }
+/// #[derive(Typed)]
+/// struct Change { #[hyperfly(blank = "nine")] value: Option<u8> }
+/// TypedCodec::<Change>::schema();
+/// ```
+/// ```
+/// use hyperfly_core::typed::{Typed, TypedCodec};
+/// fn nine() -> u8 { 9 }
+/// #[derive(Typed)]
+/// struct Change { #[hyperfly(blank = "nine")] value: u8 }
+/// TypedCodec::<Change>::schema();
+/// ```
 /// A converted type with nothing to read over:
 /// ```compile_fail
 /// #[derive(hyperfly_core::typed::Typed, Clone)]

@@ -127,6 +127,15 @@ pub const fn assert_via<W: Typed>() {
     );
 }
 
+/// Refuses `blank` on a field that reads as `None` when it is missing or null: it would read as the
+/// blank value instead.
+pub const fn assert_blank<T: Typed>() {
+    assert!(
+        !T::MAY_MISS,
+        "an `Option` is read over `None`, so it has no use for `blank`"
+    );
+}
+
 /// Reads a value that travels as a `W`. A `W` that is no `T` is a value outside its range.
 pub fn read_via<T: TryFrom<W>, W: Typed>(field: &mut T, reader: &mut Reader<'_>) {
     const { assert_via::<W>() };
