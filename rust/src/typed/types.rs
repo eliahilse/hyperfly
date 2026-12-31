@@ -214,7 +214,7 @@ impl<T: Typed> Typed for Option<T> {
     const MAY_MISS: bool = {
         assert!(
             !T::MAY_MISS,
-            "an option of an option has two nulls, which are one in JSON"
+            "an option of an option has two nulls, which are one in JSON; a field can tell null from missing with `#[hyperfly(keep_null)]`"
         );
         true
     };

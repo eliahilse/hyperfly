@@ -153,7 +153,20 @@ attributes and where it differs from serde.
 
 Attributes the schema cannot express, such as `with`, are compile errors that
 name the field, until `#[hyperfly(via = "Type")]` converts it or
-`#[hyperfly(ignore_serde)]` says that the attribute does not matter.
+`#[hyperfly(ignore_serde)]` says that the attribute does not matter. Two uses
+of `deserialize_with` have a form of their own:
+
+```rust,ignore
+/// Always there, and null for `None`.
+#[serde(deserialize_with = "required_option")]
+#[hyperfly(required)]
+parent: Option<u32>,
+/// Left out for `None`, null for `Some(None)`.
+#[serde(default, deserialize_with = "some_option", skip_serializing_if = "Option::is_none")]
+#[hyperfly(keep_null)]
+theme: Option<Option<String>>,
+```
+
 `#[hyperfly(skip)]` and `#[hyperfly(only(a, b))]` keep fields out of the
 message.
 

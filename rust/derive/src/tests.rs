@@ -55,6 +55,90 @@ fn a_conversion_replaces_code_only_serde_can_run() {
 }
 
 #[test]
+fn what_happens_to_null_can_be_said_in_place_of_code() {
+    let option = |attributes: &str| format!("struct S {{ {attributes} width: Option<f64> }}");
+    accepted(&option(
+        r#"#[serde(deserialize_with = "path")] #[hyperfly(required)]"#,
+    ));
+    accepted(&option("#[hyperfly(required)]"));
+    accepted(&option(
+        r#"#[serde(default, deserialize_with = "path")] #[hyperfly(keep_null)]"#,
+    ));
+    accepted(&option(
+        r#"#[serde(default, skip_serializing_if = "p", with = "path")] #[hyperfly(keep_null)]"#,
+    ));
+    accepted(
+        r#"#[serde(default)] struct S { #[serde(deserialize_with = "path")] #[hyperfly(keep_null)] a: X }"#,
+    );
+    // What the attribute does not speak of is refused as ever.
+    for attribute in ["with", "serialize_with"] {
+        let message = refused(&option(&format!(
+            "#[serde({attribute} = \"path\")] #[hyperfly(required)]"
+        )));
+        assert!(message.contains(&format!("`{attribute}`")), "{message}");
+    }
+    let message = refused(&option(
+        r#"#[serde(default, serialize_with = "path")] #[hyperfly(keep_null)]"#,
+    ));
+    assert!(message.contains("`serialize_with`"), "{message}");
+    // The message for the code alone names both ways out.
+    let message = refused(&option(r#"#[serde(deserialize_with = "path")]"#));
+    assert!(message.contains("hyperfly(required)"), "{message}");
+    assert!(message.contains("hyperfly(keep_null)"), "{message}");
+}
+
+#[test]
+fn what_a_missing_field_reads_as_is_said_once() {
+    let refuse = |attributes: &str, reason: &str| {
+        let message = refused(&field(attributes));
+        assert!(message.contains("field `width`"), "{message}");
+        assert!(message.contains(reason), "{message}");
+    };
+    refuse("#[serde(default)] #[hyperfly(required)]", "has a default");
+    refuse(
+        r#"#[serde(default = "path")] #[hyperfly(required)]"#,
+        "has a default",
+    );
+    refuse(
+        r#"#[serde(skip_serializing_if = "path")] #[hyperfly(required)]"#,
+        "leaves it out",
+    );
+    refuse("#[hyperfly(required, keep_null)]", "missing field");
+    refuse(r#"#[hyperfly(keep_null, via = "Text")]"#, "converted");
+    refuse("#[hyperfly(keep_null, null_if_not_finite)]", "converted");
+    // A missing field reads as its default, which the blank value would hide.
+    refuse(
+        r#"#[serde(default)] #[hyperfly(blank = "path")]"#,
+        "`blank`",
+    );
+    refuse(r#"#[hyperfly(keep_null, blank = "path")]"#, "`blank`");
+    refuse(r#"#[hyperfly(required, blank = "path")]"#, "`blank`");
+    accepted(&field(r#"#[hyperfly(blank = "path")]"#));
+    // serde reports the missing field that this one would read as `None`.
+    for key in ["with", "deserialize_with"] {
+        refuse(
+            &format!(r#"#[serde({key} = "path")] #[hyperfly(keep_null)]"#),
+            "serde(default)",
+        );
+        accepted(&field(&format!(
+            r#"#[serde({key} = "path")] #[hyperfly(keep_null, ignore_serde)]"#
+        )));
+    }
+    let message = refused("#[serde(default)] struct S { #[hyperfly(required)] width: X }");
+    assert!(message.contains("has a default"), "{message}");
+    for attribute in ["required", "keep_null"] {
+        let message = refused(&format!(
+            "struct S {{ #[serde(flatten)] #[hyperfly({attribute})] inner: Inner }}"
+        ));
+        assert!(message.contains("`inner`"), "{message}");
+        // A field that stays at home may say what it likes.
+        accepted(&format!(
+            "#[hyperfly(only(a))] struct S {{ a: u8, #[hyperfly({attribute})] b: X }}"
+        ));
+    }
+}
+
+#[test]
 fn names_must_be_one_and_portable() {
     accepted(&field(
         r#"#[serde(rename(serialize = "w", deserialize = "w"))]"#,
@@ -210,6 +294,8 @@ fn the_field_of_a_newtype_is_looked_at() {
         r#"hyperfly(via = "Text")"#,
         "hyperfly(skip)",
         "hyperfly(null_if_not_finite)",
+        "hyperfly(required)",
+        "hyperfly(keep_null)",
         r#"hyperfly(blank = "p")"#,
     ] {
         let key: String = attribute
