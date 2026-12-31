@@ -15,7 +15,7 @@ const S: IRNode = { kind: "string" };
 const list = (element: IRNode, length?: number): IRNode => (length === undefined ? { kind: "array", element } : { kind: "array", element, length });
 const struct = (...fields: IRField[]): IRNode => ({ kind: "struct", fields });
 const ints = (min?: number, max?: number): IRNode => list({ kind: "int", ...(min === undefined ? {} : { min }), ...(max === undefined ? {} : { max }) });
-const both: PooledReaderOptions = { float64Arrays: true, intArrays: true };
+const typedLists: PooledReaderOptions = { float64Arrays: true };
 
 const CLASSES = [Float64Array, Float32Array, Int8Array, Int16Array, Int32Array, Uint8Array, Uint8ClampedArray, Uint16Array, Uint32Array] as const;
 type Numbers = InstanceType<(typeof CLASSES)[number]>;
@@ -43,9 +43,9 @@ function write(ir: IRNode, value: unknown, limits?: Partial<Limits>): unknown {
   return written;
 }
 
-/** The same value with every typed array but bytes turned into an array. */
+/** The same value with every Float64Array turned into an array. */
 function plain(value: unknown): unknown {
-  if (value instanceof Float64Array || value instanceof Uint32Array || value instanceof Int32Array) return Array.from(value);
+  if (value instanceof Float64Array) return Array.from(value);
   if (Array.isArray(value)) return value.map(plain);
   if (typeof value !== "object" || value === null || value instanceof Uint8Array) return value;
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, plain(item)]));
@@ -199,49 +199,33 @@ describe("writing typed arrays as lists of numbers", () => {
   });
 });
 
-describe("reading lists of numbers as typed arrays", () => {
-  test("float64Arrays and intArrays are off by default and act on their own lists only", () => {
-    const ir = struct({ name: "f", type: list(F) }, { name: "u", type: ints(0, 9) }, { name: "s", type: list(S) }, { name: "j", type: { kind: "json" } }, { name: "fixed", type: list(F, 2) });
-    const schema = schemaOf(ir);
-    const value = { f: [1.5, 0, -2], u: [3, 9], s: ["a"], j: [1, 2.5], fixed: [1, 2] };
+describe("reading lists of float64 as typed arrays", () => {
+  test("float64Arrays is off by default and acts on lists of float64 only", () => {
+    const named: IRNode = { kind: "ref", name: "x" };
+    const root = struct(
+      { name: "f", type: list(F) }, { name: "fixed", type: list(F, 2) }, { name: "named", type: list(named) }, { name: "none", type: list(F) },
+      { name: "u", type: ints(0, 9) }, { name: "s", type: list(S) }, { name: "j", type: { kind: "json" } }, { name: "n", type: list({ kind: "nullable", inner: F }) },
+    );
+    const schema = schemaOf({ kind: "defs", defs: [{ name: "x", type: F }], root });
+    const value = { f: [1.5, 0, -2], fixed: [1, 2], named: [3], none: [], u: [3, 9], s: ["a"], j: [1, 2.5], n: [1, null] };
     const bytes = pooledWriter(schema).write(value);
-    const floats = { f: Float64Array.from(value.f), fixed: Float64Array.from(value.fixed) };
-    const u = Uint32Array.from(value.u);
+    const floats = { f: Float64Array.of(1.5, 0, -2), fixed: Float64Array.of(1, 2), named: Float64Array.of(3), none: new Float64Array(0) };
     expect(pooledReader(schema)(bytes)).toStrictEqual(value);
-    expect(pooledReader(schema, { float64Arrays: false, intArrays: false })(bytes)).toStrictEqual(value);
-    expect(pooledReader(schema, { float64Arrays: true })(bytes)).toStrictEqual({ ...value, ...floats });
-    expect(pooledReader(schema, { intArrays: true })(bytes)).toStrictEqual({ ...value, u });
-    expect(pooledReader(schema, both)(bytes)).toStrictEqual({ ...value, ...floats, u });
-  });
-
-  test("the bounds of an int choose the class", () => {
-    const cases: [number | undefined, number | undefined, typeof Array | typeof Uint32Array | typeof Int32Array][] = [
-      [0, 0, Uint32Array], [0, 255, Uint32Array], [5, 2 ** 32 - 1, Uint32Array], [0, 2 ** 32, Array], [2 ** 32, 2 ** 33, Array], [0, undefined, Array],
-      [-1, 1, Int32Array], [-(2 ** 31), 2 ** 31 - 1, Int32Array], [-9, -5, Int32Array], [-1, 2 ** 31, Array], [-(2 ** 31) - 1, 0, Array],
-      [undefined, 5, Array], [undefined, undefined, Array], [-5, undefined, Array],
-    ];
-    for (const [min, max, Class] of cases) {
-      const schema = schemaOf(ints(min, max));
-      const numbers = [min ?? max ?? 1, max ?? min ?? 2];
-      const bytes = pooledWriter(schema).write(numbers);
-      const read = pooledReader<number[]>(schema, both)(bytes);
-      expect(read.constructor === Class).toBe(true);
-      expect(Array.from(read)).toEqual(numbers);
-      expect(pooledReader<number[]>(schema)(bytes)).toStrictEqual(numbers);
-    }
+    expect(pooledReader(schema, { float64Arrays: false })(bytes)).toStrictEqual(value);
+    expect(pooledReader(schema, typedLists)(bytes)).toStrictEqual({ ...value, ...floats });
   });
 
   test("a result owns a buffer of its size and shares nothing with the input, at any offset", () => {
-    const schema = schemaOf(struct({ name: "s", type: S }, { name: "a", type: list(F) }, { name: "b", type: ints(0, 9) }));
+    const schema = schemaOf(struct({ name: "s", type: S }, { name: "a", type: list(F) }, { name: "b", type: list(F, 1) }));
     for (const Buffer of [ArrayBuffer, SharedArrayBuffer]) {
       for (let offset = 0; offset < 8; offset++) {
         const message = pooledWriter(schema).write({ s: "text", a: [0.25, 3], b: [1] });
         const input = new Uint8Array(new Buffer(message.length + 16), offset, message.length);
         input.set(message);
-        const { a, b } = pooledReader<{ a: Float64Array; b: Uint32Array }>(schema, both)(input);
+        const { a, b } = pooledReader<{ a: Float64Array; b: Float64Array }>(schema, typedLists)(input);
         input.fill(255);
         expect(a).toStrictEqual(Float64Array.of(0.25, 3));
-        expect(b).toStrictEqual(Uint32Array.of(1));
+        expect(b).toStrictEqual(Float64Array.of(1));
         for (const array of [a, b]) {
           expect(array.buffer).toBeInstanceOf(ArrayBuffer);
           expect(array.buffer.byteLength).toBe(array.byteLength);
@@ -273,10 +257,10 @@ describe("reading lists of numbers as typed arrays", () => {
     for (const [ir, body, limits, error] of cases) {
       const schema = schemaOf(ir);
       const message = new Uint8Array([...fromHex(`686601${schema.fingerprint}`), ...body, 0, 0, 0, 0]);
-      for (const options of [{}, both]) expect(outcome(() => pooledReader(schema, { ...options, limits })(message))).toBe(error);
+      for (const options of [{}, typedLists]) expect(outcome(() => pooledReader(schema, { ...options, limits })(message))).toBe(error);
     }
     const empty = schemaOf(list(F));
-    expect(pooledReader(empty, { ...both, limits: { maxDepth: 0 } })(pooledWriter(empty).write([]))).toStrictEqual(new Float64Array(0));
+    expect(pooledReader(empty, { ...typedLists, limits: { maxDepth: 0 } })(pooledWriter(empty).write([]))).toStrictEqual(new Float64Array(0));
   });
 
   test("the vectors decode to the same numbers and the same errors", () => {
@@ -284,7 +268,7 @@ describe("reading lists of numbers as typed arrays", () => {
       const schema = schemaOf(row.ir as IRNode);
       const message = fromHex(`686601${schema.fingerprint}${row.hex}`);
       const expected = outcome(() => pooledReader(schema, { limits: row.limits })(message));
-      expect(Bun.deepEquals(outcome(() => plain(pooledReader(schema, { ...both, limits: row.limits })(message))), expected, true)).toBe(true);
+      expect(Bun.deepEquals(outcome(() => plain(pooledReader(schema, { ...typedLists, limits: row.limits })(message))), expected, true)).toBe(true);
     }
   });
 
@@ -293,18 +277,18 @@ describe("reading lists of numbers as typed arrays", () => {
     let accepted = 0;
     for (let seed = 0; seed < 600; seed++) {
       const rng = mulberry32(seed);
-      // two lists that are there whatever the rest is
+      // a list that is there whatever the rest is
       const rest = randomIR(rng);
-      const fields = [{ name: "floats", type: list(F) }, { name: "ints", type: ints(-(2 ** 31), 2 ** 31 - 1) }, { name: "rest", type: rest.kind === "defs" ? rest.root : rest }];
+      const fields = [{ name: "floats", type: list(F) }, { name: "rest", type: rest.kind === "defs" ? rest.root : rest }];
       const ir: IRNode = rest.kind === "defs" ? { ...rest, root: struct(...fields) } : struct(...fields);
       const schema = schemaOf(ir);
       const read = pooledReader(schema);
-      const readTyped = pooledReader(schema, both);
+      const readTyped = pooledReader(schema, typedLists);
       const writer = pooledWriter(schema);
       const value = randomValue(ir, rng);
       const message = writer.write(value);
-      const result = readTyped(message) as { floats: unknown; ints: unknown };
-      expect([result.floats, result.ints]).toEqual([expect.any(Float64Array), expect.any(Int32Array)]);
+      const result = readTyped(message) as { floats: unknown };
+      expect(result.floats).toBeInstanceOf(Float64Array);
       expect(Bun.deepEquals(plain(result), value, true), `seed ${seed}`).toBe(true);
       expect(hex(writer.write(result)), `seed ${seed}`).toBe(hex(message));
       typed++;
@@ -326,5 +310,5 @@ test("options that are not for this side do not type check", () => {
   const schema = schemaOf(list(F));
   // @ts-expect-error a writer returns no lists
   expect(pooledWriter(schema, { float64Arrays: true }).write([1])).toEqual(pooledWriter(schema).write([1]));
-  expect(() => pooledReader(schema, { ...both, limits: { maxItems: -1 } })).toThrow(failure("options"));
+  expect(() => pooledReader(schema, { ...typedLists, limits: { maxItems: -1 } })).toThrow(failure("options"));
 });

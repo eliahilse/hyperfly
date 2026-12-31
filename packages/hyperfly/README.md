@@ -163,20 +163,15 @@ from a codec alike. The bytes and the errors are those of the plain array of the
 `DataView`, and a typed array in place of any other list are `type`. In a `oneOf` a `Uint8Array` is always bytes, so it is
 `type` where the only fitting variant is an `array`; every other typed array counts as an array there.
 
-Reading returns plain arrays unless `pooledReader` is asked for something else:
+**Over HTTP, keep lists of numbers in plain arrays.** The JSON fallback of `hyperfly/http` does not take typed arrays as
+lists: it writes a `Uint8Array` as base64, which the other side then refuses with `json`, and fails with `json` on every
+other one. Such a value works while the answer is binary and breaks for the first client that gets JSON.
 
-| Option | Default | Effect |
-|---|---|---|
-| `float64Arrays: true` | `false` | Returns every `array` of `float64` as a `Float64Array`. |
-| `intArrays: true` | `false` | Returns every `array` of `int` whose `min` and `max` both fit 32 bits as a `Uint32Array`, or as an `Int32Array` when `min` is negative. Other lists of `int` stay arrays. |
-
-Each result has a buffer of its own, never a view of the message. Ask for typed arrays when the program needs them
-anyway: they save the conversion, but they are not always faster to read. In Bun a `Float64Array` is ahead of an array
+Reading returns plain arrays. With the option `float64Arrays: true`, `pooledReader` returns every `array` of `float64` as
+a `Float64Array` with a buffer of its own, never a view of the message. Ask for it when the program needs typed arrays
+anyway: it saves the conversion, but it is not always faster to read. In Bun a `Float64Array` is ahead of an array
 from about 10 numbers on. In Node, where creating a typed array is expensive, lists below about 1,000 numbers read faster
 as arrays, and longer ones take the same time. Writing takes the same time from either.
-
-A value that `hyperfly/http` may send as JSON should hold plain arrays: the JSON fallback writes a `Uint8Array` as base64
-and refuses every other typed array.
 
 ### Deep values
 

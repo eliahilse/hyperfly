@@ -2,7 +2,8 @@ import { compileIR, type IRNode } from "../src/index.js";
 import { pooledReader, pooledWriter } from "../src/pooled.js";
 
 // Lists of numbers under the pooled plan, alone and in a page of many short lists: as arrays, or with the argument
-// `typed` as typed arrays. One process measures one of the two, because engines compile the same code worse for both.
+// `typed` as typed arrays, of which float64 is read back as such. One process measures one of the two, because engines
+// compile the same code worse for both.
 // Bun: bun benches/pooled-numbers.ts [typed]
 // Node: bun build benches/pooled-numbers.ts --target node --outfile /tmp/numbers.mjs && node /tmp/numbers.mjs [typed]
 const typed = process.argv[2] === "typed";
@@ -47,7 +48,7 @@ console.log(`${typed ? "typed arrays" : "arrays"}: nanoseconds, the best of 100 
 for (const [name, ir, value] of cases) {
   const schema = compileIR(ir, { plan: "pooled" });
   const writer = pooledWriter(schema);
-  const read = pooledReader(schema, typed ? { float64Arrays: true, intArrays: true } : {});
+  const read = pooledReader(schema, { float64Arrays: typed });
   const message = writer.write(value);
   const target = new Uint8Array(message.length);
   console.log(`${name.padEnd(34)} write ${best(message, () => writer.writeInto(value, () => target))}   read ${best(message, () => read(message))}`);
