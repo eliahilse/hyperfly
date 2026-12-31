@@ -4,6 +4,7 @@ const intrinsicGetter = (name: PropertyKey) => Object.getOwnPropertyDescriptor(T
 // marked pure so that a bundle holds only the getters it uses
 const typedArrayTag = /* @__PURE__ */ intrinsicGetter(Symbol.toStringTag);
 const typedArrayByteLength = /* @__PURE__ */ intrinsicGetter("byteLength");
+const typedArrayLength = /* @__PURE__ */ intrinsicGetter("length");
 const typedArrayBuffer = /* @__PURE__ */ intrinsicGetter("buffer");
 const typedArrayByteOffset = /* @__PURE__ */ intrinsicGetter("byteOffset");
 const typedArraySet = /* @__PURE__ */ (() => Uint8Array.prototype.set)();
@@ -22,6 +23,18 @@ export function byteLengthOf(value: Uint8Array): number {
 /** Validate a zero-length view: intrinsic set rejects detached/OOB views without user calls. */
 export function checkEmptyBytes(value: Uint8Array): void {
   typedArraySet.call(empty, value, 0);
+}
+
+/** The real length of a typed array of numbers of any realm, or undefined for a detached one and for any other value. */
+export function numbersLengthOf(value: unknown): number | undefined {
+  try {
+    // the getter throws for a value without the slots, and the constructor for a detached buffer, which has length zero
+    const length = (typedArrayLength.call(value) as number) || new Uint8Array(value as Uint8Array).length;
+    // BigInt64Array and BigUint64Array hold no numbers
+    return (typedArrayTag.call(value) as string).startsWith("Big") ? undefined : length;
+  } catch {
+    return undefined;
+  }
 }
 
 /** A plain, copy-free view of real Uint8Array input; other input retains its existing behavior. */
