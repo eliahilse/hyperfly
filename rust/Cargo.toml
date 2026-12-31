@@ -3,7 +3,7 @@ members = ["derive"]
 
 [package]
 name = "hyperfly-core"
-version = "1.1.0-alpha.1"
+version = "1.1.0-alpha.2"
 edition = "2021"
 rust-version = "1.82"
 license = "Apache-2.0"
@@ -30,7 +30,7 @@ serde_json = ["dep:serde_json"]
 [dependencies]
 sha2 = "0.10"
 miniz_oxide = { version = "0.8", optional = true }
-hyperfly-derive = { path = "derive", version = "=1.1.0-alpha.1", optional = true }
+hyperfly-derive = { path = "derive", version = "=1.1.0-alpha.2", optional = true }
 indexmap = { version = "2", optional = true }
 serde_json = { version = "1", optional = true }
 
