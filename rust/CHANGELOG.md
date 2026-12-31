@@ -1,5 +1,14 @@
 # @hyperfly/rust
 
+## 1.1.0-alpha.1
+
+### Minor Changes
+
+- 371e0f1: Derive `Typed` for enums with `tag` and `content`, and use sets, tuples of one type, `Arc`, `Rc`, `Cow<'static, _>` and boxed slices in fields.
+- 3b8282d: Use `IndexMap` in typed structs with `indexmap`, a feature of its own, and implement the documented `Key` trait for map keys of your own types. `#[hyperfly(name = "...")]` keeps a fingerprint when a Rust type is renamed or has a borrowed twin.
+- 1b927b3: Say with `#[hyperfly(required)]` that an `Option` is always sent and may be null, and with `#[hyperfly(keep_null)]` that an `Option<Option<T>>` tells null from a missing field.
+- 3b8282d: Derive `Encode` for types that are only written. They may borrow what they hold, such as `&str` and slices, and add no code that reads.
+
 ## 1.1.0-alpha.0
 
 ### Minor Changes

@@ -1,5 +1,11 @@
 # hyperfly
 
+## 1.1.0-alpha.1
+
+### Minor Changes
+
+- 50450d5: Write lists of numbers straight from typed arrays with the `pooled` plan, and read lists of `float64` as a `Float64Array` with the new `float64Arrays` option of `pooledReader`. Long plain lists of `float64` also take about half the time.
+
 ## 1.1.0-alpha.0
 
 ### Minor Changes
