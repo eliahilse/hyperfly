@@ -29,6 +29,8 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 /// |---|---|---|
 /// | with `skip_serializing_if` | optional | left out when the predicate holds |
 /// | `Option` without it | optional and nullable | null for `None` |
+/// | `Option` with `#[hyperfly(required)]` | nullable | null for `None` |
+/// | `Option<Option<T>>` with `#[hyperfly(keep_null)]` | optional and nullable | left out for `None`, null for `Some(None)` |
 /// | with `default` alone | optional | always there |
 /// | any other | required | always there |
 ///
@@ -48,6 +50,14 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 /// - `#[hyperfly(via = "Type")]` on a field or type: it travels as `Type`, through
 ///   `Clone + Into<Type>` and `TryFrom<Type>`. On an `Option<T>` field it converts the `T`. A
 ///   refused conversion is the error `range`.
+/// - `#[hyperfly(required)]` on an `Option` field: it is always there, and may be null. That is
+///   what a `deserialize_with` does that only calls `Option::deserialize`, because serde then
+///   reports a missing field.
+/// - `#[hyperfly(keep_null)]` on an `Option<Option<T>>` field: `None` is a field that is not
+///   there, and `Some(None)` is null. serde reads null as `None`, unless a `deserialize_with`
+///   wraps what it has read in `Some`. A missing field reads as its serde default as always, so
+///   with such code the field or the struct needs `#[serde(default)]`. For serde to write the same,
+///   add `skip_serializing_if = "Option::is_none"`.
 /// - `#[hyperfly(ignore_serde)]` on a field: the attribute does not matter here.
 /// - `#[hyperfly(null_if_not_finite)]` on an `f64` or `f32` field: NaN and the infinities are
 ///   written as null. Null reads as NaN, or as `None` in an `Option`.
@@ -71,14 +81,15 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 /// - An `f32` is sent as the number it is. JSON text rounds it to fewer digits, so a peer reads
 ///   0.10000000149011612 here where it reads 0.1 there.
 /// - A map that repeats a key is an error, and so is an `Option` of an `Option`, which has two
-///   nulls and one JSON form. The latter does not compile.
+///   nulls and one JSON form. The latter does not compile, except as a field with `keep_null`.
 ///
 /// The rest is rarely needed:
 ///
 /// - `#[hyperfly(blank)]` on a variant, `#[hyperfly(blank = "path")]` on a field or a type: the
 ///   value that is read over. By itself a type picks an empty one. Say it for a type with
 ///   `try_from` that has no `Default`, and for an enum the compiler reports a cycle in: every
-///   variant it could pick leads back to the enum through another type.
+///   variant it could pick leads back to the enum through another type. A field that may be
+///   missing reads as its default or as `None`, and has no use for it.
 /// - `#[hyperfly(bound = "T: …")]`: the bounds of the generated code, `T: Typed` by default.
 /// - `#[hyperfly(crate = "path")]`: where `hyperfly_core` is.
 #[proc_macro_derive(Typed, attributes(serde, hyperfly))]

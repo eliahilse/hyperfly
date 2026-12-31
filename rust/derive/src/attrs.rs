@@ -110,7 +110,15 @@ impl Place {
                     "skip_serializing_if",
                     "bound",
                 ],
-                &["blank", "ignore_serde", "null_if_not_finite", "skip", "via"],
+                &[
+                    "blank",
+                    "ignore_serde",
+                    "keep_null",
+                    "null_if_not_finite",
+                    "required",
+                    "skip",
+                    "via",
+                ],
             ),
             Place::Inner => (&["bound"], &["ignore_serde"]),
             Place::Beside => (&["bound", "default", "skip"], &["ignore_serde", "skip"]),
@@ -234,6 +242,10 @@ pub struct Attrs {
     pub bound: Option<WhereClause>,
     pub via: Option<Type>,
     pub finite: bool,
+    /// The field is always there, also when it is an `Option` that is null.
+    pub required: bool,
+    /// The field is an `Option<Option<T>>`, whose outer `None` is a missing field.
+    pub keep_null: bool,
     pub blank: Option<Fallback>,
     pub unsent: Option<Fallback>,
     pub only: Option<Vec<Ident>>,
@@ -362,10 +374,17 @@ impl Attrs {
             "deny_unknown_fields" | "other" | "bound" | "crate" | "expecting" => {
                 return skip_value(meta)
             }
-            "with" | "serialize_with" | "deserialize_with" => {
+            "with" | "serialize_with" => {
                 "calls code that only serde can run; convert the field with \
                  `#[hyperfly(via = \"Type\")]`, or add `#[hyperfly(ignore_serde)]` when the code \
                  only changes how the JSON looks"
+            }
+            "deserialize_with" => {
+                "calls code that only serde can run; convert the field with \
+                 `#[hyperfly(via = \"Type\")]`, or say `#[hyperfly(required)]` when the code \
+                 refuses a missing `Option`, `#[hyperfly(keep_null)]` when it tells null from a \
+                 missing field, or `#[hyperfly(ignore_serde)]` when it only changes how the JSON \
+                 looks"
             }
             "alias" => {
                 "is a second name, and the schema has one; add `#[hyperfly(ignore_serde)]` when \
@@ -406,6 +425,8 @@ impl Attrs {
             }
             Some("via") => self.via = Some(parsed(meta)?),
             Some("null_if_not_finite") => self.finite = true,
+            Some("required") => self.required = true,
+            Some("keep_null") => self.keep_null = true,
             Some("blank") => self.blank = Some(fallback(meta)?),
             Some("skip") => self.unsent = Some(fallback(meta)?),
             Some("only") => {
@@ -416,8 +437,8 @@ impl Attrs {
             }
             _ => {
                 return Err(meta.error(
-                    "expected `skip`, `only`, `via`, `null_if_not_finite`, `ignore_serde`, \
-                     `blank`, `bound` or `crate`",
+                    "expected `skip`, `only`, `required`, `keep_null`, `via`, \
+                     `null_if_not_finite`, `ignore_serde`, `blank`, `bound` or `crate`",
                 ))
             }
         }
@@ -448,8 +469,14 @@ impl Attrs {
     /// does not matter.
     pub fn check(&self, item: &str) -> Result<()> {
         for Refusal { span, key, reason } in &self.refusals {
-            let code = matches!(key.as_str(), "with" | "serialize_with" | "deserialize_with");
-            if self.ignore_serde || (code && self.via.is_some()) {
+            // What each attribute of hyperfly says in place of the code.
+            let said = match key.as_str() {
+                "with" => self.via.is_some() || self.keep_null,
+                "serialize_with" => self.via.is_some(),
+                "deserialize_with" => self.via.is_some() || self.keep_null || self.required,
+                _ => false,
+            };
+            if self.ignore_serde || said {
                 continue;
             }
             return Err(Error::new(

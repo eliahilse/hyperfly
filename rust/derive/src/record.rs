@@ -192,9 +192,11 @@ impl<'t> Record<'t> {
                             "`null_if_not_finite` is for a number, not for a converted value",
                         ));
                     }
+                    self.check_presence(member)?;
                 }
                 Role::Flat => {
-                    if attrs.via.is_some() || attrs.finite || attrs.predicate.is_some() {
+                    let own = attrs.via.is_some() || attrs.finite || attrs.predicate.is_some();
+                    if own || attrs.required || attrs.keep_null {
                         return Err(Error::new(
                             ident.span(),
                             format!("the fields of the flattened `{ident}` travel one by one, so it cannot be left out or converted"),
@@ -209,6 +211,44 @@ impl<'t> Record<'t> {
                 }
                 Role::Hidden | Role::Ignored => {}
             }
+        }
+        Ok(())
+    }
+
+    /// Whether `required`, `keep_null` and `blank` agree with what serde does about a missing
+    /// field.
+    fn check_presence(&self, member: &Member) -> Result<()> {
+        let (ident, attrs) = (&member.ident, &member.attrs);
+        let refuse = |reason: &str| {
+            Err(Error::new(
+                ident.span(),
+                format!("field `{ident}` {reason}"),
+            ))
+        };
+        let default = attrs.fallback.is_some() || self.defaults;
+        if attrs.required && attrs.keep_null {
+            return refuse("cannot be `required` and tell null from a missing field");
+        }
+        if attrs.required && attrs.predicate.is_some() {
+            return refuse("is `required`, but `skip_serializing_if` leaves it out");
+        }
+        if attrs.required && default {
+            return refuse("is `required`, but serde has a default for a message without it");
+        }
+        if attrs.keep_null && (attrs.via.is_some() || attrs.finite) {
+            return refuse("keeps null for `None`, so it cannot be converted as well");
+        }
+        if attrs.blank.is_some() && (default || attrs.required || attrs.keep_null) {
+            return refuse(
+                "has a value for when it is missing or null, which `blank` would replace",
+            );
+        }
+        let code = |key: &str| key == "with" || key == "deserialize_with";
+        let strict = attrs.refusals.iter().any(|refusal| code(&refusal.key));
+        if attrs.keep_null && strict && !default && !attrs.ignore_serde {
+            return refuse(
+                "reads as `None` when it is missing, where serde reports an error; add `#[serde(default)]`",
+            );
         }
         Ok(())
     }
@@ -245,6 +285,10 @@ impl<'t> Record<'t> {
 
     /// The type that travels for a field.
     fn wire(&self, member: &Member) -> TokenStream {
+        if member.attrs.keep_null {
+            let (lib, ty) = (&self.target.lib, &member.ty);
+            return quote!(<#ty as #lib::KeepNull>::Value);
+        }
         match (&member.attrs.via, option(&member.ty)) {
             (Some(via), Some(_)) => quote!(::core::option::Option<#via>),
             (Some(via), None) => via.to_token_stream(),
@@ -260,6 +304,19 @@ impl<'t> Record<'t> {
                 name, attrs, ty, ..
             } = member;
             match member.role {
+                Role::Travels if attrs.keep_null => {
+                    let wire = self.wire(member);
+                    Some(quote!(#lib::Part::Field(#name, const { #lib::kept::<#wire>() })))
+                }
+                Role::Travels if attrs.required => {
+                    let (wire, finite) = (self.wire(member), attrs.finite);
+                    Some(quote! {
+                        #lib::Part::Field(
+                            #name,
+                            const { #lib::flags::<#wire>(#lib::Missing::Refused, true, #finite) },
+                        )
+                    })
+                }
                 Role::Travels => {
                     let default = attrs.fallback.is_some() || self.defaults;
                     let missing = match (&attrs.predicate, default) {
@@ -270,12 +327,13 @@ impl<'t> Record<'t> {
                     };
                     let plain = self.is_plain(member);
                     let (wire, finite) = (self.wire(member), attrs.finite);
-                    Some(quote! {
-                        #lib::Part::Field(
-                            #name,
-                            #lib::flags::<#wire>(#lib::Missing::#missing, #plain, #finite),
-                        )
-                    })
+                    let mut flags = quote! {
+                        #lib::flags::<#wire>(#lib::Missing::#missing, #plain, #finite)
+                    };
+                    if attrs.blank.is_some() {
+                        flags = quote!(const { #lib::assert_blank::<#wire>(); #flags });
+                    }
+                    Some(quote!(#lib::Part::Field(#name, #flags)))
                 }
                 Role::Flat => Some(quote! {
                     #lib::Part::Flat(<#ty as #lib::Fields>::NAMES, <#ty as #lib::Fields>::TABLE)
@@ -362,6 +420,14 @@ impl<'t> Record<'t> {
         for (at, member) in self.travelling().enumerate() {
             let (place, attrs) = (self.place(member, access), &member.attrs);
             let index = Literal::usize_unsuffixed(at);
+            if attrs.keep_null {
+                let null = Literal::usize_unsuffixed(ON_NULL + at);
+                arms.push(quote! {
+                    #index => #lib::KeepNull::read_kept(&mut #place, reader),
+                    #null => #lib::KeepNull::set_kept(&mut #place),
+                });
+                continue;
+            }
             let read = match (&attrs.via, option(&member.ty)) {
                 (Some(via), Some(inner)) => {
                     quote!(#lib::read_via_option::<#inner, #via>(&mut #place, reader))
@@ -431,6 +497,8 @@ impl<'t> Record<'t> {
                 quote!(#lib::Ref::Via(self, #number))
             } else if attrs.finite {
                 quote!(#lib::Finite::finite(&#place))
+            } else if attrs.keep_null {
+                quote!(#lib::KeepNull::kept(&#place))
             } else {
                 quote!(#lib::Typed::view_field(&#place))
             };
