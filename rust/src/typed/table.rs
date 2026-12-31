@@ -11,7 +11,7 @@ pub const ON_NULL: u16 = 1 << 13;
 /// An optional entry whose field cannot do without a value: the writer leaves it out, and the type
 /// does not say what it reads as then.
 pub const NEEDED: u16 = 1 << 12;
-/// The bits of an entry that number the field for [`Fields::read_at`](super::Fields::read_at).
+/// The bits of an entry that number the field for [`ReadFields::read_at`](super::ReadFields::read_at).
 pub const INDEX: u16 = NEEDED - 1;
 
 /// The travelling fields of one struct.
