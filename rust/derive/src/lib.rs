@@ -97,8 +97,10 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 ///
 /// - `#[hyperfly(name = "Name")]` on a type: its name as a definition, in place of the Rust one. A
 ///   type that a schema uses more than once, or that contains itself, is a definition, and its name
-///   is part of the fingerprint: without this, renaming the Rust type changes it. Two types that say
-///   one name are one definition. They need the same schema, or a codec refuses them with
+///   is part of the fingerprint: without this, renaming the Rust type changes it. A newtype and a
+///   type with a conversion are what they hold, so they have a definition, and a use for a name,
+///   only when they contain themselves. Two types that say one name are one definition. They need
+///   the same schema, or a codec refuses them with
 ///   [`ErrorCode::Ir`](https://docs.rs/hyperfly-core/latest/hyperfly_core/enum.ErrorCode.html).
 /// - `#[hyperfly(blank)]` on a variant, `#[hyperfly(blank = "path")]` on a field or a type: the
 ///   value that is read over. By itself a type picks an empty one. Say it for a type with
@@ -124,7 +126,8 @@ pub fn derive_typed(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 ///
 /// Attributes that serde has for reading do not matter here: `deserialize_with`, `alias`,
 /// `borrow`, `skip_deserializing`, `from`, `try_from` and the `deserialize` half of a `rename`. A
-/// field with `skip_serializing` is not in the schema, and `into` needs no way back.
+/// field or variant with `skip_serializing` is not in the schema; on the unnamed field of a variant
+/// it does not compile. `into` needs no way back.
 ///
 /// The peer that reads needs the same schema. A type that a schema uses more than once becomes a
 /// definition, which has the name of the Rust type. So two types that stand for each other need one

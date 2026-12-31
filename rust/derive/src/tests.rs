@@ -432,6 +432,54 @@ fn only_attributes_for_reading_are_waved_through() {
 }
 
 #[test]
+fn a_field_that_is_not_written_is_left_out_or_refused() {
+    // serde writes such a variant without its data, or the list without the element.
+    let skipped = "#[serde(skip_serializing)]";
+    for source in [
+        format!(r#"#[serde(tag = "kind")] enum E {{ A({skipped} X), B }}"#),
+        format!(r#"#[serde(tag = "kind", content = "c")] enum E {{ A({skipped} X), B }}"#),
+        format!(r#"#[serde(tag = "kind", content = "c")] enum E {{ A(u8, {skipped} u8), B }}"#),
+        format!("#[serde(untagged)] enum E {{ A({skipped} X), B(u8) }}"),
+    ] {
+        let message = written(&source).unwrap_err();
+        assert!(message.contains("`skip_serializing`"), "{message}");
+        assert!(message.contains("variant `A`"), "{message}");
+    }
+    let message = written(&format!("struct S({skipped} u8);")).unwrap_err();
+    assert!(message.contains("no field to send"), "{message}");
+    for source in [
+        format!("struct S {{ a: u8, {skipped} b: Unknown }}"),
+        format!("#[serde(transparent)] struct S(u8, {skipped} Unknown);"),
+        format!(r#"#[serde(tag = "kind")] enum E {{ A {{ a: u8, {skipped} b: Unknown }}, B }}"#),
+        format!(r#"#[serde(tag = "kind")] enum E {{ {skipped} A(Unknown), B }}"#),
+    ] {
+        let code = written(&source).unwrap();
+        assert!(!code.contains("Unknown"), "{code}");
+        // Told that the attribute does not matter, the field travels, as it does for `Typed`.
+        let sent = source.replace(skipped, &format!("{skipped} #[hyperfly(ignore_serde)]"));
+        if !source.contains("transparent") {
+            let code = written(&sent).unwrap();
+            assert!(code.contains("Unknown"), "{code}");
+        }
+    }
+    // What serde has for reading does nothing in these places either.
+    for attribute in [
+        r#"deserialize_with = "path""#,
+        r#"alias = "w""#,
+        "borrow",
+        "skip_deserializing",
+    ] {
+        for source in [
+            r#"#[serde(tag = "kind")] enum E { A(@ X), B }"#,
+            "struct S(@ X);",
+        ] {
+            let code = |attribute: &str| written(&source.replace('@', attribute)).unwrap();
+            assert_eq!(code(&format!("#[serde({attribute})]")), code(""));
+        }
+    }
+}
+
+#[test]
 fn flattened_structs_travel_field_by_field() {
     let flat =
         |attributes: &str| format!("struct S {{ #[serde(flatten)] {attributes} inner: Inner }}");

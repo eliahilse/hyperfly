@@ -98,11 +98,25 @@ impl Place {
                 &["bound", "crate", "ignore_serde", "name", "via", "blank"],
             ),
             Place::Record => (
-                &["rename", "rename_all", "skip", "other", "bound"],
+                &[
+                    "rename",
+                    "rename_all",
+                    "skip",
+                    "skip_serializing",
+                    "other",
+                    "bound",
+                ],
                 &["blank", "ignore_serde", "only"],
             ),
             Place::Variant => (
-                &["rename", "rename_all", "skip", "other", "bound"],
+                &[
+                    "rename",
+                    "rename_all",
+                    "skip",
+                    "skip_serializing",
+                    "other",
+                    "bound",
+                ],
                 &["blank", "ignore_serde"],
             ),
             Place::Field => (
@@ -111,6 +125,7 @@ impl Place {
                     "default",
                     "flatten",
                     "skip",
+                    "skip_serializing",
                     "skip_serializing_if",
                     "bound",
                 ],
@@ -125,7 +140,10 @@ impl Place {
                 ],
             ),
             Place::Inner => (&["bound"], &["ignore_serde"]),
-            Place::Beside => (&["bound", "default", "skip"], &["ignore_serde", "skip"]),
+            Place::Beside => (
+                &["bound", "default", "skip", "skip_serializing"],
+                &["ignore_serde", "skip"],
+            ),
         }
     }
 }
@@ -239,6 +257,8 @@ pub struct Attrs {
     pub fallback: Option<Fallback>,
     pub predicate: Option<ExprPath>,
     pub skip: bool,
+    /// `skip_serializing` on a type that is only written, where it means the same as `skip`.
+    unwritten: bool,
     /// The type of `from` or `try_from`, and whether it is `from`.
     pub from: Option<(Type, bool)>,
     pub into: Option<Type>,
@@ -324,6 +344,7 @@ impl Attrs {
                 attribute.parse_nested_meta(|meta| attrs.hyperfly(&meta, reads))?;
             }
         }
+        attrs.skip |= attrs.unwritten && !attrs.ignore_serde;
         Ok(attrs)
     }
 
@@ -391,8 +412,7 @@ impl Attrs {
                 return Ok(());
             }
             "skip_serializing" if !reads => {
-                self.given.pop();
-                self.skip = true;
+                self.unwritten = true;
                 return Ok(());
             }
             "from" | "try_from" => {
