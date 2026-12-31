@@ -7,6 +7,19 @@ type Struct = Record<string, unknown>;
 /** Reads one value at a depth. A union tells its variant the tag and its value, the first field of the object. */
 type Read = (depth: number, tag?: string, name?: string) => unknown;
 
+/** Which lists of numbers a decoder returns as typed arrays, each with a buffer of its own. */
+export interface PooledReadOptions {
+  /** Returns every `array` of `float64` as a Float64Array. Default: false. */
+  float64Arrays?: boolean;
+  /**
+   * Returns every `array` of `int` whose `min` and `max` both fit 32 bits as a Uint32Array, or as an Int32Array when
+   * `min` is negative. Every other one stays an array. Default: false.
+   */
+  intArrays?: boolean;
+}
+
+type ListClass = Float64ArrayConstructor | Uint32ArrayConstructor | Int32ArrayConstructor;
+
 /** Text blocks below this many bytes are converted here: a call into the platform costs as much as about 12 characters. */
 const SHORT = 12;
 
@@ -17,7 +30,11 @@ const SHORT = 12;
  * Bodies may be tiny and frequent, so a call pays only for what its body holds: no view, array or conversion of text
  * before something needs it.
  */
-export function pooledDecoder(ir: IRNode, limits: Limits): (bytes: Uint8Array, start: number) => unknown {
+export function pooledDecoder(
+  ir: IRNode,
+  limits: Limits,
+  { float64Arrays, intArrays }: PooledReadOptions = {},
+): (bytes: Uint8Array, start: number) => unknown {
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   let b: Uint8Array;
   let view: DataView | undefined;
@@ -63,9 +80,9 @@ export function pooledDecoder(ir: IRNode, limits: Limits): (bytes: Uint8Array, s
     const half = ((c & 127) >> 1) + (c < 128 ? 0 : rest() * 64);
     return integer(c & 1 ? -half - 1 : half);
   };
+  const data = (): DataView => (view ??= new DataView(b.buffer, b.byteOffset));
   const float64 = (): number => {
-    view ??= new DataView(b.buffer, b.byteOffset);
-    const x = view.getFloat64(skip(8), true);
+    const x = data().getFloat64(skip(8), true);
     return x - x !== 0 || Object.is(x, -0) ? fail("float") : x;
   };
   const flag = (): boolean => {
@@ -105,12 +122,25 @@ export function pooledDecoder(ir: IRNode, limits: Limits): (bytes: Uint8Array, s
   /** The depth of a child, or zero where there may be none: that is an error once a child is reached, and not before. */
   const below = (depth: number): number => (depth < limits.maxDepth ? depth + 1 : 0);
 
-  const list = (read: Read, length?: number): Read => (depth) => {
+  /** `List` makes what the elements are read into, an array when it is missing. */
+  const list = (read: Read, length?: number, List?: ListClass | false): Read => (depth) => {
     const child = below(depth);
-    const out = new Array<unknown>(enter(length ?? uvarint()));
+    const count = enter(length ?? uvarint());
+    const out = new (List || Array)(count) as unknown[];
     let i = 0;
     try {
-      for (; i < out.length; i++) out[i] = read(child || fail("depth"));
+      if (count && !child) fail("depth");
+      if (read === float64) {
+        // Numbers are read here without a call for each, which takes half the time. The first one that is wrong or cut
+        // off is left to the loop below, which fails there.
+        const numbers = data();
+        for (; i < count && p + 8 <= end; p += 8) {
+          const x = numbers.getFloat64(p, true);
+          if (x - x !== 0 || Object.is(x, -0)) break;
+          out[i++] = x;
+        }
+      }
+      for (; i < count; i++) out[i] = read(child);
     } catch (e) {
       within(e, `[${i}]`);
     }
@@ -139,7 +169,8 @@ export function pooledDecoder(ir: IRNode, limits: Limits): (bytes: Uint8Array, s
   const json: Read = (depth) => (jsonReads[byte()] ?? fail("marker"))(depth);
   const jsonReads: Read[] = [() => null, () => false, () => true, svarint, jsonFloat, string, list(json), record(json)];
 
-  const root = compile<Read>(ir, resolver(ir), (read) => ({
+  const resolve = resolver(ir);
+  const root = compile<Read>(ir, resolve, (read) => ({
     bool: () => flag,
     int: ({ min, max }) => () => (min === undefined ? integer(svarint(), max) : integer(uvarint(min), max)),
     float64: () => float64,
@@ -156,7 +187,15 @@ export function pooledDecoder(ir: IRNode, limits: Limits): (bytes: Uint8Array, s
       const value = read(inner);
       return (depth) => (flag() ? value(below(depth) || fail("depth")) : null);
     },
-    array: ({ element, length }) => list(read(element), length),
+    array: ({ element, length }) => {
+      const value = read(element);
+      // Only an int has bounds, and a missing one compares false. No list becomes a Uint8Array: that is what bytes are,
+      // and a oneOf could not tell the two apart when the value is written again.
+      const { min, max } = resolve(element) as { min: number; max: number };
+      const List = value === float64 ? float64Arrays && Float64Array : intArrays
+        && (min >= 0 ? max < 2 ** 32 && Uint32Array : min >= -(2 ** 31) && max < 2 ** 31 && Int32Array);
+      return list(value, length, List);
+    },
     map: ({ value }) => record(read(value)),
     json: () => json,
     oneOf: ({ variants }) => {

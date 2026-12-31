@@ -2,7 +2,7 @@ import { EncodeError } from "./errors.js";
 import type { IRNode } from "./ir.js";
 import type { Limits } from "./limits.js";
 import { admitsNull, compile, fail, Fault, isStackOverflow, layoutOf, resolver, utf8Size, within, type Field } from "./pooled-schema.js";
-import { isUint8Array } from "./typed-array.js";
+import { isUint8Array, typedArrayLengthOf } from "./typed-array.js";
 
 /** What an encoder does with values that `JSON.stringify` would let pass. */
 export interface PooledWriteOptions {
@@ -151,19 +151,31 @@ export function pooledEncoder(
     }
   };
 
-  const list = (write: Write, length?: number): Write => (value, depth) => {
-    if (typeOf(value) !== ARRAY) fail("type");
+  /** A list of numbers is `numeric`: a typed array is one too, and is written like the plain array of its numbers. */
+  const list = (write: Write, length?: number, numeric?: boolean): Write => (value, depth) => {
     const x = value as unknown[];
-    const count = x.length;
+    const count = (numeric && ArrayBuffer.isView(x) ? typedArrayLengthOf(x) : typeOf(x) === ARRAY ? x.length : -1) as number;
     // a proxy can report anything
     if (count !== count >>> 0) fail("type");
     const child = below(depth);
     enter(count, length);
     let i = 0;
     try {
+      if (count && !child) fail("depth");
       for (; i < count; i++) {
+        if (write === float64) {
+          // Finite numbers are written here without a call for each, which takes half the time, as far as there is room.
+          // The one that ends this loop, the last one at the latest, goes the way of every other element: that makes
+          // room or fails.
+          const stop = Math.min(count - 1, i + (b.length - SLACK - n) / 8);
+          for (; i < stop; n += 8, i++) {
+            const y = x[i] as number;
+            if (!Number.isFinite(y)) break;
+            view.setFloat64(n, y + 0, true);
+          }
+        }
         room(0);
-        write(x[i], child || fail("depth"));
+        write(x[i], child);
       }
     } catch (e) {
       within(e, `[${i}]`);
@@ -247,7 +259,7 @@ export function pooledEncoder(
         if (present) value(x, below(depth) || fail("depth"));
       };
     },
-    array: ({ element, length }) => list(write(element), length),
+    array: ({ element, length }) => list(write(element), length, TYPES[resolve(element).kind] === "number"),
     map: ({ value }) => record(write(value)),
     json: () => json,
     oneOf: ({ variants }) => {
@@ -257,7 +269,9 @@ export function pooledEncoder(
         return node.kind === "literal" ? typeof node.value : (TYPES[node.kind] ?? OBJECT);
       });
       return (x, depth) => {
-        const i = types.indexOf(isUint8Array(x) ? BYTES : typeOf(x));
+        // A Uint8Array is bytes whatever the variants are, since the class of a value is its own (plan-pooled-v1 §4.2).
+        // Every other view counts as an array, and an array node that does not take it fails with the same code.
+        const i = types.indexOf(isUint8Array(x) ? BYTES : ArrayBuffer.isView(x) ? ARRAY : typeOf(x));
         if (i < 0) fail("type");
         uvarint(i);
         writes[i]!(x, depth);

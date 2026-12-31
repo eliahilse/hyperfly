@@ -6,7 +6,7 @@ import { gzipSync } from "node:zlib";
 
 /**
  * hyperfly/pooled is made for browsers, so what an application ships of it is part of its contract. The bounds stand
- * about 5 percent above the size when they were set, to catch growth: raise them only for something worth its bytes.
+ * a little above the size when they were set, to catch growth: raise them only for something worth its bytes.
  */
 const entry = JSON.stringify(join(import.meta.dir, "../src/pooled.ts"));
 const directory = mkdtempSync(join(tmpdir(), "hyperfly-size-"));
@@ -20,9 +20,9 @@ async function bundle(names: readonly string[]): Promise<string> {
 }
 
 for (const [names, bytes] of [
-  [["pooledReader"], 3030],
-  [["pooledWriter"], 3620],
-  [["pooledReader", "pooledWriter"], 5400],
+  [["pooledReader"], 3170],
+  [["pooledWriter"], 3760],
+  [["pooledReader", "pooledWriter"], 5550],
 ] as const) {
   test(`${names.join(" and ")} take at most ${bytes} bytes, minified and gzipped`, async () => {
     const code = await bundle(names);
