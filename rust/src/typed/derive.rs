@@ -24,12 +24,24 @@ pub enum Missing {
     /// It has a predicate that leaves it out and nothing that says what it reads as then. serde
     /// refuses to read it, unless it is an `Option`.
     Lost,
+    /// It is an `Option` that is always there: `None` is null and a missing field is refused.
+    Refused,
 }
 
 /// The flags of a field of type `T`. `plain` says that a field left out reads as the blank value
 /// of its type; `finite` that a non-finite number is written as null.
 pub const fn flags<T: Typed>(missing: Missing, plain: bool, finite: bool) -> u16 {
-    let optional = !matches!(missing, Missing::Never) || T::MAY_MISS;
+    let optional = match missing {
+        Missing::Never => T::MAY_MISS,
+        Missing::Refused => {
+            assert!(
+                T::MAY_MISS,
+                "`required` is for an `Option`; any other field without a default is required already"
+            );
+            false
+        }
+        Missing::Default | Missing::Skipped | Missing::Lost => true,
+    };
     // Where a missing field reads as `None`, a `None` its predicate keeps can stay out as well.
     let skipped = matches!(missing, Missing::Skipped | Missing::Lost);
     let null = T::NULLABLE && !(plain && skipped);
@@ -179,6 +191,46 @@ macro_rules! finite {
 }
 
 finite! { f32 f64 }
+
+/// The flags of a field with `keep_null` whose inner option is a `T`. The blank value is the outer
+/// `None`, so the field must be told about a null, unless the null is one of the type itself.
+pub const fn kept<T: Typed>() -> u16 {
+    assert!(T::MAY_MISS, "`keep_null` is for an `Option<Option<T>>`");
+    match T::NULLABLE {
+        true => OPTIONAL | NULLABLE | ON_NULL,
+        false => OPTIONAL,
+    }
+}
+
+/// A field with `keep_null`: the outer `None` is a missing field and the inner one is null.
+#[diagnostic::on_unimplemented(
+    message = "`keep_null` is for an `Option<Option<T>>`",
+    label = "this field is a `{Self}`"
+)]
+pub trait KeepNull {
+    /// The inner option, which is what travels.
+    type Value: Typed;
+    /// The field, to write it.
+    fn kept(&self) -> Ref<'_>;
+    /// Reads the value of a field that is there and not null.
+    fn read_kept(&mut self, reader: &mut Reader<'_>);
+    /// Makes the field null.
+    fn set_kept(&mut self);
+}
+
+impl<T: Typed> KeepNull for Option<T> {
+    type Value = T;
+
+    fn kept(&self) -> Ref<'_> {
+        self.as_ref().map_or(Ref::Absent, T::view_field)
+    }
+    fn read_kept(&mut self, reader: &mut Reader<'_>) {
+        self.insert(T::blank()).read_field(reader);
+    }
+    fn set_kept(&mut self) {
+        self.insert(T::blank()).set_null();
+    }
+}
 
 /// The struct of a variant without fields.
 pub struct Unit;

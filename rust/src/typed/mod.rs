@@ -369,6 +369,37 @@ pub trait Fields: Typed {
 /// }
 /// TypedCodec::<Twice>::with_fingerprint([0; 16], hyperfly_core::Limits::default()).decode(&[]);
 /// ```
+/// `keep_null` on an option that has one null:
+/// ```compile_fail
+/// use hyperfly_core::typed::{Typed, TypedCodec};
+/// #[derive(Typed)]
+/// struct Change { #[hyperfly(keep_null)] value: Option<u8> }
+/// TypedCodec::<Change>::schema();
+/// ```
+/// ```compile_fail
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Typed)]
+/// struct Change { #[hyperfly(keep_null)] value: Vec<Option<u8>> }
+/// ```
+/// ```
+/// use hyperfly_core::typed::{Typed, TypedCodec};
+/// #[derive(Typed)]
+/// struct Change { #[hyperfly(keep_null)] value: Option<Option<u8>> }
+/// TypedCodec::<Change>::schema();
+/// ```
+/// `required` on a field that is required anyway:
+/// ```compile_fail
+/// use hyperfly_core::typed::{Typed, TypedCodec};
+/// #[derive(Typed)]
+/// struct Change { #[hyperfly(required)] value: u8 }
+/// TypedCodec::<Change>::schema();
+/// ```
+/// ```
+/// use hyperfly_core::typed::{Typed, TypedCodec};
+/// #[derive(Typed)]
+/// struct Change { #[hyperfly(required)] value: Option<u8> }
+/// TypedCodec::<Change>::schema();
+/// ```
 /// A converted type with nothing to read over:
 /// ```compile_fail
 /// #[derive(hyperfly_core::typed::Typed, Clone)]
