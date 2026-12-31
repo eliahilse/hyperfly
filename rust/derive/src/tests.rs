@@ -4,14 +4,14 @@ use super::expand;
 
 /// The message for a type that must not compile.
 fn refused(source: &str) -> String {
-    match expand(syn::parse_str(source).unwrap()) {
+    match expand(syn::parse_str(source).unwrap(), true) {
         Ok(_) => panic!("compiles: {source}"),
         Err(error) => error.to_string(),
     }
 }
 
 fn accepted(source: &str) {
-    if let Err(error) = expand(syn::parse_str(source).unwrap()) {
+    if let Err(error) = expand(syn::parse_str(source).unwrap(), true) {
         panic!("{error}: {source}");
     }
 }
@@ -353,6 +353,60 @@ fn structs_need_named_fields() {
     assert!(refused("struct S<'a> { a: &'a str }").contains("cannot borrow"));
     assert!(refused("union U { a: u8 }").contains("union"));
     accepted("struct S(u8);");
+}
+
+/// The result of `#[derive(Encode)]`: the code, or the message.
+fn written(source: &str) -> Result<String, String> {
+    match expand(syn::parse_str(source).unwrap(), false) {
+        Ok(code) => Ok(code.to_string()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[test]
+fn a_type_that_is_only_written_has_no_code_that_reads() {
+    for source in [
+        "struct S<'a> { a: &'a str }",
+        "struct S<'a>(&'a str);",
+        r#"#[serde(tag = "kind")] enum E<'a> { A { a: &'a str }, B(X<'a>), C }"#,
+        r#"#[serde(tag = "kind", content = "value")] enum E<'a> { A { a: &'a str }, B(u8, u8), C }"#,
+        r#"#[serde(untagged)] enum E<'a> { A { a: &'a str }, B(u8) }"#,
+        "enum E { A, B }",
+        r#"#[serde(into = "u8")] struct S { a: u8 }"#,
+        r#"#[hyperfly(via = "u8")] struct S { a: u8 }"#,
+    ] {
+        let code = written(source).unwrap();
+        for name in ["Reader", "Typed", "blank", "BLANK_DEPTH"] {
+            assert!(!code.contains(name), "`{name}` for {source}: {code}");
+        }
+    }
+    let message = refused("struct S<'a> { a: &'a str }");
+    assert!(message.contains("derive `Encode`"), "{message}");
+}
+
+#[test]
+fn only_attributes_for_reading_are_waved_through() {
+    for attribute in [
+        r#"deserialize_with = "path""#,
+        r#"alias = "w""#,
+        "borrow",
+        "skip_deserializing",
+        "skip_serializing",
+        r#"rename(serialize = "a", deserialize = "b")"#,
+    ] {
+        written(&field(&format!("#[serde({attribute})]"))).unwrap();
+    }
+    for (attribute, key) in [
+        (r#"with = "path""#, "with"),
+        (r#"serialize_with = "path""#, "serialize_with"),
+        (r#"getter = "path""#, "getter"),
+        (r#"brand_new(a = "b")"#, "brand_new"),
+    ] {
+        let message = written(&field(&format!("#[serde({attribute})]"))).unwrap_err();
+        assert!(message.contains(&format!("`{key}`")), "{message}");
+    }
+    let message = written(&field(r#"#[hyperfly(blank = "path")]"#)).unwrap_err();
+    assert!(message.contains("only written"), "{message}");
 }
 
 #[test]

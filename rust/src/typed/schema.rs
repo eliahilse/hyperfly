@@ -1,9 +1,10 @@
 //! The schema of a type. Names live here and in the code the derive writes for it, so a program
 //! that takes its fingerprint as a constant carries none of them.
 
-use super::Typed;
+use super::Encode;
 use crate::ir::{Field, Named, Node};
 use std::any::TypeId;
+use std::marker::PhantomData;
 
 struct Shape {
     id: TypeId,
@@ -11,6 +12,9 @@ struct Shape {
     node: Node,
     uses: usize,
 }
+
+/// The [`Encode::Identity`] of a type like `Kind` that holds a type with the identity `T`.
+pub struct Of<Kind, T>(PhantomData<(Kind, T)>);
 
 /// The structs and enums met while a schema is built.
 ///
@@ -28,12 +32,12 @@ pub struct Shapes {
 impl Shapes {
     /// The schema of `T`, built on the first call and referred to by number for now.
     #[doc(hidden)]
-    pub fn named<T: Typed>(
+    pub fn named<T: Encode>(
         &mut self,
         name: &'static str,
         build: impl FnOnce(&mut Shapes) -> Node,
     ) -> Node {
-        let id = TypeId::of::<T>();
+        let id = TypeId::of::<T::Identity>();
         let number = match self.list.iter().position(|shape| shape.id == id) {
             Some(number) => number,
             None => {
@@ -55,12 +59,12 @@ impl Shapes {
     /// The schema of a type that is written as another one: a newtype, or a type with a
     /// conversion. It needs no definition of its own unless it contains itself.
     #[doc(hidden)]
-    pub fn wrapper<T: Typed>(
+    pub fn wrapper<T: Encode>(
         &mut self,
         name: &'static str,
         build: impl FnOnce(&mut Shapes) -> Node,
     ) -> Node {
-        let id = TypeId::of::<T>();
+        let id = TypeId::of::<T::Identity>();
         let known = |shapes: &Shapes| shapes.list.iter().position(|shape| shape.id == id);
         if known(self).is_none() && self.open.contains(&id) {
             self.list.push(Shape {
@@ -184,7 +188,7 @@ impl Shapes {
 }
 
 /// The schema of `T`.
-pub(super) fn schema<T: Typed>() -> Node {
+pub(super) fn schema<T: Encode>() -> Node {
     let mut shapes = Shapes::default();
     let root = T::node(&mut shapes);
     shapes.join();

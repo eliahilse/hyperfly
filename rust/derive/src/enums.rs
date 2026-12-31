@@ -64,7 +64,7 @@ pub fn expand(target: &Target, data: DataEnum) -> Result<TokenStream> {
     let mut variants = Vec::new();
     let mut skipped = Vec::new();
     for variant in &data.variants {
-        let own = Attrs::parse(&variant.attrs)?;
+        let own = Attrs::parse(&variant.attrs, target.reads)?;
         let ident = variant.ident.clone();
         if own.skip {
             skipped.push(ident);
@@ -98,7 +98,7 @@ pub fn expand(target: &Target, data: DataEnum) -> Result<TokenStream> {
                 let item = format!("the field of variant `{}`", variant.ident);
                 let mut types = Vec::new();
                 for field in &fields.unnamed {
-                    let inner = Attrs::parse(&field.attrs)?;
+                    let inner = Attrs::parse(&field.attrs, target.reads)?;
                     inner.check(&item)?;
                     inner.check_place(Place::Inner, &item)?;
                     types.push(field.ty.clone());
@@ -332,10 +332,28 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
         }
     });
 
-    let typed = target.implement(
-        "Typed",
+    let identity = target.identity();
+    let encode = target.implement(
+        "Encode",
         quote! {
             const CLASS: #lib::Class = #lib::Class::#class;
+            type Identity = #identity;
+
+            fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
+                shapes.named::<Self>(#name, |shapes| #node)
+            }
+            fn view(&self) -> #lib::Ref<'_> {
+                const { #asserts };
+                match self {
+                    #(#views)*
+                    #(Self::#skipped { .. } => #lib::Ref::Unfit,)*
+                }
+            }
+        },
+    );
+    let typed = target.implement_read(
+        "Typed",
+        quote! {
             const BLANK_DEPTH: usize = {
                 #asserts
                 #lib::deeper(#depths)
@@ -344,9 +362,6 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
             fn blank() -> Self {
                 const { ::core::assert!(<Self as #lib::Typed>::BLANK_DEPTH > 0) };
                 #blank_value
-            }
-            fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
-                shapes.named::<Self>(#name, |shapes| #node)
             }
             fn read(&mut self, reader: &mut #lib::Reader<'_>) {
                 *self = <Self as #lib::Typed>::take(reader);
@@ -357,12 +372,6 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
                     #(#takes)*
                 }
             }
-            fn view(&self) -> #lib::Ref<'_> {
-                match self {
-                    #(#views)*
-                    #(Self::#skipped { .. } => #lib::Ref::Unfit,)*
-                }
-            }
         },
     );
 
@@ -370,7 +379,7 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
         let arms = variants.iter().map(|variant| {
             let ident = &variant.ident;
             match &variant.content {
-                Content::Newtype(_) => quote!(Self::#ident(value) => #lib::Typed::view(value),),
+                Content::Newtype(_) => quote!(Self::#ident(value) => #lib::Encode::view(value),),
                 _ => quote!(Self::#ident { .. } => #lib::Ref::Struct(self),),
             }
         });
@@ -470,7 +479,7 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
             },
         )
     });
-    quote!(#typed #items #outer #shown #via)
+    quote!(#encode #typed #items #outer #shown #via)
 }
 
 /// Shows the variants of an enum with `content`. Each is a struct of one field, whose value is the
@@ -486,7 +495,7 @@ fn content(target: &Target, variants: &[Variant]) -> (Option<TokenStream>, Vec<T
             Content::Unit => continue,
             Content::Newtype(ty) => {
                 tables.push(quote!(Self::#ident { .. } => #lib::Held::<#ty>::TABLE,));
-                views.push(quote!(Self::#ident(value) => #lib::Typed::view_field(value),));
+                views.push(quote!(Self::#ident(value) => #lib::Encode::view_field(value),));
                 continue;
             }
             Content::Tuple(types) => {
@@ -495,7 +504,7 @@ fn content(target: &Target, variants: &[Variant]) -> (Option<TokenStream>, Vec<T
                     .collect();
                 lent.push(quote! {
                     Self::#ident(#(#names),*) if number == #number => {
-                        visit(#lib::Ref::Fixed(&#lib::List([#(#lib::Typed::view(#names)),*])));
+                        visit(#lib::Ref::Fixed(&#lib::List([#(#lib::Encode::view(#names)),*])));
                     }
                 });
             }
@@ -557,8 +566,8 @@ fn content_node(lib: &TokenStream, variant: &Variant, content: &LitStr) -> Token
 fn node(lib: &TokenStream, variant: &Variant) -> TokenStream {
     match &variant.content {
         Content::Unit => quote!(#lib::Node::Struct(::std::vec::Vec::new())),
-        Content::Newtype(ty) => quote!(<#ty as #lib::Typed>::node(shapes)),
-        Content::Tuple(types) => quote!(<(#(#types),*) as #lib::Typed>::node(shapes)),
+        Content::Newtype(ty) => quote!(<#ty as #lib::Encode>::node(shapes)),
+        Content::Tuple(types) => quote!(<(#(#types),*) as #lib::Encode>::node(shapes)),
         Content::Record(record) => {
             let schema = record.schema();
             quote!(#lib::Node::Struct(#schema))
@@ -587,7 +596,7 @@ fn asserts(target: &Target, form: &Form, variants: &[Variant]) -> TokenStream {
         }
         Form::Untagged => {
             let classes = variants.iter().map(|variant| match &variant.content {
-                Content::Newtype(ty) => quote!(<#ty as #lib::Typed>::CLASS),
+                Content::Newtype(ty) => quote!(<#ty as #lib::Encode>::CLASS),
                 _ => quote!(#lib::Class::Object),
             });
             quote! {

@@ -16,6 +16,7 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 
 /// Derives [`Typed`](https://docs.rs/hyperfly-core/latest/hyperfly_core/typed/trait.Typed.html)
 /// from the serde attributes of a struct or enum, whether or not it also derives the serde traits.
+/// A type that is only written, which may borrow, derives [`Encode`](macro@Encode) instead.
 ///
 /// | Rust | schema |
 /// |---|---|
@@ -102,7 +103,28 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 #[proc_macro_derive(Typed, attributes(serde, hyperfly))]
 pub fn derive_typed(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = syn::parse_macro_input!(input as DeriveInput);
-    expand(input)
+    expand(input, true)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+/// Derives [`Encode`](https://docs.rs/hyperfly-core/latest/hyperfly_core/typed/trait.Encode.html)
+/// for a type that is only written.
+///
+/// It takes the attributes of [`Typed`](macro@Typed) and gives the same schema, but none of the
+/// code that reads, so the type may borrow: `&'a str`, `&'a [T]`, `&'a T`, `Cow<'a, …>` and other
+/// types that derive `Encode`. `Typed` derives `Encode` as well; a type has one of the two.
+///
+/// Attributes that serde has for reading do not matter here: `deserialize_with`, `alias`,
+/// `borrow`, `skip_deserializing`, `from`, `try_from` and the `deserialize` half of a `rename`. A
+/// field with `skip_serializing` is not in the schema, and `into` needs no way back.
+///
+/// The peer that reads needs the same schema. A definition carries the name of its Rust type, so
+/// two types that stand for each other need the same name where a schema uses them more than once.
+#[proc_macro_derive(Encode, attributes(serde, hyperfly))]
+pub fn derive_encode(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let input = syn::parse_macro_input!(input as DeriveInput);
+    expand(input, false)
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }
@@ -114,6 +136,8 @@ struct Target {
     attrs: Attrs,
     /// The path of `hyperfly_core::typed::derive`.
     lib: TokenStream,
+    /// Whether the type is also read.
+    reads: bool,
 }
 
 impl Target {
@@ -127,10 +151,58 @@ impl Target {
             impl #parameters #lib::#name for #ident #arguments #bounds { #body }
         }
     }
+
+    /// The implementation of a trait for reading, if the type is read.
+    fn implement_read(&self, name: &str, body: TokenStream) -> Option<TokenStream> {
+        self.reads.then(|| self.implement(name, body))
+    }
+
+    /// The type without lifetimes. One that is read has none; for any other one it is a type of
+    /// its own, declared by [`Self::finish`], with the identities of the type parameters.
+    fn identity(&self) -> TokenStream {
+        if self.reads {
+            return quote!(Self);
+        }
+        let lib = &self.lib;
+        let arguments = self
+            .generics
+            .params
+            .iter()
+            .filter_map(|parameter| match parameter {
+                GenericParam::Lifetime(_) => None,
+                GenericParam::Type(parameter) => {
+                    let ident = &parameter.ident;
+                    Some(quote!(<#ident as #lib::Encode>::Identity))
+                }
+                GenericParam::Const(parameter) => Some(parameter.ident.to_token_stream()),
+            });
+        quote!(__Identity<#(#arguments),*>)
+    }
+
+    /// The generated code with what [`Self::identity`] refers to.
+    fn finish(&self, code: TokenStream) -> TokenStream {
+        if self.reads {
+            return code;
+        }
+        let types: Vec<_> = self.generics.type_params().map(|t| &t.ident).collect();
+        let consts = self.generics.const_params().map(|parameter| {
+            let (ident, ty) = (&parameter.ident, &parameter.ty);
+            quote!(const #ident: #ty)
+        });
+        quote! {
+            const _: () = {
+                #[doc(hidden)]
+                pub struct __Identity<#(#types,)* #(#consts),*>(
+                    ::core::marker::PhantomData<(#(#types,)*)>,
+                );
+                #code
+            };
+        }
+    }
 }
 
-fn expand(input: DeriveInput) -> Result<TokenStream> {
-    let attrs = Attrs::parse(&input.attrs)?;
+fn expand(input: DeriveInput, reads: bool) -> Result<TokenStream> {
+    let attrs = Attrs::parse(&input.attrs, reads)?;
     attrs.check(&format!("`{}`", input.ident))?;
     let krate = match &attrs.krate {
         Some(path) => path.to_token_stream(),
@@ -141,14 +213,17 @@ fn expand(input: DeriveInput) -> Result<TokenStream> {
     let mut generics = input.generics;
     for parameter in &mut generics.params {
         match parameter {
-            GenericParam::Lifetime(lifetime) => {
+            GenericParam::Lifetime(lifetime) if reads => {
                 return Err(Error::new_spanned(
                     lifetime,
-                    "a value that is read owns its data, so the type cannot borrow",
+                    "a value that is read owns its data, so the type cannot borrow; derive `Encode` instead of `Typed` for one that is only written",
                 ))
             }
             GenericParam::Type(parameter) if attrs.bound.is_none() => {
-                parameter.bounds.push(parse_quote!(#lib::Typed));
+                parameter.bounds.push(match reads {
+                    true => parse_quote!(#lib::Typed),
+                    false => parse_quote!(#lib::Encode),
+                });
             }
             _ => {}
         }
@@ -163,7 +238,12 @@ fn expand(input: DeriveInput) -> Result<TokenStream> {
         generics,
         attrs,
         lib,
+        reads,
     };
+    Ok(target.finish(generate(&target, input.data)?))
+}
+
+fn generate(target: &Target, data: Data) -> Result<TokenStream> {
     let converted = target.attrs.via.is_some() || target.attrs.from.is_some();
     if converted || target.attrs.into.is_some() {
         target
@@ -171,7 +251,7 @@ fn expand(input: DeriveInput) -> Result<TokenStream> {
             .check_place(Place::Converted, &format!("`{}`", target.ident))?;
     }
     if let Some(via) = &target.attrs.via {
-        return Ok(convert(&target, via, false));
+        return Ok(convert(target, via, false));
     }
     match (&target.attrs.from, &target.attrs.into) {
         (Some((from, infallible)), Some(into)) => {
@@ -182,8 +262,9 @@ fn expand(input: DeriveInput) -> Result<TokenStream> {
                     "hyperfly needs one type for both directions",
                 ));
             }
-            return Ok(convert(&target, from, *infallible));
+            return Ok(convert(target, from, *infallible));
         }
+        (None, Some(into)) if !target.reads => return Ok(convert(target, into, false)),
         (Some((only, _)), None) | (None, Some(only)) => {
             return Err(Error::new_spanned(
                 only,
@@ -192,9 +273,9 @@ fn expand(input: DeriveInput) -> Result<TokenStream> {
         }
         (None, None) => {}
     }
-    match input.data {
-        Data::Struct(data) => structs::expand(&target, data),
-        Data::Enum(data) => enums::expand(&target, data),
+    match data {
+        Data::Struct(data) => structs::expand(target, data),
+        Data::Enum(data) => enums::expand(target, data),
         Data::Union(data) => Err(Error::new_spanned(
             data.union_token,
             "a union does not say which of its fields is set",
@@ -217,11 +298,29 @@ fn convert(target: &Target, via: &Type, infallible: bool) -> TokenStream {
             quote!(1),
         ),
     };
-    let typed = target.implement(
+    let identity = target.identity();
+    let encode = target.implement(
+        "Encode",
+        quote! {
+            const CLASS: #lib::Class = <#via as #lib::Encode>::CLASS;
+            const OWN_NULL: bool = <#via as #lib::Encode>::OWN_NULL;
+            type Identity = #identity;
+
+            fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
+                shapes.wrapper::<Self>(#name, <#via as #lib::Encode>::node)
+            }
+            fn view(&self) -> #lib::Ref<'_> {
+                const { #lib::assert_via::<#via>() };
+                #lib::Ref::Via(self, 0)
+            }
+            fn null() -> #lib::Ref<'static> {
+                <#via as #lib::Encode>::null()
+            }
+        },
+    );
+    let typed = target.implement_read(
         "Typed",
         quote! {
-            const CLASS: #lib::Class = <#via as #lib::Typed>::CLASS;
-            const OWN_NULL: bool = <#via as #lib::Typed>::OWN_NULL;
             const BLANK_DEPTH: usize = #depth;
 
             fn blank() -> Self {
@@ -231,17 +330,8 @@ fn convert(target: &Target, via: &Type, infallible: bool) -> TokenStream {
                 };
                 #blank
             }
-            fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
-                shapes.wrapper::<Self>(#name, <#via as #lib::Typed>::node)
-            }
             fn read(&mut self, reader: &mut #lib::Reader<'_>) {
                 #lib::read_via::<Self, #via>(self, reader);
-            }
-            fn view(&self) -> #lib::Ref<'_> {
-                #lib::Ref::Via(self, 0)
-            }
-            fn null() -> #lib::Ref<'static> {
-                <#via as #lib::Typed>::null()
             }
         },
     );
@@ -250,9 +340,9 @@ fn convert(target: &Target, via: &Type, infallible: bool) -> TokenStream {
         quote! {
             fn with(&self, _: usize, visit: &mut dyn ::core::ops::FnMut(#lib::Ref<'_>)) {
                 let value: #via = ::core::convert::Into::into(::core::clone::Clone::clone(self));
-                visit(#lib::Typed::view(&value));
+                visit(#lib::Encode::view(&value));
             }
         },
     );
-    quote!(#typed #via)
+    quote!(#encode #typed #via)
 }

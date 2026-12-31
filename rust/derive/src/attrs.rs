@@ -160,6 +160,10 @@ impl Rule {
         })
     }
 
+    fn either(text: Option<LitStr>) -> Result<Option<Rule>> {
+        text.map(|text| Rule::parse(&text)).transpose()
+    }
+
     /// The name of a field written in `snake_case`.
     pub fn field(self, name: &str) -> String {
         match self {
@@ -262,10 +266,10 @@ fn parsed<T: Parse>(meta: &ParseNestedMeta) -> Result<T> {
 }
 
 /// `key = "value"`, or `key(serialize = "a", deserialize = "b")` when both sides agree. Names that
-/// differ by direction have no single name on the wire.
-fn both_ways(meta: &ParseNestedMeta) -> Result<LitStr> {
+/// differ by direction have no single name on the wire. A type that is not read has the first one.
+fn both_ways(meta: &ParseNestedMeta, reads: bool) -> Result<Option<LitStr>> {
     if meta.input.peek(Token![=]) {
-        return text(meta);
+        return text(meta).map(Some);
     }
     let mut sides: [Option<LitStr>; 2] = [None, None];
     meta.parse_nested_meta(|side| {
@@ -277,7 +281,8 @@ fn both_ways(meta: &ParseNestedMeta) -> Result<LitStr> {
         Ok(())
     })?;
     match sides {
-        [Some(write), Some(read)] if write.value() == read.value() => Ok(write),
+        [write, _] if !reads => Ok(write),
+        [Some(write), Some(read)] if write.value() == read.value() => Ok(Some(write)),
         _ => Err(meta.error("hyperfly needs one name for both directions")),
     }
 }
@@ -303,36 +308,49 @@ fn fallback(meta: &ParseNestedMeta) -> Result<Fallback> {
 }
 
 impl Attrs {
-    pub fn parse(attributes: &[Attribute]) -> Result<Attrs> {
+    /// `reads` says whether the type is also read. What serde has for reading does not matter to
+    /// one that is not.
+    pub fn parse(attributes: &[Attribute], reads: bool) -> Result<Attrs> {
         let mut attrs = Attrs::default();
         for attribute in attributes {
             if attribute.path().is_ident("serde") {
-                attribute.parse_nested_meta(|meta| attrs.serde(&meta))?;
+                attribute.parse_nested_meta(|meta| attrs.serde(&meta, reads))?;
             } else if attribute.path().is_ident("hyperfly") {
-                attribute.parse_nested_meta(|meta| attrs.hyperfly(&meta))?;
+                attribute.parse_nested_meta(|meta| attrs.hyperfly(&meta, reads))?;
             }
         }
         Ok(attrs)
     }
 
-    fn serde(&mut self, meta: &ParseNestedMeta) -> Result<()> {
+    fn serde(&mut self, meta: &ParseNestedMeta, reads: bool) -> Result<()> {
         let key = match meta.path.get_ident() {
             Some(key) => key.to_string(),
             None => return Err(meta.error("not a serde attribute")),
         };
+        const READING: &[&str] = &[
+            "alias",
+            "borrow",
+            "deserialize_with",
+            "from",
+            "skip_deserializing",
+            "try_from",
+        ];
+        if !reads && READING.contains(&key.as_str()) {
+            return skip_value(meta);
+        }
         let place = (Family::Serde, meta.path.span(), key.clone());
         self.given.push(place);
         let reason = match key.as_str() {
             "rename" => {
-                self.rename = Some(both_ways(meta)?.value());
+                self.rename = both_ways(meta, reads)?.map(|name| name.value());
                 return Ok(());
             }
             "rename_all" => {
-                self.rename_all = Some(Rule::parse(&both_ways(meta)?)?);
+                self.rename_all = Rule::either(both_ways(meta, reads)?)?;
                 return Ok(());
             }
             "rename_all_fields" => {
-                self.rename_all_fields = Some(Rule::parse(&both_ways(meta)?)?);
+                self.rename_all_fields = Rule::either(both_ways(meta, reads)?)?;
                 return Ok(());
             }
             "tag" => {
@@ -364,6 +382,11 @@ impl Attrs {
                 return Ok(());
             }
             "skip" => {
+                self.skip = true;
+                return Ok(());
+            }
+            "skip_serializing" if !reads => {
+                self.given.pop();
                 self.skip = true;
                 return Ok(());
             }
@@ -413,7 +436,7 @@ impl Attrs {
         skip_value(meta)
     }
 
-    fn hyperfly(&mut self, meta: &ParseNestedMeta) -> Result<()> {
+    fn hyperfly(&mut self, meta: &ParseNestedMeta, reads: bool) -> Result<()> {
         let key = meta.path.get_ident().map(Ident::to_string);
         if let Some(key) = &key {
             self.given
@@ -432,6 +455,9 @@ impl Attrs {
             Some("null_if_not_finite") => self.finite = true,
             Some("required") => self.required = true,
             Some("keep_null") => self.keep_null = true,
+            Some("blank") if !reads => {
+                return Err(meta.error("`blank` is for reading, and this type is only written"))
+            }
             Some("blank") => self.blank = Some(fallback(meta)?),
             Some("skip") => self.unsent = Some(fallback(meta)?),
             Some("only") => {

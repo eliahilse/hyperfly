@@ -3,7 +3,7 @@
 
 use super::table::{INDEX, NULLABLE};
 use super::view::{Ref, Struct};
-use super::Typed;
+use super::Encode;
 
 /// One step of [`walk`], in wire order.
 #[non_exhaustive]
@@ -52,7 +52,7 @@ pub enum Event<'a> {
 /// });
 /// assert_eq!(text, 3);
 /// ```
-pub fn walk<T: Typed>(value: &T, visit: &mut dyn FnMut(Event<'_>)) {
+pub fn walk<T: Encode>(value: &T, visit: &mut dyn FnMut(Event<'_>)) {
     step(value.view(), visit);
 }
 
@@ -135,7 +135,7 @@ fn step(value: Ref<'_>, visit: &mut dyn FnMut(Event<'_>)) {
 /// assert_eq!(hash(&vec![1u32, 2]), hash(&vec![1u32, 2]));
 /// assert_ne!(hash(&vec![1u32, 2]), hash(&vec![2u32, 1]));
 /// ```
-pub fn hash<T: Typed>(value: &T) -> u64 {
+pub fn hash<T: Encode>(value: &T) -> u64 {
     let mut hasher = Hasher {
         state: SEED,
         open: Vec::new(),
@@ -234,7 +234,7 @@ impl Hasher {
 /// assert!(same(&0.0, &-0.0));
 /// assert!(!same(&Some(1u8), &None));
 /// ```
-pub fn same<T: Typed>(left: &T, right: &T) -> bool {
+pub fn same<T: Encode>(left: &T, right: &T) -> bool {
     same_ref(left.view(), right.view())
 }
 

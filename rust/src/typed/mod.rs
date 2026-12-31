@@ -75,7 +75,7 @@ pub use types::{Bytes, Key};
 pub use walk::{hash, same, walk, Event};
 
 #[cfg(feature = "derive")]
-pub use hyperfly_derive::Typed;
+pub use hyperfly_derive::{Encode, Typed};
 
 use crate::ir::{Field, Node};
 use read::Reader;
@@ -97,18 +97,51 @@ pub enum Class {
     Object,
 }
 
-/// A type with a schema that reads and writes itself.
+/// A type with a schema that writes itself.
 ///
-/// It is there to be derived and to be named in bounds. What an implementation consists of belongs
-/// to the derive and changes with it, so it cannot be written by hand; a type of another crate
-/// travels through `#[hyperfly(via = "Type")]`.
+/// Everything that is [`Typed`] is `Encode` as well. `#[derive(Encode)]` is for a type that is only
+/// written: it may borrow what it holds, and it has no code that reads.
+///
+#[cfg_attr(feature = "derive", doc = "```")]
+#[cfg_attr(not(feature = "derive"), doc = "```ignore")]
+/// use hyperfly_core::typed::{Encode, Typed, TypedCodec};
+/// use hyperfly_core::Limits;
+///
+/// #[derive(Encode)]
+/// struct Page<'a> {
+///     title: &'a str,
+///     lines: &'a [Line],
+/// }
+///
+/// #[derive(Typed, Debug, PartialEq)]
+/// struct Line {
+///     width: f64,
+/// }
+///
+/// /// The same schema, for the side that reads.
+/// #[derive(Typed)]
+/// struct OwnedPage {
+///     title: String,
+///     lines: Vec<Line>,
+/// }
+///
+/// let lines = [Line { width: 1.5 }];
+/// let page = Page { title: "Notes", lines: &lines };
+/// let bytes = TypedCodec::<Page>::new(Limits::default())?.encode(&page)?;
+/// let read = TypedCodec::<OwnedPage>::new(Limits::default())?.decode(&bytes)?;
+/// assert_eq!((read.title.as_str(), &read.lines[..]), ("Notes", &lines[..]));
+/// # Ok::<(), hyperfly_core::Error>(())
+/// ```
+///
+/// Like [`Typed`] it is there to be derived and to be named in bounds, not to be implemented by
+/// hand.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no hyperfly schema",
-    label = "`Typed` is not implemented for `{Self}`",
-    note = "derive `hyperfly_core::typed::Typed` for it, or on the field use `#[hyperfly(skip)]` or `#[hyperfly(via = \"Type\")]`",
+    label = "`Encode` is not implemented for `{Self}`",
+    note = "derive `hyperfly_core::typed::Typed` for it, or `Encode` when it is only written; on the field use `#[hyperfly(skip)]` or `#[hyperfly(via = \"Type\")]`",
     note = "a tuple has a schema when its elements are all of one type; use a struct for any other"
 )]
-pub trait Typed: Sized + 'static {
+pub trait Encode: Sized {
     /// The class of the type as a variant of a `oneOf`.
     #[doc(hidden)]
     const CLASS: Class;
@@ -121,6 +154,52 @@ pub trait Typed: Sized + 'static {
     /// Whether the schema of this type admits null by itself, so that no nullable may hold it.
     #[doc(hidden)]
     const OWN_NULL: bool = false;
+    /// The type without its lifetimes, which tells types of one name apart. Two types may share it
+    /// when they have the same schema.
+    #[doc(hidden)]
+    type Identity: 'static;
+
+    /// The schema of the type.
+    #[doc(hidden)]
+    fn node(shapes: &mut Shapes) -> Node;
+
+    /// The schema of a struct field of this type, whose flags say what an `Option` would.
+    #[doc(hidden)]
+    fn field_node(shapes: &mut Shapes) -> Node {
+        Self::node(shapes)
+    }
+
+    /// The value, to write it.
+    #[doc(hidden)]
+    fn view(&self) -> Ref<'_>;
+
+    /// The value as a struct field.
+    #[doc(hidden)]
+    #[inline]
+    fn view_field(&self) -> Ref<'_> {
+        self.view()
+    }
+
+    /// How the `None` of an option of this type is written.
+    #[doc(hidden)]
+    #[inline]
+    fn null() -> Ref<'static> {
+        Ref::Null
+    }
+}
+
+/// A type with a schema that reads and writes itself.
+///
+/// It is there to be derived and to be named in bounds. What an implementation consists of belongs
+/// to the derive and changes with it, so it cannot be written by hand; a type of another crate
+/// travels through `#[hyperfly(via = "Type")]`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be read from a hyperfly message",
+    label = "`Typed` is not implemented for `{Self}`",
+    note = "derive `hyperfly_core::typed::Typed` for it, or on the field use `#[hyperfly(skip)]` or `#[hyperfly(via = \"Type\")]`",
+    note = "a type that borrows can only be written; derive `Encode` for whatever holds it"
+)]
+pub trait Typed: Encode + 'static {
     /// Whether [`Self::read`] relies on a blank value. Every other type replaces what is there.
     #[doc(hidden)]
     const NEEDS_BLANK: bool = false;
@@ -133,16 +212,6 @@ pub trait Typed: Sized + 'static {
     /// only in fields that do not travel.
     #[doc(hidden)]
     fn blank() -> Self;
-
-    /// The schema of the type.
-    #[doc(hidden)]
-    fn node(shapes: &mut Shapes) -> Node;
-
-    /// The schema of a struct field of this type, whose flags say what an `Option` would.
-    #[doc(hidden)]
-    fn field_node(shapes: &mut Shapes) -> Node {
-        Self::node(shapes)
-    }
 
     /// Reads a value over `self`.
     #[doc(hidden)]
@@ -168,34 +237,16 @@ pub trait Typed: Sized + 'static {
     #[doc(hidden)]
     #[inline]
     fn set_null(&mut self) {}
-
-    /// The value, to write it.
-    #[doc(hidden)]
-    fn view(&self) -> Ref<'_>;
-
-    /// The value as a struct field.
-    #[doc(hidden)]
-    #[inline]
-    fn view_field(&self) -> Ref<'_> {
-        self.view()
-    }
-
-    /// How the `None` of an option of this type is written.
-    #[doc(hidden)]
-    #[inline]
-    fn null() -> Ref<'static> {
-        Ref::Null
-    }
 }
 
-/// A [`Typed`] struct with named fields, which can be flattened into another and be a variant of
+/// An [`Encode`] struct with named fields, which can be flattened into another and be a variant of
 /// a tagged enum.
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a struct with a hyperfly schema",
-    label = "only a struct with named fields that derives `Typed` can be flattened or be a variant of a tagged enum"
+    label = "only a struct with named fields that derives `Typed` or `Encode` can be flattened or be a variant of a tagged enum"
 )]
-pub trait Fields: Typed {
+pub trait Fields: Encode {
     /// The names of the travelling fields, in wire order.
     #[doc(hidden)]
     const NAMES: &'static [&'static str];
@@ -216,7 +267,7 @@ pub trait Fields: Typed {
     message = "`{Self}` cannot be read field by field",
     label = "only a struct with named fields that derives `Typed`, or a `Box` of one, can be flattened"
 )]
-pub trait ReadFields: Fields {
+pub trait ReadFields: Fields + Typed {
     /// Reads the field with this index of the table.
     #[doc(hidden)]
     fn read_at(&mut self, index: usize, reader: &mut Reader<'_>);
@@ -445,6 +496,45 @@ pub trait ReadFields: Fields {
 /// struct Place { page: u32 }
 /// #[derive(Typed)]
 /// struct Note { #[serde(flatten)] place: Box<Place> }
+/// ```
+/// Reading a type that is only written, by itself or in a field:
+/// ```compile_fail
+/// use hyperfly_core::typed::{Encode, TypedCodec};
+/// #[derive(Encode)]
+/// struct Note { page: u32 }
+/// TypedCodec::<Note>::with_fingerprint([0; 16], hyperfly_core::Limits::default()).decode(&[]);
+/// ```
+/// ```compile_fail
+/// use hyperfly_core::typed::{Encode, Typed};
+/// #[derive(Encode)]
+/// struct Note { page: u32 }
+/// #[derive(Typed)]
+/// struct Notes { list: Vec<Note> }
+/// ```
+/// ```
+/// use hyperfly_core::typed::{Encode, Typed, TypedCodec};
+/// #[derive(Typed)]
+/// struct Note { page: u32 }
+/// #[derive(Typed)]
+/// struct Notes { list: Vec<Note> }
+/// #[derive(Encode)]
+/// struct Borrowed<'a> { list: &'a [Note] }
+/// TypedCodec::<Note>::with_fingerprint([0; 16], hyperfly_core::Limits::default()).decode(&[]);
+/// ```
+/// What only the compiler can check holds for a type that is only written as well:
+/// ```compile_fail
+/// use hyperfly_core::typed::{Encode, TypedCodec};
+/// #[derive(Encode)]
+/// #[serde(untagged)]
+/// enum Id<'a> { Whole(i64), Float(&'a f64) }
+/// TypedCodec::<Id>::with_fingerprint([0; 16], hyperfly_core::Limits::default()).encode(&Id::Whole(1));
+/// ```
+/// ```
+/// use hyperfly_core::typed::{Encode, TypedCodec};
+/// #[derive(Encode)]
+/// #[serde(untagged)]
+/// enum Id<'a> { Whole(i64), Text(&'a str) }
+/// TypedCodec::<Id>::with_fingerprint([0; 16], hyperfly_core::Limits::default()).encode(&Id::Whole(1));
 /// ```
 /// `required` on a field that is required anyway:
 /// ```compile_fail

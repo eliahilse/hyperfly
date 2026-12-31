@@ -172,6 +172,19 @@ theme: Option<Option<String>>,
 `#[hyperfly(skip)]` and `#[hyperfly(only(a, b))]` keep fields out of the
 message.
 
+A type that is only written derives `Encode` instead of `Typed`. It has the same
+schema and may borrow what it holds, such as `&'a str`, `&'a [Line]` or
+`Option<&'a Page>`:
+
+```rust,ignore
+#[derive(Encode)]
+struct Page<'a> {
+    title: &'a str,
+    lines: &'a [Line],
+}
+TypedCodec::<Page>::new(Limits::default())?.encode(&Page { title, lines })?;
+```
+
 The `serde_json` feature adds `serde_json::Number` as a `float64`, `Value` as a
 `json` and `Map<String, Value>` as a map of them. An integral `Number` reads
 back as an integer, as it does from JSON text.

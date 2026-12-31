@@ -94,6 +94,26 @@ pub fn mentions(ty: &impl ToTokens, name: &Ident) -> bool {
     within(ty.to_token_stream(), name)
 }
 
+/// The code with `'static` in place of every lifetime.
+fn without_lifetimes(code: TokenStream) -> TokenStream {
+    let mut tick = false;
+    let tokens = code.into_iter().map(|token| {
+        let named = std::mem::replace(
+            &mut tick,
+            matches!(&token, TokenTree::Punct(punct) if punct.as_char() == '\''),
+        );
+        match token {
+            TokenTree::Ident(ident) if named => Ident::new("static", ident.span()).into(),
+            TokenTree::Group(group) => {
+                let inner = without_lifetimes(group.stream());
+                proc_macro2::Group::new(group.delimiter(), inner).into()
+            }
+            token => token,
+        }
+    });
+    tokens.collect()
+}
+
 /// Whether a name can be a field of a struct (wire-v0 §4.10).
 pub fn check_name(name: &str, at: &impl ToTokens) -> Result<()> {
     let index = name == "0"
@@ -121,7 +141,7 @@ impl<'t> Record<'t> {
             let Some(ident) = field.ident.clone() else {
                 return Err(Error::new_spanned(field, "expected a named field"));
             };
-            let attrs = Attrs::parse(&field.attrs)?;
+            let attrs = Attrs::parse(&field.attrs, target.reads)?;
             attrs.check_place(Place::Field, &format!("field `{ident}`"))?;
             let plain = ident.unraw().to_string();
             let name = match (&attrs.rename, rule) {
@@ -365,6 +385,8 @@ impl<'t> Record<'t> {
     pub fn count(&self) -> TokenStream {
         let (lib, parts) = (&self.target.lib, self.parts());
         if self.flats().next().is_some() {
+            // The length of an array may not depend on a lifetime, and the names do not.
+            let parts = without_lifetimes(parts);
             return quote!({ #lib::count(#parts) });
         }
         let count = self.travelling().count();
@@ -429,8 +451,8 @@ impl<'t> Record<'t> {
             if attrs.keep_null {
                 let null = Literal::usize_unsuffixed(ON_NULL + at);
                 arms.push(quote! {
-                    #index => #lib::KeepNull::read_kept(&mut #place, reader),
-                    #null => #lib::KeepNull::set_kept(&mut #place),
+                    #index => #lib::ReadKept::read_kept(&mut #place, reader),
+                    #null => #lib::ReadKept::set_kept(&mut #place),
                 });
                 continue;
             }
@@ -506,7 +528,7 @@ impl<'t> Record<'t> {
             } else if attrs.keep_null {
                 quote!(#lib::KeepNull::kept(&#place))
             } else {
-                quote!(#lib::Typed::view_field(&#place))
+                quote!(#lib::Encode::view_field(&#place))
             };
             if let Some(predicate) = &attrs.predicate {
                 view = quote! {
@@ -567,7 +589,7 @@ impl<'t> Record<'t> {
             arms.push(quote! {
                 #number => {
                     let value: #wire = #value;
-                    visit(#lib::Typed::view_field(&value));
+                    visit(#lib::Encode::view_field(&value));
                 }
             });
         }

@@ -1,9 +1,11 @@
-//! [`Typed`] for the types of the standard library.
+//! [`Encode`] and [`Typed`] for the types of the standard library.
 
 use super::derive::{entries, flags, Missing, Part, DONE};
+use super::schema::Of;
 use super::view::Via;
 use super::{
-    hash, Class, Entries, Fields, Items, ReadFields, Reader, Ref, Shapes, Struct, Table, Typed,
+    hash, Class, Encode, Entries, Fields, Items, ReadFields, Reader, Ref, Shapes, Struct, Table,
+    Typed,
 };
 use crate::ir::{Field, Node};
 use crate::wire::ErrorCode;
@@ -14,12 +16,19 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-impl Typed for bool {
+impl Encode for bool {
     const CLASS: Class = Class::Boolean;
+    type Identity = Self;
 
     fn node(_: &mut Shapes) -> Node {
         Node::Bool
     }
+    fn view(&self) -> Ref<'_> {
+        Ref::Bool(*self)
+    }
+}
+
+impl Typed for bool {
     fn blank() -> Self {
         false
     }
@@ -27,28 +36,29 @@ impl Typed for bool {
     fn read(&mut self, reader: &mut Reader<'_>) {
         *self = reader.bool();
     }
-    fn view(&self) -> Ref<'_> {
-        Ref::Bool(*self)
-    }
 }
 
 macro_rules! integers {
     ($($type:ty: $read:ident($($bound:expr),*) -> $view:ident as $wide:ty, $node:expr;)*) => { $(
-        impl Typed for $type {
+        impl Encode for $type {
             const CLASS: Class = Class::Number;
+            type Identity = Self;
 
             fn node(_: &mut Shapes) -> Node {
                 $node
             }
+            fn view(&self) -> Ref<'_> {
+                Ref::$view(*self as $wide)
+            }
+        }
+
+        impl Typed for $type {
             fn blank() -> Self {
                 0
             }
             #[inline]
             fn read(&mut self, reader: &mut Reader<'_>) {
                 *self = reader.$read($($bound),*) as $type;
-            }
-            fn view(&self) -> Ref<'_> {
-                Ref::$view(*self as $wide)
             }
         }
     )* };
@@ -74,12 +84,19 @@ integers! {
     isize: signed(isize::MIN as i64, isize::MAX as i64) -> Signed as i64, int(None, None);
 }
 
-impl Typed for f64 {
+impl Encode for f64 {
     const CLASS: Class = Class::Number;
+    type Identity = Self;
 
     fn node(_: &mut Shapes) -> Node {
         Node::Float64
     }
+    fn view(&self) -> Ref<'_> {
+        Ref::Float(*self)
+    }
+}
+
+impl Typed for f64 {
     fn blank() -> Self {
         0.0
     }
@@ -87,17 +104,21 @@ impl Typed for f64 {
     fn read(&mut self, reader: &mut Reader<'_>) {
         *self = reader.float();
     }
-    fn view(&self) -> Ref<'_> {
-        Ref::Float(*self)
-    }
 }
 
-impl Typed for f32 {
+impl Encode for f32 {
     const CLASS: Class = Class::Number;
+    type Identity = Self;
 
     fn node(_: &mut Shapes) -> Node {
         Node::Float64
     }
+    fn view(&self) -> Ref<'_> {
+        Ref::Float(f64::from(*self))
+    }
+}
+
+impl Typed for f32 {
     fn blank() -> Self {
         0.0
     }
@@ -108,17 +129,35 @@ impl Typed for f32 {
             reader.fail(ErrorCode::Range);
         }
     }
-    fn view(&self) -> Ref<'_> {
-        Ref::Float(f64::from(*self))
-    }
+}
+
+/// Text, wherever it is held.
+macro_rules! texts {
+    ($([$($life:lifetime)?] $type:ty;)*) => { $(
+        impl$(<$life>)? Encode for $type {
+            const CLASS: Class = Class::String;
+            type Identity = String;
+
+            fn node(_: &mut Shapes) -> Node {
+                Node::Str
+            }
+            fn view(&self) -> Ref<'_> {
+                Ref::Str(self)
+            }
+        }
+    )* };
+}
+
+texts! {
+    [] String;
+    [] Box<str>;
+    [] Arc<str>;
+    [] Rc<str>;
+    ['a] Cow<'a, str>;
+    ['a] &'a str;
 }
 
 impl Typed for String {
-    const CLASS: Class = Class::String;
-
-    fn node(_: &mut Shapes) -> Node {
-        Node::Str
-    }
     fn blank() -> Self {
         String::new()
     }
@@ -130,45 +169,79 @@ impl Typed for String {
     fn take(reader: &mut Reader<'_>) -> Self {
         reader.str().to_owned()
     }
-    fn view(&self) -> Ref<'_> {
-        Ref::Str(self)
-    }
 }
 
-impl Typed for Box<str> {
-    const CLASS: Class = Class::String;
+macro_rules! read_texts {
+    ($($type:ty)*) => { $(
+        impl Typed for $type {
+            fn blank() -> Self {
+                String::new().into()
+            }
+            #[inline(never)]
+            fn read(&mut self, reader: &mut Reader<'_>) {
+                *self = reader.str().to_owned().into();
+            }
+        }
+    )* };
+}
 
-    fn node(_: &mut Shapes) -> Node {
-        Node::Str
-    }
-    fn blank() -> Self {
-        Box::default()
-    }
-    #[inline(never)]
-    fn read(&mut self, reader: &mut Reader<'_>) {
-        *self = reader.str().into();
-    }
-    fn view(&self) -> Ref<'_> {
-        Ref::Str(self)
-    }
+read_texts! { Box<str> Arc<str> Rc<str> Cow<'static, str> }
+
+/// What points to a value is that value.
+macro_rules! pointers {
+    ($([$($life:lifetime)?] $type:ty $(: $clone:ident)?;)*) => { $(
+        impl<$($life,)? T: Encode $(+ $clone)?> Encode for $type {
+            const CLASS: Class = T::CLASS;
+            const MAY_MISS: bool = T::MAY_MISS;
+            const NULLABLE: bool = T::NULLABLE;
+            const OWN_NULL: bool = T::OWN_NULL;
+            type Identity = T::Identity;
+
+            fn node(shapes: &mut Shapes) -> Node {
+                T::node(shapes)
+            }
+            fn field_node(shapes: &mut Shapes) -> Node {
+                T::field_node(shapes)
+            }
+            fn view(&self) -> Ref<'_> {
+                T::view(self)
+            }
+            fn view_field(&self) -> Ref<'_> {
+                T::view_field(self)
+            }
+            fn null() -> Ref<'static> {
+                T::null()
+            }
+        }
+
+        impl<$($life,)? T: Fields $(+ $clone)?> Fields for $type {
+            const NAMES: &'static [&'static str] = T::NAMES;
+            const TABLE: &'static Table = T::TABLE;
+
+            fn fields(shapes: &mut Shapes) -> Vec<Field> {
+                T::fields(shapes)
+            }
+            fn as_struct(&self) -> &dyn Struct {
+                T::as_struct(self)
+            }
+        }
+    )* };
+}
+
+pointers! {
+    [] Box<T>;
+    [] Arc<T>;
+    [] Rc<T>;
+    ['a] Cow<'a, T>: Clone;
+    ['a] &'a T;
 }
 
 impl<T: Typed> Typed for Box<T> {
-    const CLASS: Class = T::CLASS;
-    const MAY_MISS: bool = T::MAY_MISS;
-    const NULLABLE: bool = T::NULLABLE;
     const NEEDS_BLANK: bool = T::NEEDS_BLANK;
     const BLANK_DEPTH: usize = 1 + T::BLANK_DEPTH;
-    const OWN_NULL: bool = T::OWN_NULL;
 
     fn blank() -> Self {
         Box::new(T::blank())
-    }
-    fn node(shapes: &mut Shapes) -> Node {
-        T::node(shapes)
-    }
-    fn field_node(shapes: &mut Shapes) -> Node {
-        T::field_node(shapes)
     }
     fn set_null(&mut self) {
         T::set_null(self);
@@ -187,27 +260,6 @@ impl<T: Typed> Typed for Box<T> {
     fn read_field(&mut self, reader: &mut Reader<'_>) {
         T::read_field(self, reader);
     }
-    fn view(&self) -> Ref<'_> {
-        T::view(self)
-    }
-    fn view_field(&self) -> Ref<'_> {
-        T::view_field(self)
-    }
-    fn null() -> Ref<'static> {
-        T::null()
-    }
-}
-
-impl<T: Fields> Fields for Box<T> {
-    const NAMES: &'static [&'static str] = T::NAMES;
-    const TABLE: &'static Table = T::TABLE;
-
-    fn fields(shapes: &mut Shapes) -> Vec<Field> {
-        T::fields(shapes)
-    }
-    fn as_struct(&self) -> &dyn Struct {
-        T::as_struct(self)
-    }
 }
 
 impl<T: ReadFields> ReadFields for Box<T> {
@@ -216,97 +268,45 @@ impl<T: ReadFields> ReadFields for Box<T> {
     }
 }
 
-/// A pointer that may be shared: a value that is read is always a new one.
-macro_rules! shared {
-    ($($type:ident)*) => { $(
-        impl<T: Typed> Typed for $type<T> {
-            const CLASS: Class = T::CLASS;
-            const MAY_MISS: bool = T::MAY_MISS;
-            const NULLABLE: bool = T::NULLABLE;
+/// What may be shared is always read as a new value. It cannot be read one field at a time, which
+/// flattening takes.
+macro_rules! read_shared {
+    ($($type:ty $(: $clone:ident)? = $new:expr;)*) => { $(
+        impl<T: Typed $(+ $clone)?> Typed for $type {
             const BLANK_DEPTH: usize = 1 + T::BLANK_DEPTH;
-            const OWN_NULL: bool = T::OWN_NULL;
 
             fn blank() -> Self {
-                $type::new(T::blank())
-            }
-            fn node(shapes: &mut Shapes) -> Node {
-                T::node(shapes)
-            }
-            fn field_node(shapes: &mut Shapes) -> Node {
-                T::field_node(shapes)
+                $new(T::blank())
             }
             fn set_null(&mut self) {
                 let mut value = T::blank();
                 value.set_null();
-                *self = $type::new(value);
+                *self = $new(value);
             }
             fn read(&mut self, reader: &mut Reader<'_>) {
                 *self = Self::take(reader);
             }
             fn take(reader: &mut Reader<'_>) -> Self {
-                $type::new(T::take(reader))
+                $new(T::take(reader))
             }
             fn read_field(&mut self, reader: &mut Reader<'_>) {
                 let mut value = T::blank();
                 value.read_field(reader);
-                *self = $type::new(value);
-            }
-            fn view(&self) -> Ref<'_> {
-                T::view(self)
-            }
-            fn view_field(&self) -> Ref<'_> {
-                T::view_field(self)
-            }
-            fn null() -> Ref<'static> {
-                T::null()
-            }
-        }
-
-        // It cannot be flattened: what is shared cannot be filled one field at a time.
-        impl<T: Fields> Fields for $type<T> {
-            const NAMES: &'static [&'static str] = T::NAMES;
-            const TABLE: &'static Table = T::TABLE;
-
-            fn fields(shapes: &mut Shapes) -> Vec<Field> {
-                T::fields(shapes)
-            }
-            fn as_struct(&self) -> &dyn Struct {
-                T::as_struct(self)
+                *self = $new(value);
             }
         }
     )* };
 }
 
-shared! { Arc Rc }
-
-/// Text in another place than a `String`.
-macro_rules! texts {
-    ($($type:ty)*) => { $(
-        impl Typed for $type {
-            const CLASS: Class = Class::String;
-
-            fn node(_: &mut Shapes) -> Node {
-                Node::Str
-            }
-            fn blank() -> Self {
-                String::new().into()
-            }
-            #[inline(never)]
-            fn read(&mut self, reader: &mut Reader<'_>) {
-                *self = reader.str().to_owned().into();
-            }
-            fn view(&self) -> Ref<'_> {
-                Ref::Str(self)
-            }
-        }
-    )* };
+read_shared! {
+    Arc<T> = Arc::new;
+    Rc<T> = Rc::new;
+    Cow<'static, T>: Clone = Cow::Owned;
 }
-
-texts! { Arc<str> Rc<str> Cow<'static, str> }
 
 /// A null of the wire is `None`, also where the inner type has a null of its own: that is what
 /// serde makes of it.
-impl<T: Typed> Typed for Option<T> {
+impl<T: Encode> Encode for Option<T> {
     const CLASS: Class = Class::None;
     const MAY_MISS: bool = {
         assert!(
@@ -317,10 +317,8 @@ impl<T: Typed> Typed for Option<T> {
     };
     const NULLABLE: bool = !T::OWN_NULL;
     const OWN_NULL: bool = T::OWN_NULL;
+    type Identity = Of<Option<()>, T::Identity>;
 
-    fn blank() -> Self {
-        None
-    }
     fn node(shapes: &mut Shapes) -> Node {
         const { assert!(Self::MAY_MISS) };
         match T::OWN_NULL {
@@ -331,11 +329,30 @@ impl<T: Typed> Typed for Option<T> {
     fn field_node(shapes: &mut Shapes) -> Node {
         T::node(shapes)
     }
+    fn view(&self) -> Ref<'_> {
+        const { assert!(Self::MAY_MISS) };
+        match self {
+            Some(_) if !T::OWN_NULL => Ref::Some(self),
+            _ => self.view_field(),
+        }
+    }
+    fn view_field(&self) -> Ref<'_> {
+        match self {
+            Some(value) => value.view(),
+            None => T::null(),
+        }
+    }
+}
+
+impl<T: Typed> Typed for Option<T> {
+    fn blank() -> Self {
+        None
+    }
     fn set_null(&mut self) {
         *self = None;
     }
     fn read(&mut self, reader: &mut Reader<'_>) {
-        const { assert!(Self::MAY_MISS) };
+        const { assert!(<Self as Encode>::MAY_MISS) };
         if T::OWN_NULL {
             return self.read_field(reader);
         }
@@ -358,22 +375,9 @@ impl<T: Typed> Typed for Option<T> {
             *self = Some(T::take(reader));
         }
     }
-    fn view(&self) -> Ref<'_> {
-        const { assert!(Self::MAY_MISS) };
-        match self {
-            Some(_) if !T::OWN_NULL => Ref::Some(self),
-            _ => self.view_field(),
-        }
-    }
-    fn view_field(&self) -> Ref<'_> {
-        match self {
-            Some(value) => value.view(),
-            None => T::null(),
-        }
-    }
 }
 
-impl<T: Typed> Items for Option<T> {
+impl<T: Encode> Items for Option<T> {
     fn count(&self) -> usize {
         usize::from(self.is_some())
     }
@@ -382,15 +386,45 @@ impl<T: Typed> Items for Option<T> {
     }
 }
 
-impl<T: Typed> Typed for Vec<T> {
-    const CLASS: Class = Class::Array;
+/// A list, wherever it is held.
+macro_rules! lists {
+    ($([$($life:lifetime)?] $type:ty $(: $clone:ident)?;)*) => { $(
+        impl<$($life,)? T: Encode $(+ $clone)?> Encode for $type {
+            const CLASS: Class = Class::Array;
+            type Identity = Of<Vec<()>, T::Identity>;
 
-    fn node(shapes: &mut Shapes) -> Node {
-        Node::Array {
-            element: Box::new(T::node(shapes)),
-            length: None,
+            fn node(shapes: &mut Shapes) -> Node {
+                Node::Array {
+                    element: Box::new(T::node(shapes)),
+                    length: None,
+                }
+            }
+            fn view(&self) -> Ref<'_> {
+                Ref::List(self)
+            }
         }
-    }
+
+        impl<$($life,)? T: Encode $(+ $clone)?> Items for $type {
+            fn count(&self) -> usize {
+                self.len()
+            }
+            fn item(&self, index: usize) -> Ref<'_> {
+                self.get(index).map_or(Ref::Null, T::view)
+            }
+        }
+    )* };
+}
+
+lists! {
+    [] Vec<T>;
+    [] Box<[T]>;
+    [] Arc<[T]>;
+    [] Rc<[T]>;
+    ['a] Cow<'a, [T]>: Clone;
+    ['a] &'a [T];
+}
+
+impl<T: Typed> Typed for Vec<T> {
     fn blank() -> Self {
         Vec::new()
     }
@@ -417,52 +451,22 @@ impl<T: Typed> Typed for Vec<T> {
         }
         reader.leave();
     }
-    fn view(&self) -> Ref<'_> {
-        Ref::List(self)
-    }
 }
 
-impl<T: Typed> Items for Vec<T> {
-    fn count(&self) -> usize {
-        self.len()
-    }
-    fn item(&self, index: usize) -> Ref<'_> {
-        self.get(index).map_or(Ref::Null, T::view)
-    }
-}
-
-/// A list in another place than a `Vec`.
-macro_rules! lists {
+macro_rules! read_lists {
     ($($type:ty $(: $clone:ident)?;)*) => { $(
         impl<T: Typed $(+ $clone)?> Typed for $type {
-            const CLASS: Class = Class::Array;
-
-            fn node(shapes: &mut Shapes) -> Node {
-                Vec::<T>::node(shapes)
-            }
             fn blank() -> Self {
                 Vec::new().into()
             }
             fn read(&mut self, reader: &mut Reader<'_>) {
                 *self = Vec::take(reader).into();
             }
-            fn view(&self) -> Ref<'_> {
-                Ref::List(self)
-            }
-        }
-
-        impl<T: Typed $(+ $clone)?> Items for $type {
-            fn count(&self) -> usize {
-                self.len()
-            }
-            fn item(&self, index: usize) -> Ref<'_> {
-                self.get(index).map_or(Ref::Null, T::view)
-            }
         }
     )* };
 }
 
-lists! {
+read_lists! {
     Box<[T]>;
     Arc<[T]>;
     Rc<[T]>;
@@ -480,24 +484,26 @@ fn read_set<T: Typed>(reader: &mut Reader<'_>, mut put: impl FnMut(T)) {
     reader.leave();
 }
 
-/// The elements of a set, which has no numbers to ask for them by.
-struct Elements<'a, T>(Vec<&'a T>);
-
-impl<T: Typed> Items for Elements<'_, T> {
-    fn count(&self) -> usize {
-        self.0.len()
-    }
-    fn item(&self, index: usize) -> Ref<'_> {
-        self.0.get(index).map_or(Ref::Null, |item| item.view())
-    }
-}
-
-impl<T: Typed + Ord> Typed for BTreeSet<T> {
+/// The elements of a set have no numbers to ask for them by, so it makes a list of them.
+impl<T: Encode> Encode for BTreeSet<T> {
     const CLASS: Class = Class::Array;
+    type Identity = Of<Vec<()>, T::Identity>;
 
     fn node(shapes: &mut Shapes) -> Node {
         Vec::<T>::node(shapes)
     }
+    fn view(&self) -> Ref<'_> {
+        Ref::Via(self, 0)
+    }
+}
+
+impl<T: Encode> Via for BTreeSet<T> {
+    fn with(&self, _: usize, visit: &mut dyn FnMut(Ref<'_>)) {
+        visit(Ref::List(&self.iter().collect::<Vec<_>>()));
+    }
+}
+
+impl<T: Typed + Ord> Typed for BTreeSet<T> {
     fn blank() -> Self {
         BTreeSet::new()
     }
@@ -507,29 +513,36 @@ impl<T: Typed + Ord> Typed for BTreeSet<T> {
             self.insert(item);
         });
     }
+}
+
+/// The elements are sorted by what they put on the wire. The order of the set itself changes from
+/// run to run, and two equal sets would neither be [`same`](super::same) nor give the same bytes.
+impl<T: Encode, S> Encode for HashSet<T, S> {
+    const CLASS: Class = Class::Array;
+    type Identity = Of<Vec<()>, T::Identity>;
+
+    fn node(shapes: &mut Shapes) -> Node {
+        Vec::<T>::node(shapes)
+    }
     fn view(&self) -> Ref<'_> {
         Ref::Via(self, 0)
     }
 }
 
-impl<T: Typed + Ord> Via for BTreeSet<T> {
+impl<T: Encode, S> Via for HashSet<T, S> {
     fn with(&self, _: usize, visit: &mut dyn FnMut(Ref<'_>)) {
-        visit(Ref::List(&Elements(self.iter().collect())));
+        let mut items: Vec<_> = self.iter().map(|item| (hash(item), item)).collect();
+        items.sort_unstable_by_key(|(hash, _)| *hash);
+        let items: Vec<_> = items.into_iter().map(|(_, item)| item).collect();
+        visit(Ref::List(&items));
     }
 }
 
-/// The elements are sorted by what they put on the wire. The order of the set itself changes from
-/// run to run, and two equal sets would neither be [`same`](super::same) nor give the same bytes.
 impl<T, S> Typed for HashSet<T, S>
 where
     T: Typed + Eq + Hash,
     S: BuildHasher + Default + 'static,
 {
-    const CLASS: Class = Class::Array;
-
-    fn node(shapes: &mut Shapes) -> Node {
-        Vec::<T>::node(shapes)
-    }
     fn blank() -> Self {
         HashSet::default()
     }
@@ -538,23 +551,6 @@ where
         read_set(reader, |item| {
             self.insert(item);
         });
-    }
-    fn view(&self) -> Ref<'_> {
-        Ref::Via(self, 0)
-    }
-}
-
-impl<T, S> Via for HashSet<T, S>
-where
-    T: Typed + Eq + Hash,
-    S: BuildHasher + Default + 'static,
-{
-    fn with(&self, _: usize, visit: &mut dyn FnMut(Ref<'_>)) {
-        let mut items: Vec<_> = self.iter().map(|item| (hash(item), item)).collect();
-        items.sort_unstable_by_key(|(hash, _)| *hash);
-        visit(Ref::List(&Elements(
-            items.into_iter().map(|(_, item)| item).collect(),
-        )));
     }
 }
 
@@ -568,26 +564,31 @@ macro_rules! element {
 /// A tuple whose elements are all of one type: an array with a length.
 macro_rules! tuple {
     ($($at:tt)*) => {
-        impl<T: Typed> Typed for ($(element!($at T),)*) {
+        impl<T: Encode> Encode for ($(element!($at T),)*) {
             const CLASS: Class = Class::Array;
-            const NEEDS_BLANK: bool = T::NEEDS_BLANK;
-            const BLANK_DEPTH: usize = 1 + T::BLANK_DEPTH;
+            type Identity = Of<[(); [$($at),*].len()], T::Identity>;
 
-            fn blank() -> Self {
-                ($(<element!($at T)>::blank(),)*)
-            }
             fn node(shapes: &mut Shapes) -> Node {
                 <[T; [$($at),*].len()]>::node(shapes)
-            }
-            fn read(&mut self, reader: &mut Reader<'_>) {
-                read_all(reader, &mut [$(&mut self.$at),*]);
             }
             fn view(&self) -> Ref<'_> {
                 Ref::Fixed(self)
             }
         }
 
-        impl<T: Typed> Items for ($(element!($at T),)*) {
+        impl<T: Typed> Typed for ($(element!($at T),)*) {
+            const NEEDS_BLANK: bool = T::NEEDS_BLANK;
+            const BLANK_DEPTH: usize = 1 + T::BLANK_DEPTH;
+
+            fn blank() -> Self {
+                ($(<element!($at T)>::blank(),)*)
+            }
+            fn read(&mut self, reader: &mut Reader<'_>) {
+                read_all(reader, &mut [$(&mut self.$at),*]);
+            }
+        }
+
+        impl<T: Encode> Items for ($(element!($at T),)*) {
             fn count(&self) -> usize {
                 [$($at),*].len()
             }
@@ -625,19 +626,27 @@ fn read_all<T: Typed>(reader: &mut Reader<'_>, items: &mut [&mut T]) {
     reader.leave();
 }
 
-impl<T: Typed, const N: usize> Typed for [T; N] {
+impl<T: Encode, const N: usize> Encode for [T; N] {
     const CLASS: Class = Class::Array;
-    const NEEDS_BLANK: bool = T::NEEDS_BLANK;
-    const BLANK_DEPTH: usize = 1 + T::BLANK_DEPTH;
+    type Identity = Of<[(); N], T::Identity>;
 
-    fn blank() -> Self {
-        std::array::from_fn(|_| T::blank())
-    }
     fn node(shapes: &mut Shapes) -> Node {
         Node::Array {
             element: Box::new(T::node(shapes)),
             length: Some(N as u64),
         }
+    }
+    fn view(&self) -> Ref<'_> {
+        Ref::Fixed(self)
+    }
+}
+
+impl<T: Typed, const N: usize> Typed for [T; N] {
+    const NEEDS_BLANK: bool = T::NEEDS_BLANK;
+    const BLANK_DEPTH: usize = 1 + T::BLANK_DEPTH;
+
+    fn blank() -> Self {
+        std::array::from_fn(|_| T::blank())
     }
     fn read(&mut self, reader: &mut Reader<'_>) {
         let count = reader.fixed(N as u64);
@@ -649,12 +658,9 @@ impl<T: Typed, const N: usize> Typed for [T; N] {
         }
         reader.leave();
     }
-    fn view(&self) -> Ref<'_> {
-        Ref::Fixed(self)
-    }
 }
 
-impl<T: Typed, const N: usize> Items for [T; N] {
+impl<T: Encode, const N: usize> Items for [T; N] {
     fn count(&self) -> usize {
         N
     }
@@ -765,12 +771,19 @@ macro_rules! view_map {
     };
 }
 
-impl<K: Key + Ord, V: Typed> Typed for BTreeMap<K, V> {
+impl<K: Key + Ord, V: Encode> Encode for BTreeMap<K, V> {
     const CLASS: Class = Class::Object;
+    type Identity = Of<BTreeMap<(), ()>, V::Identity>;
 
     fn node(shapes: &mut Shapes) -> Node {
         Node::Map(Box::new(V::node(shapes)))
     }
+    fn view(&self) -> Ref<'_> {
+        Ref::Map(self)
+    }
+}
+
+impl<K: Key + Ord, V: Typed> Typed for BTreeMap<K, V> {
     fn blank() -> Self {
         BTreeMap::new()
     }
@@ -784,13 +797,27 @@ impl<K: Key + Ord, V: Typed> Typed for BTreeMap<K, V> {
             }
         });
     }
+}
+
+impl<K: Key + Ord, V: Encode> Entries for BTreeMap<K, V> {
+    view_map!();
+}
+
+impl<K, V, S> Encode for HashMap<K, V, S>
+where
+    K: Key + Eq + Hash,
+    V: Encode,
+    S: BuildHasher,
+{
+    const CLASS: Class = Class::Object;
+    type Identity = Of<BTreeMap<(), ()>, V::Identity>;
+
+    fn node(shapes: &mut Shapes) -> Node {
+        Node::Map(Box::new(V::node(shapes)))
+    }
     fn view(&self) -> Ref<'_> {
         Ref::Map(self)
     }
-}
-
-impl<K: Key + Ord, V: Typed> Entries for BTreeMap<K, V> {
-    view_map!();
 }
 
 impl<K, V, S> Typed for HashMap<K, V, S>
@@ -799,11 +826,6 @@ where
     V: Typed,
     S: BuildHasher + Default + 'static,
 {
-    const CLASS: Class = Class::Object;
-
-    fn node(shapes: &mut Shapes) -> Node {
-        Node::Map(Box::new(V::node(shapes)))
-    }
     fn blank() -> Self {
         HashMap::default()
     }
@@ -817,16 +839,13 @@ where
             }
         });
     }
-    fn view(&self) -> Ref<'_> {
-        Ref::Map(self)
-    }
 }
 
 impl<K, V, S> Entries for HashMap<K, V, S>
 where
     K: Key + Eq + Hash,
-    V: Typed,
-    S: BuildHasher + Default + 'static,
+    V: Encode,
+    S: BuildHasher,
 {
     view_map!();
 }
@@ -848,16 +867,20 @@ impl From<Bytes> for Vec<u8> {
 }
 
 impl Typed for Bytes {
-    const CLASS: Class = Class::Bytes;
-
     fn blank() -> Self {
         Bytes(Vec::new())
     }
-    fn node(_: &mut Shapes) -> Node {
-        Node::Bytes
-    }
     fn read(&mut self, reader: &mut Reader<'_>) {
         self.0 = reader.bytes().to_owned();
+    }
+}
+
+impl Encode for Bytes {
+    const CLASS: Class = Class::Bytes;
+    type Identity = Self;
+
+    fn node(_: &mut Shapes) -> Node {
+        Node::Bytes
     }
     fn view(&self) -> Ref<'_> {
         Ref::Bytes(&self.0)
@@ -865,22 +888,30 @@ impl Typed for Bytes {
 }
 
 /// The parts of a range, as serde names them.
-const fn range_parts<T: Typed>() -> [Part; 2] {
+const fn range_parts<T: Encode>() -> [Part; 2] {
     let flags = flags::<T>(Missing::Never, true, false);
     [Part::Field("start", flags), Part::Field("end", flags)]
 }
 
 /// A struct of `start` and `end`.
-impl<T: Typed> Typed for Range<T> {
+impl<T: Encode> Encode for Range<T> {
     const CLASS: Class = Class::Object;
+    type Identity = Of<Range<()>, T::Identity>;
+
+    fn node(shapes: &mut Shapes) -> Node {
+        Node::Struct(Self::fields(shapes))
+    }
+    fn view(&self) -> Ref<'_> {
+        Ref::Struct(self)
+    }
+}
+
+impl<T: Typed> Typed for Range<T> {
     const NEEDS_BLANK: bool = true;
     const BLANK_DEPTH: usize = 1 + T::BLANK_DEPTH;
 
     fn blank() -> Self {
         T::blank()..T::blank()
-    }
-    fn node(shapes: &mut Shapes) -> Node {
-        Node::Struct(Self::fields(shapes))
     }
     fn read(&mut self, reader: &mut Reader<'_>) {
         let mut walk = reader.fields(Self::TABLE);
@@ -891,12 +922,9 @@ impl<T: Typed> Typed for Range<T> {
             }
         }
     }
-    fn view(&self) -> Ref<'_> {
-        Ref::Struct(self)
-    }
 }
 
-impl<T: Typed> Fields for Range<T> {
+impl<T: Encode> Fields for Range<T> {
     const NAMES: &'static [&'static str] = &["start", "end"];
     const TABLE: &'static Table =
         &Table::new(&entries::<2>(&range_parts::<T>()), &range_parts::<T>());
@@ -922,7 +950,7 @@ impl<T: Typed> ReadFields for Range<T> {
     }
 }
 
-impl<T: Typed> Struct for Range<T> {
+impl<T: Encode> Struct for Range<T> {
     fn table(&self) -> &'static Table {
         Self::TABLE
     }

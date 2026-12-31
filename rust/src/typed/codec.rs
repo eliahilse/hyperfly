@@ -1,11 +1,11 @@
-use super::{schema, write, Reader, Typed};
+use super::{schema, write, Encode, Reader, Typed};
 use crate::codec::{Codec, CompileOptions, HEADER_SIZE, MAGIC, WIRE_VERSION};
 use crate::ir::{fingerprint_of, Node, Plan};
 use crate::wire::{Error, ErrorCode, Limits, Result};
 use std::fmt;
 use std::marker::PhantomData;
 
-/// Reads and writes values of one [`Typed`] type.
+/// Reads and writes values of one [`Typed`] type, or only writes those of an [`Encode`] type.
 ///
 /// [`Self::new`] derives the fingerprint from the type. A program that must stay small passes a
 /// constant to [`Self::with_fingerprint`] instead, which leaves the schema, its names and SHA-256
@@ -91,7 +91,7 @@ fn mismatch(expected: &[u8], actual: &[u8]) -> Error {
     }
 }
 
-impl<T: Typed> TypedCodec<T> {
+impl<T: Encode> TypedCodec<T> {
     /// A codec with the fingerprint of the type. Returns [`ErrorCode::Ir`] when its schema is not
     /// valid, for example because an array holds constants only.
     pub fn new(limits: Limits) -> Result<TypedCodec<T>> {
@@ -147,6 +147,29 @@ impl<T: Typed> TypedCodec<T> {
         &self.limits
     }
 
+    /// Encodes `value` as a body without an envelope header.
+    pub fn encode_body(&self, value: &T) -> Result<Vec<u8>> {
+        self.write(value, Vec::with_capacity(SMALL))
+    }
+
+    /// Encodes `value` with the envelope header.
+    pub fn encode(&self, value: &T) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(SMALL);
+        out.extend_from_slice(&MAGIC);
+        out.push(WIRE_VERSION);
+        out.extend_from_slice(&self.fingerprint);
+        self.write(value, out)
+    }
+
+    fn write(&self, value: &T, mut out: Vec<u8>) -> Result<Vec<u8>> {
+        match write::write(value.view(), &self.limits, &mut out) {
+            Ok(()) => Ok(out),
+            Err(code) => Err(Error::new(code, "value cannot be encoded")),
+        }
+    }
+}
+
+impl<T: Typed> TypedCodec<T> {
     /// Decodes a body without an envelope header.
     pub fn decode_body(&self, data: &[u8]) -> Result<T> {
         let mut reader = Reader::new(data, &self.limits);
@@ -176,26 +199,5 @@ impl<T: Typed> TypedCodec<T> {
             return Err(mismatch(&self.fingerprint, fingerprint));
         }
         self.decode_body(body)
-    }
-
-    /// Encodes `value` as a body without an envelope header.
-    pub fn encode_body(&self, value: &T) -> Result<Vec<u8>> {
-        self.write(value, Vec::with_capacity(SMALL))
-    }
-
-    /// Encodes `value` with the envelope header.
-    pub fn encode(&self, value: &T) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(SMALL);
-        out.extend_from_slice(&MAGIC);
-        out.push(WIRE_VERSION);
-        out.extend_from_slice(&self.fingerprint);
-        self.write(value, out)
-    }
-
-    fn write(&self, value: &T, mut out: Vec<u8>) -> Result<Vec<u8>> {
-        match write::write(value.view(), &self.limits, &mut out) {
-            Ok(()) => Ok(out),
-            Err(code) => Err(Error::new(code, "value cannot be encoded")),
-        }
     }
 }
