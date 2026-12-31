@@ -224,6 +224,108 @@ fn enums_need_a_form_the_schema_has() {
 }
 
 #[test]
+fn the_message_for_the_default_form_says_what_each_remedy_does() {
+    let message = refused("enum E { A(X), B { x: u8 } }");
+    let at = |part: &str| {
+        let found = message.find(part);
+        found.unwrap_or_else(|| panic!("no {part}: {message}"))
+    };
+    let own = at(r#"#[hyperfly(tag = "type", content = "value")]"#);
+    let serde = at(r#"#[serde(tag = "type", content = "value")]"#);
+    assert!(own < at("leaves its JSON alone") && at("leaves its JSON alone") < serde);
+    assert!(serde < at("changes its JSON"));
+    accepted(r#"#[hyperfly(tag = "type", content = "value")] enum E { A(X), B { x: u8 } }"#);
+}
+
+#[test]
+fn a_tag_of_hyperfly_is_the_same_code_as_one_of_serde() {
+    for (words, data) in [
+        (
+            r#"tag = "t", content = "c""#,
+            r#"#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+               enum E {
+                   #[serde(rename = "first")] A(X),
+                   BTwo { x_y: u8, #[serde(rename = "Z")] #[hyperfly(via = "Text")] z: u8, #[serde(flatten)] f: F },
+                   C(u8, u8),
+                   D,
+                   #[serde(skip)] E(Unknown),
+               }"#,
+        ),
+        (
+            r#"tag = "t""#,
+            r#"#[serde(rename_all = "camelCase", deny_unknown_fields)]
+               enum E { A(X), #[serde(rename_all = "kebab-case")] B { x_y: u8 }, C }"#,
+        ),
+        // Names alone are a `union` as well once a tag is asked for.
+        (r#"tag = "t""#, "enum E { A, B }"),
+        (r#"tag = "t", content = "c""#, "enum E { A, B }"),
+    ] {
+        for reads in [true, false] {
+            let code = |family: &str| {
+                let source = format!("#[{family}({words})] {data}");
+                match expand(syn::parse_str(&source).unwrap(), reads) {
+                    Ok(code) => code.to_string(),
+                    Err(error) => panic!("{error}: {source}"),
+                }
+            };
+            assert_eq!(code("hyperfly"), code("serde"));
+        }
+    }
+    let borrowed = r#"enum E<'a> { A(&'a str), B { b: &'a [X] } }"#;
+    let code = |family: &str| {
+        written(&format!(
+            r#"#[{family}(tag = "t", content = "c")] {borrowed}"#
+        ))
+    };
+    assert_eq!(code("hyperfly").unwrap(), code("serde").unwrap());
+}
+
+#[test]
+fn a_tag_of_hyperfly_is_for_an_enum_without_one_in_its_json() {
+    let data = "enum E { A(X), B { x: u8 } }";
+    let refuse = |words: &str, reason: &str| {
+        let message = refused(&format!("{words} {data}"));
+        assert!(message.contains("on the enum `E`"), "{message}");
+        assert!(message.contains(reason), "{message}");
+    };
+    for serde in [r#"tag = "t""#, r#"tag = "t", content = "c""#] {
+        for own in [
+            r#"tag = "t""#,
+            r#"tag = "u", content = "v""#,
+            r#"content = "c""#,
+        ] {
+            refuse(
+                &format!("#[serde({serde})] #[hyperfly({own})]"),
+                "without a tag in its JSON",
+            );
+        }
+    }
+    refuse(
+        r#"#[serde(untagged)] #[hyperfly(tag = "t")]"#,
+        "`#[serde(untagged)]`",
+    );
+    refuse(
+        r#"#[serde(untagged)] #[hyperfly(tag = "t", content = "c")]"#,
+        "`#[serde(untagged)]`",
+    );
+    refuse(r#"#[hyperfly(content = "c")]"#, "needs `tag` as well");
+    // The names follow the same rules as those of serde.
+    let message = refused(&format!(r#"#[hyperfly(tag = "x")] {data}"#));
+    assert!(message.contains("name of the tag"), "{message}");
+    accepted(&format!(r#"#[hyperfly(tag = "x", content = "c")] {data}"#));
+    let message = refused(&format!(r#"#[hyperfly(tag = "c", content = "c")] {data}"#));
+    assert!(message.contains("two names"), "{message}");
+    let message = refused(&format!(r#"#[hyperfly(tag = "0")] {data}"#));
+    assert!(message.contains("`0`"), "{message}");
+    let message = refused(r#"#[hyperfly(tag = "t")] enum E { A(X, Y) }"#);
+    assert!(message.contains("several unnamed fields"), "{message}");
+    let message = refused(
+        r#"#[hyperfly(tag = "t", content = "c")] enum E { A(X), #[serde(untagged)] B(Y) }"#,
+    );
+    assert!(message.contains("only some variants"), "{message}");
+}
+
+#[test]
 fn an_attribute_without_a_meaning_is_refused_by_name() {
     let on = |attribute: &str, item: &str| {
         let key = attribute
@@ -272,6 +374,15 @@ fn an_attribute_without_a_meaning_is_refused_by_name() {
     for attribute in ["serde(tag = \"t\")", "serde(untagged)", "hyperfly(only(a))"] {
         on(attribute, "struct S { @ a: u8 }");
         on(attribute, "struct S(@ u8);");
+    }
+    for attribute in [r#"hyperfly(tag = "t")"#, r#"hyperfly(content = "c")"#] {
+        on(attribute, "@ struct S { a: u8 }");
+        on(attribute, "@ struct S(u8);");
+        on(attribute, "struct S { @ a: u8 }");
+        on(attribute, "struct S(@ u8);");
+        on(attribute, r#"#[serde(tag = "kind")] enum E { @ A(X), B }"#);
+        // The other type has the form.
+        on(attribute, r#"@ #[hyperfly(via = "X")] enum E { A(X) }"#);
     }
     let variant = r#"#[serde(tag = "kind")] enum E { @ A(X), B }"#;
     for attribute in ["serde(default)", "hyperfly(only(x))", "hyperfly(skip)"] {

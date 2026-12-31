@@ -43,24 +43,7 @@ const CONTENT: usize = VARIANT - 1;
 pub fn expand(target: &Target, data: DataEnum) -> Result<TokenStream> {
     let attrs = &target.attrs;
     attrs.check_place(Place::Enum, &format!("the enum `{}`", target.ident))?;
-    if let (Some(content), None) = (&attrs.content, &attrs.tag) {
-        return Err(Error::new_spanned(
-            content,
-            format!(
-                "serde attribute `content` on the enum `{}` needs `tag` as well",
-                target.ident
-            ),
-        ));
-    }
-    if let (Some(tag), true) = (&attrs.tag, attrs.untagged) {
-        return Err(Error::new_spanned(
-            tag,
-            format!(
-                "serde attributes `tag` and `untagged` on the enum `{}` exclude each other",
-                target.ident
-            ),
-        ));
-    }
+    check_words(target)?;
     let mut variants = Vec::new();
     let mut skipped = Vec::new();
     for variant in &data.variants {
@@ -93,7 +76,7 @@ pub fn expand(target: &Target, data: DataEnum) -> Result<TokenStream> {
             Fields::Unit => Content::Unit,
             Fields::Unnamed(fields)
                 if fields.unnamed.len() == 1
-                    || (attrs.content.is_some() && !fields.unnamed.is_empty()) =>
+                    || (attrs.content().is_some() && !fields.unnamed.is_empty()) =>
             {
                 let item = format!("the field of variant `{}`", variant.ident);
                 let mut types = Vec::new();
@@ -141,15 +124,18 @@ pub fn expand(target: &Target, data: DataEnum) -> Result<TokenStream> {
     let units = variants
         .iter()
         .all(|variant| matches!(variant.content, Content::Unit));
-    let form = match (&attrs.tag, attrs.untagged) {
-        (Some(_), _) if attrs.content.is_some() => Form::Adjacent,
+    let form = match (attrs.tag(), attrs.untagged) {
+        (Some(_), _) if attrs.content().is_some() => Form::Adjacent,
         (Some(_), _) => Form::Tagged,
         (None, true) => Form::Untagged,
         (None, false) if units => Form::Plain,
         (None, false) => {
             return Err(Error::new_spanned(
                 &target.ident,
-                "an enum with data needs `#[serde(tag = \"…\")]` or `#[serde(untagged)]`: hyperfly has no form for `{\"Variant\": …}`",
+                "an enum with data is externally tagged by serde, as `{\"Variant\": …}`, and hyperfly has \
+                 no form for that; add `#[hyperfly(tag = \"type\", content = \"value\")]`, which leaves \
+                 its JSON alone, or `#[serde(tag = \"type\", content = \"value\")]`, which changes its \
+                 JSON, so that serde no longer reads what is stored in the old form",
             ))
         }
     };
@@ -157,10 +143,61 @@ pub fn expand(target: &Target, data: DataEnum) -> Result<TokenStream> {
     Ok(generate(target, &form, &variants, &skipped))
 }
 
+/// Reports words for the form of the enum that do not go together.
+fn check_words(target: &Target) -> Result<()> {
+    let attrs = &target.attrs;
+    let own = match (&attrs.own_tag, &attrs.own_content) {
+        (Some(tag), _) => Some((tag, "tag")),
+        (None, Some(content)) => Some((content, "content")),
+        (None, None) => None,
+    };
+    if let Some((word, key)) = own {
+        let refuse = |reason: &str| {
+            let ident = &target.ident;
+            let message = format!("hyperfly attribute `{key}` on the enum `{ident}` {reason}");
+            Err(Error::new_spanned(word, message))
+        };
+        if attrs.serde_tag.is_some() || attrs.serde_content.is_some() {
+            return refuse(
+                "is for an enum without a tag in its JSON; this one has the `tag` or `content` of \
+                 serde, which hyperfly takes",
+            );
+        }
+        if attrs.untagged {
+            return refuse(
+                "does not go with `#[serde(untagged)]`: the JSON of the enum has no names for its \
+                 variants, and hyperfly tells them apart by the kind of value",
+            );
+        }
+        if attrs.own_tag.is_none() {
+            return refuse("needs `tag` as well");
+        }
+    }
+    if let (Some(content), None) = (&attrs.serde_content, &attrs.serde_tag) {
+        return Err(Error::new_spanned(
+            content,
+            format!(
+                "serde attribute `content` on the enum `{}` needs `tag` as well",
+                target.ident
+            ),
+        ));
+    }
+    if let (Some(tag), true) = (&attrs.serde_tag, attrs.untagged) {
+        return Err(Error::new_spanned(
+            tag,
+            format!(
+                "serde attributes `tag` and `untagged` on the enum `{}` exclude each other",
+                target.ident
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn check(target: &Target, form: &Form, variants: &[Variant]) -> Result<()> {
-    if let Some(tag) = &target.attrs.tag {
+    if let Some(tag) = target.attrs.tag() {
         check_name(&tag.value(), tag)?;
-        if let Some(content) = &target.attrs.content {
+        if let Some(content) = target.attrs.content() {
             check_name(&content.value(), content)?;
             if content.value() == tag.value() {
                 return Err(Error::new_spanned(
@@ -185,7 +222,7 @@ fn check(target: &Target, form: &Form, variants: &[Variant]) -> Result<()> {
                 ))
             }
             (Content::Record(record), Form::Tagged) => {
-                let tag = target.attrs.tag.as_ref().map(|tag| tag.value());
+                let tag = target.attrs.tag().map(|tag| tag.value());
                 if tag.is_some_and(|tag| record.has(&tag)) {
                     return Err(Error::new(
                         record.span(),
@@ -239,8 +276,8 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
     let node = match form {
         Form::Plain => quote!(#lib::Node::Enum(::std::vec![#(#names.to_owned()),*])),
         Form::Tagged | Form::Adjacent => {
-            let tag = &target.attrs.tag;
-            let nodes = variants.iter().map(|variant| match &target.attrs.content {
+            let tag = target.attrs.tag();
+            let nodes = variants.iter().map(|variant| match target.attrs.content() {
                 Some(content) => content_node(lib, variant, content),
                 None => node(lib, variant),
             });
@@ -582,7 +619,7 @@ fn asserts(target: &Target, form: &Form, variants: &[Variant]) -> TokenStream {
     match form {
         Form::Plain | Form::Adjacent => TokenStream::new(),
         Form::Tagged => {
-            let tag = &target.attrs.tag;
+            let tag = target.attrs.tag();
             let structs = variants.iter().flat_map(|variant| match &variant.content {
                 Content::Unit | Content::Tuple(_) => Vec::new(),
                 Content::Newtype(ty) => vec![&**ty],

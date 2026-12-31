@@ -10,9 +10,9 @@ use syn::{DataStruct, Error, Fields, Index, Member, Result, Type};
 pub fn expand(target: &Target, data: DataStruct) -> Result<TokenStream> {
     let attrs = &target.attrs;
     let plain = matches!(data.fields, Fields::Named(_)) && !attrs.transparent;
-    if attrs.tag.is_some() {
+    if attrs.serde_tag.is_some() {
         return Err(Error::new_spanned(
-            &attrs.tag,
+            &attrs.serde_tag,
             "a struct with a tag has a constant field, which hyperfly does not write; use an enum of one variant",
         ));
     }

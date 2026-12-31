@@ -91,7 +91,7 @@ impl Place {
                     "crate",
                     "expecting",
                 ],
-                BOTH,
+                &["bound", "content", "crate", "ignore_serde", "name", "tag"],
             ),
             Place::Converted => (
                 &[],
@@ -249,8 +249,10 @@ pub struct Attrs {
     pub rename: Option<String>,
     pub rename_all: Option<Rule>,
     pub rename_all_fields: Option<Rule>,
-    pub tag: Option<LitStr>,
-    pub content: Option<LitStr>,
+    /// The `tag` and `content` of serde. What the schema has is [`Attrs::tag`] and
+    /// [`Attrs::content`].
+    pub serde_tag: Option<LitStr>,
+    pub serde_content: Option<LitStr>,
     pub untagged: bool,
     pub flatten: bool,
     pub transparent: bool,
@@ -267,6 +269,9 @@ pub struct Attrs {
     given: Vec<(Family, Span, String)>,
 
     pub ignore_serde: bool,
+    /// The `tag` and `content` of hyperfly, for an enum that has neither in its JSON.
+    pub own_tag: Option<LitStr>,
+    pub own_content: Option<LitStr>,
     pub krate: Option<Path>,
     /// The name of the type as a definition of a schema.
     pub name: Option<LitStr>,
@@ -380,11 +385,11 @@ impl Attrs {
                 return Ok(());
             }
             "tag" => {
-                self.tag = Some(text(meta)?);
+                self.serde_tag = Some(text(meta)?);
                 return Ok(());
             }
             "content" => {
-                self.content = Some(text(meta)?);
+                self.serde_content = Some(text(meta)?);
                 return Ok(());
             }
             "untagged" => {
@@ -469,6 +474,8 @@ impl Attrs {
         }
         match key.as_deref() {
             Some("ignore_serde") => self.ignore_serde = true,
+            Some("tag") => self.own_tag = Some(text(meta)?),
+            Some("content") => self.own_content = Some(text(meta)?),
             Some("crate") => self.krate = Some(parsed(meta)?),
             Some("name") => {
                 let name = text(meta)?;
@@ -500,12 +507,22 @@ impl Attrs {
             }
             _ => {
                 return Err(meta.error(
-                    "expected `skip`, `only`, `required`, `keep_null`, `via`, \
+                    "expected `skip`, `only`, `required`, `keep_null`, `via`, `tag`, `content`, \
                      `null_if_not_finite`, `ignore_serde`, `name`, `blank`, `bound` or `crate`",
                 ))
             }
         }
         Ok(())
+    }
+
+    /// The field that names the variant of an enum in the schema.
+    pub fn tag(&self) -> Option<&LitStr> {
+        self.own_tag.as_ref().or(self.serde_tag.as_ref())
+    }
+
+    /// The field that holds the variant of an enum in the schema.
+    pub fn content(&self) -> Option<&LitStr> {
+        self.own_content.as_ref().or(self.serde_content.as_ref())
     }
 
     /// Reports the first attribute that means nothing where it stands. serde refuses its own ones
