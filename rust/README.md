@@ -145,7 +145,8 @@ fn main() -> Result<(), hyperfly_core::Error> {
 A struct is a `struct`, an enum of plain variants an `enum`, one with
 `tag = "…"` a `union`, with or without `content`, and one with `untagged` a
 `oneOf`. Sets and tuples of one type are arrays, and `Box`, `Rc`, `Arc` and
-`Cow<'static, …>` are what they hold. A field with
+`Cow<'static, …>` are what they hold. A map has strings or integers as keys, or
+a type of your own that implements `typed::Key`. A field with
 `skip_serializing_if` is optional, an `Option` without it optional and
 nullable, a field with `default` alone optional but always written, and every
 other field required. As with serde, a field that a predicate leaves out needs a

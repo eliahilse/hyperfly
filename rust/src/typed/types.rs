@@ -671,33 +671,63 @@ impl<T: Encode, const N: usize> Items for [T; N] {
     }
 }
 
-/// A key of a map: a string, or an integer in decimal digits, as in JSON.
+/// A key of a map: text, or an integer in decimal digits, as in JSON.
+///
+/// Implement it to use a type of your own as a key. The two functions must undo each other, and
+/// two keys that are not equal need two texts. For the JSON of the type to stay the same, the
+/// text must be the one serde writes.
+///
+/// ```
+/// use hyperfly_core::typed::{Key, TypedCodec};
+/// use hyperfly_core::Limits;
+/// use std::borrow::Cow;
+/// use std::collections::BTreeMap;
+///
+/// #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// struct StyleId(String);
+///
+/// impl Key for StyleId {
+///     fn parse(text: &str) -> Option<Self> {
+///         // `None` for text that is no key, which is the error `range`.
+///         (!text.is_empty()).then(|| StyleId(text.to_owned()))
+///     }
+///     fn text(&self) -> Cow<'_, str> {
+///         Cow::Borrowed(&self.0)
+///     }
+/// }
+///
+/// let codec = TypedCodec::<BTreeMap<StyleId, u32>>::new(Limits::default())?;
+/// let sizes = BTreeMap::from([(StyleId("Heading1".into()), 16)]);
+/// assert_eq!(codec.decode(&codec.encode(&sizes)?)?, sizes);
+/// # Ok::<(), hyperfly_core::Error>(())
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be the key of a map",
+    label = "`Key` is not implemented for `{Self}`",
+    note = "keys are text in JSON: implement `hyperfly_core::typed::Key` for the type, or use a string or an integer"
+)]
 pub trait Key: Sized + 'static {
-    /// The key a string stands for.
-    #[doc(hidden)]
+    /// The key that `text` stands for, or `None` when it is no key of this type.
     fn parse(text: &str) -> Option<Self>;
-    /// Calls `with` with the string of the key.
-    #[doc(hidden)]
-    fn text(&self, with: &mut dyn FnMut(&str));
+    /// The text of the key.
+    fn text(&self) -> Cow<'_, str>;
 }
 
-impl Key for String {
-    fn parse(text: &str) -> Option<Self> {
-        Some(text.to_owned())
-    }
-    fn text(&self, with: &mut dyn FnMut(&str)) {
-        with(self);
-    }
+macro_rules! text_keys {
+    ($($type:ty)*) => { $(
+        impl Key for $type {
+            fn parse(text: &str) -> Option<Self> {
+                Some(text.into())
+            }
+            #[inline]
+            fn text(&self) -> Cow<'_, str> {
+                Cow::Borrowed(self)
+            }
+        }
+    )* };
 }
 
-impl Key for Box<str> {
-    fn parse(text: &str) -> Option<Self> {
-        Some(text.into())
-    }
-    fn text(&self, with: &mut dyn FnMut(&str)) {
-        with(self);
-    }
-}
+text_keys! { String Box<str> Arc<str> Rc<str> }
 
 /// Whether these are the digits a JSON encoder writes: `+1`, `01` and `-0` name no integer, so
 /// two different keys never become one.
@@ -716,8 +746,8 @@ macro_rules! integer_keys {
             fn parse(text: &str) -> Option<Self> {
                 plain_integer(text).then(|| text.parse().ok()).flatten()
             }
-            fn text(&self, with: &mut dyn FnMut(&str)) {
-                with(&self.to_string());
+            fn text(&self) -> Cow<'_, str> {
+                Cow::Owned(self.to_string())
             }
         }
     )* };
@@ -760,9 +790,7 @@ macro_rules! view_map {
         }
         fn each(&self, visit: &mut dyn FnMut(&str, Ref<'_>) -> bool) {
             for (key, value) in self {
-                let mut more = true;
-                key.text(&mut |key| more = visit(key, value.view()));
-                if !more {
+                if !visit(&key.text(), value.view()) {
                     break;
                 }
             }

@@ -38,7 +38,9 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 ///
 /// A list, a set and a slice in a `Box`, `Rc` or `Arc` are an `array`, and an array or a tuple is
 /// one with a `length`. A tuple of several types is a mixed list, which has no schema; use a struct.
-/// `Box`, `Rc`, `Arc` and `Cow<'static, …>` are what they hold.
+/// `Box`, `Rc`, `Arc` and `Cow<'static, …>` are what they hold. A map has keys that implement
+/// [`Key`](https://docs.rs/hyperfly-core/latest/hyperfly_core/typed/trait.Key.html): strings,
+/// integers, and types of your own once you say what their text is.
 ///
 /// A field that its predicate has left out reads as its serde default, or as `None` when it is an
 /// `Option`. Without either, a message that lacks the field cannot be read: the error is
