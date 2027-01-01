@@ -94,7 +94,7 @@ static UNBOUNDED: Limits = Limits {
 /// And more is read in two places: integers as the keys of a map inside an enum with a tag, an
 /// untagged enum or a flattened struct, where serde refuses them, and `deny_unknown_fields`
 /// together with `flatten`, which serde does not support: here the fields of all flattened structs
-/// are known.
+/// are known, except for those of them that do not travel.
 ///
 /// A [`hyperfly_core::Value`](crate::Value) can hold an object with the same name twice. That is the
 /// error [`ErrorCode::Duplicate`], unless the type has no such field. A type with a hand-written
@@ -227,6 +227,7 @@ pub(super) fn at_index(path: &mut String, mut index: usize) {
 // Why a value is refused, where several places say it.
 const MISSING: &str = "the field is missing";
 const TWICE: &str = "the field is there twice";
+const NO_VARIANT: &str = "no variant has this name";
 const UNFIT: &str = "the integer does not fit the type";
 
 /// [`Walker::failure`] says why, and [`Walker::path`] where.
@@ -549,7 +550,17 @@ impl Walker<'_> {
             (Shape::Struct(_, record), look) => self.structure(record, look),
             (Shape::Members(_, names, other), look) => {
                 let Some(name) = unit_name(look) else {
-                    return Err(self.mismatch());
+                    // A newer sender may have given the variant data, or send one that always had some.
+                    return Err(match value.look() {
+                        Look::Object(object)
+                            if *other >= names.len()
+                                && single::<V>(object)
+                                    .is_some_and(|(name, _)| !names.contains(&name)) =>
+                        {
+                            self.unknown(NO_VARIANT, names)
+                        }
+                        _ => self.mismatch(),
+                    });
                 };
                 self.pick(names, *other, named(names, name)).map(drop)
             }
@@ -578,7 +589,7 @@ impl Walker<'_> {
     ) -> std::result::Result<usize, Failed> {
         let at = if at < names.len() { at } else { other };
         if at >= names.len() {
-            return Err(self.unknown("no variant has this name", names));
+            return Err(self.unknown(NO_VARIANT, names));
         }
         self.out.uvarint(at as u64);
         Ok(at)
@@ -752,14 +763,18 @@ impl Walker<'_> {
         // takes the tag for an enum without data.
         let beside = adjacent && matches!(source, Source::Object(..));
         let numbers = self.buffered && !beside;
+        let count = union.names.len();
         let at = match tag.map(V::look) {
             _ if twice => Err(self.fail(ErrorCode::Duplicate, TWICE)),
             None => Err(self.fail(ErrorCode::Required, MISSING)),
             Some(Look::Str(name)) => Ok(named(union.names, name)),
-            Some(Look::Signed(number @ 0..)) if numbers => {
-                Ok(usize::try_from(number).unwrap_or(usize::MAX))
+            Some(Look::Signed(number @ 0..)) if numbers && (number as u64) < count as u64 => {
+                Ok(number as usize)
             }
-            Some(Look::Unsigned(_)) if numbers => Ok(usize::MAX),
+            // Any other number is the variant for the rest, if there is one.
+            Some(Look::Signed(0..) | Look::Unsigned(_)) if numbers && union.other < count => {
+                Ok(usize::MAX)
+            }
             Some(look) if beside => unit_name(look)
                 .map(|name| named(union.names, name))
                 .ok_or_else(|| self.mismatch()),

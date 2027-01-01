@@ -1551,7 +1551,24 @@ fn an_unknown_name_is_told_from_a_wrong_value() {
         message::<Either>(json!([{"kind": "text", "side": "up"}])),
         "unknown: $[0].side: no variant has this name, only `left`, `farRight`"
     );
+    // A variant that has data is a new one as well.
+    assert_eq!(
+        message::<Side>(json!({"up": 1})),
+        "unknown: $: no variant has this name, only `left`, `farRight`"
+    );
     // A wrong value stays one.
+    assert_eq!(
+        message::<Side>(json!({"left": 1})),
+        "type: $: the value does not fit the type"
+    );
+    assert_eq!(
+        message::<Side>(json!({"up": 1, "left": null})),
+        "type: $: the value does not fit the type"
+    );
+    assert_eq!(
+        message::<Either>(json!([{"kind": 99}])),
+        "type: $[0].kind: the value does not fit the type"
+    );
     assert_eq!(
         message::<Block>(json!({"kind": 1.5})),
         "type: $.kind: the value does not fit the type"
