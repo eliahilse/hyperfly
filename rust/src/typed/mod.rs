@@ -165,6 +165,10 @@ pub trait Encode: Sized {
     /// may be missing: a struct of one unnamed `Option`.
     #[doc(hidden)]
     const HYPERFLY_ASKED: bool = false;
+    /// Whether the type is an `Option`, so that its `Default` is null for certain. The derive cannot
+    /// tell: a type may have that name and be another one, or be one under another name.
+    #[doc(hidden)]
+    const HYPERFLY_OPTION: bool = false;
     /// The type without its lifetimes, which tells types of one name apart. Two types may share it
     /// when they have the same schema.
     #[doc(hidden)]
@@ -601,6 +605,22 @@ pub trait ReadFields: Fields + Typed {
 /// #[derive(Typed)]
 /// struct Note { id: u32, #[serde(flatten)] place: Place }
 /// from_value::<Note>(&hyperfly_core::Value::Null);
+/// ```
+/// A type of one's own that is called `PhantomData`, which a transparent struct would leave out:
+/// ```compile_fail
+/// use hyperfly_core::typed::Typed;
+/// #[derive(Default)]
+/// struct PhantomData(u8);
+/// #[derive(Typed)]
+/// #[serde(transparent)]
+/// struct Id { value: u8, kind: PhantomData }
+/// ```
+/// ```
+/// use hyperfly_core::typed::Typed;
+/// use std::marker::PhantomData;
+/// #[derive(Typed)]
+/// #[serde(transparent)]
+/// struct Id { value: u8, kind: PhantomData<String> }
 /// ```
 #[cfg(all(doctest, feature = "derive"))]
 struct CompileFail;

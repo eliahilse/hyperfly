@@ -73,7 +73,9 @@ fn option(ty: &Type) -> Option<&Type> {
     }
 }
 
-/// Whether the blank value of a type holds no other value, going by how the type is written.
+/// Whether the blank value of a type holds no other value, going by how the type is written. That may
+/// be wrong, so it only chooses between the variants of an enum for its blank value, which is read
+/// over: a type of another kind with such a name can make the build fail, and nothing else.
 pub fn is_shallow(ty: &Type) -> bool {
     const SHALLOW: &[&str] = &[
         "bool", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "f32",
@@ -393,13 +395,19 @@ impl<'t> Record<'t> {
     /// What a field that is missing reads as, if its type can be null.
     fn blank_of(&self, member: &Member) -> Blank {
         match member.attrs.fallback {
-            // The `Default` of an `Option` is `None`, and that of any other type is its own matter.
-            Some(Fallback::Default) if option(&member.ty).is_some() => Blank::Null,
             Some(Fallback::Default) => Blank::Default,
             Some(Fallback::Path(_)) => Blank::Other,
             None if self.defaults => Blank::Other,
             None => Blank::Null,
         }
+    }
+
+    /// Whether the value of a field is taken for the `Default` of its type when it is null, unless the
+    /// library knows that type better. A converted `Option` is one for certain: only that compiles.
+    fn is_unsure(&self, member: &Member) -> bool {
+        let attrs = &member.attrs;
+        let special = attrs.via.is_some() || attrs.finite || attrs.keep_null;
+        self.blank_of(member) == Blank::Default && !special
     }
 
     /// The number of travelling fields, for an array length.
@@ -472,15 +480,12 @@ impl<'t> Record<'t> {
             (None, _) => {}
         }
         let get = self.target.get(&wire);
-        if is_shallow(&member.ty) {
-            return get;
-        }
         // Where a null that the predicate keeps could be taken for the default. A closure can name the
         // parameters of the type, which a function inside the constant cannot.
-        if member.attrs.predicate.is_some() && self.blank_of(member) == Blank::Default {
+        if member.attrs.predicate.is_some() && self.is_unsure(member) {
             let ty = &member.ty;
             return quote! {
-                if <__HyperflyUse as #lib::Use>::SCHEMA || !<#wire as #lib::Encode>::NULLABLE {
+                if <__HyperflyUse as #lib::Use>::SCHEMA || !#lib::unsure::<#wire>() {
                     #get as #lib::Get
                 } else {
                     || const {
@@ -605,22 +610,20 @@ impl<'t> Record<'t> {
             };
             arms.push(quote!(#index => #read,));
             // Keep in step with `flags` of the library.
-            let null = if attrs.finite {
-                quote!(#lib::Finite::not_finite(&mut #place))
-            } else if self.blank_of(member) == Blank::Null {
-                continue;
-            } else if attrs.via.is_none() {
-                quote!(#lib::Typed::set_null(&mut #place))
-            } else if option(&member.ty).is_some() {
-                quote!(#place = ::core::option::Option::None)
-            } else {
-                continue;
+            let null = match (self.blank_of(member), &attrs.via) {
+                _ if attrs.finite => quote!(#lib::Finite::not_finite(&mut #place)),
+                (Blank::Null, _) | (Blank::Default, Some(_)) => continue,
+                (_, None) => quote!(#lib::Typed::set_null(&mut #place)),
+                (Blank::Other, Some(_)) if option(&member.ty).is_some() => {
+                    quote!(#place = ::core::option::Option::None)
+                }
+                (Blank::Other, Some(_)) => continue,
             };
             let index = Literal::usize_unsuffixed(ON_NULL + at);
-            // Most types with a default can never be null, and need no code for it.
-            let guard = (self.blank_of(member) == Blank::Default && !attrs.finite).then(|| {
+            // Most types with a default need no code for this.
+            let guard = self.is_unsure(member).then(|| {
                 let wire = self.wire(member);
-                quote!(if <#wire as #lib::Encode>::NULLABLE)
+                quote!(if #lib::unsure::<#wire>())
             });
             arms.push(quote!(#index #guard => #null,));
         }
@@ -669,19 +672,13 @@ impl<'t> Record<'t> {
             } else {
                 quote!(#lib::Encode::view_field(&#place))
             };
-            let special = attrs.via.is_some() || attrs.finite || attrs.keep_null;
-            let default = self.blank_of(member) == Blank::Default;
-            if attrs.predicate.is_some() && default && !special {
+            if attrs.predicate.is_some() && self.is_unsure(member) {
                 let ty = &member.ty;
-                view = quote! {
-                    if <#ty as #lib::Encode>::NULLABLE {
-                        #[allow(unused_imports)]
-                        use #lib::{NullDefault as _, UnknownDefault as _};
-                        #lib::kept_null(#view, || (&&#lib::Pick::<#ty>::NEW).is_null())
-                    } else {
-                        #view
-                    }
-                };
+                view = quote! {{
+                    #[allow(unused_imports)]
+                    use #lib::{NullDefault as _, UnknownDefault as _};
+                    #lib::kept_null::<#ty>(#view, || (&&#lib::Pick::<#ty>::NEW).is_null())
+                }};
             }
             if let Some(predicate) = &attrs.predicate {
                 view = quote! {

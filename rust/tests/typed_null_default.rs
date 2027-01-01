@@ -313,6 +313,48 @@ fn a_null_without_a_place_is_refused() {
     assert_eq!(message(&boxed(None)), Err(ErrorCode::Type));
 }
 
+/// A type of one's own that is called `Option` and has another default.
+mod own {
+    use super::never;
+    use hyperfly_core::typed::Typed;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+    pub struct Option<T>(pub std::option::Option<T>);
+
+    impl Default for Option<u8> {
+        fn default() -> Self {
+            Option(Some(3))
+        }
+    }
+
+    #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+    pub struct Defaults {
+        #[serde(default)]
+        pub value: Option<u8>,
+    }
+
+    #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+    pub struct Skips {
+        #[serde(default, skip_serializing_if = "never")]
+        pub value: Option<u8>,
+    }
+}
+
+#[test]
+fn a_type_that_is_called_option_need_not_be_one() {
+    for value in [None, Some(1), Some(3)] {
+        arrives(own::Defaults {
+            value: own::Option(value),
+        });
+    }
+    arrives(own::Skips {
+        value: own::Option(Some(1)),
+    });
+    let value = own::Option(None);
+    assert_eq!(message(&own::Skips { value }), Err(ErrorCode::Type));
+}
+
 #[test]
 fn what_serde_loses_stays_lost() {
     #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]

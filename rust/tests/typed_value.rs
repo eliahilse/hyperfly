@@ -421,6 +421,98 @@ fn a_null_is_not_taken_for_a_default() {
     assert_eq!(to_value::<Value>(&value).unwrap(), written);
 }
 
+/// Types of one's own that have the names of well-known ones, which mean nothing.
+macro_rules! named {
+    ($($module:ident: $name:ident),*) => {
+        $(mod $module {
+            use super::{compare, is_never, Both, ErrorCode, Outcome};
+            use hyperfly_core::typed::Typed;
+            use serde::{Deserialize, Serialize};
+            use serde_json::json;
+
+            #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+            pub struct $name(Option<u8>);
+
+            impl Default for $name {
+                fn default() -> Self {
+                    $name(Some(3))
+                }
+            }
+
+            #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+            pub struct Kept {
+                #[serde(default, skip_serializing_if = "is_never")]
+                v: $name,
+            }
+
+            #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+            pub struct Defaults {
+                #[serde(default)]
+                v: $name,
+            }
+
+            #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+            pub struct Bare {
+                v: $name,
+            }
+
+            pub fn check() {
+                fn outcome<T: Both>(value: serde_json::Value) -> Outcome {
+                    compare::<T>(&value)
+                }
+                let (null, none, one) = (json!({"v": null}), json!({}), json!({"v": 1}));
+                let refused = Outcome::Ours(ErrorCode::Type);
+                assert_eq!(outcome::<Kept>(null.clone()), refused);
+                assert_eq!(outcome::<Kept>(none.clone()), Outcome::Same);
+                assert_eq!(outcome::<Kept>(one.clone()), Outcome::Same);
+                assert_eq!(outcome::<Defaults>(null.clone()), Outcome::Same);
+                assert_eq!(outcome::<Defaults>(none.clone()), Outcome::Same);
+                assert_eq!(outcome::<Bare>(null), Outcome::Same);
+                assert_eq!(outcome::<Bare>(none), Outcome::Refused);
+                assert_eq!(outcome::<Bare>(one), Outcome::Same);
+            }
+        })*
+
+        #[test]
+        fn a_name_says_nothing_about_a_type() {
+            $($module::check();)*
+        }
+    };
+}
+
+named! {
+    own_three: Three, own_value: Value, own_map: Map, own_number: Number, own_bytes: Bytes,
+    own_string: String, own_vec: Vec, own_hash_map: HashMap, own_set: BTreeSet, own_box: Box
+}
+
+/// The same for a parameter.
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+struct Cache<Value: Default> {
+    #[serde(default, skip_serializing_if = "is_never")]
+    v: Value,
+}
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+struct Hold<String> {
+    v: String,
+}
+
+#[test]
+fn the_name_of_a_parameter_says_nothing_either() {
+    let (null, none) = (json!({"v": null}), json!({}));
+    let refused = Outcome::Ours(ErrorCode::Type);
+    assert_eq!(compare::<Cache<Three>>(&null), refused);
+    assert_eq!(compare::<Cache<Box<Three>>>(&null), refused);
+    for value in [&null, &none] {
+        assert_eq!(compare::<Cache<Null>>(value), Outcome::Same);
+        assert_eq!(compare::<Cache<Option<u8>>>(value), Outcome::Same);
+        assert_eq!(compare::<Hold<Option<u8>>>(value), Outcome::Same);
+        assert_eq!(compare::<Hold<Box<Option<u8>>>>(value), Outcome::Same);
+    }
+    assert_eq!(compare::<Hold<Three>>(&none), Outcome::Refused);
+    assert_eq!(compare::<Hold<Three>>(&null), Outcome::Same);
+}
+
 #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
 struct Outer {
     id: u32,

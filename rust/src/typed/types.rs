@@ -192,6 +192,7 @@ macro_rules! pointers {
             const NULLABLE: bool = T::NULLABLE;
             const OWN_NULL: bool = T::OWN_NULL;
             const HYPERFLY_ASKED: bool = T::HYPERFLY_ASKED;
+            const HYPERFLY_OPTION: bool = T::HYPERFLY_OPTION;
             type Identity = T::Identity;
 
             fn hyperfly_shape<U: Use>() -> &'static Shape {
@@ -309,6 +310,7 @@ impl<T: Encode> Encode for Option<T> {
     };
     const NULLABLE: bool = !T::OWN_NULL;
     const OWN_NULL: bool = T::OWN_NULL;
+    const HYPERFLY_OPTION: bool = true;
     type Identity = Of<Option<()>, T::Identity>;
 
     fn hyperfly_shape<U: Use>() -> &'static Shape {

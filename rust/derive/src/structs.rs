@@ -184,10 +184,14 @@ fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
         let attrs = Attrs::parse(&field.attrs, target.reads)?;
         let item = format!("field `{}`", member.to_token_stream());
         let ty = &field.ty;
-        if attrs.skip || attrs.unsent.is_some() || is_phantom(ty) {
+        let skipped = attrs.skip || attrs.unsent.is_some();
+        if skipped || is_phantom(ty) {
             attrs.check_place(Place::Beside, &item)?;
             let value = match attrs.unsent.as_ref().or(attrs.fallback.as_ref()) {
                 Some(Fallback::Path(path)) => quote!(#path()),
+                // Only the name has said so far that this is no value to send. Another type of that
+                // name does not compile here, as with serde.
+                None if !skipped => quote!(::core::marker::PhantomData),
                 _ => quote!(<#ty as ::core::default::Default>::default()),
             };
             beside.push(quote!(#member: #value));
