@@ -36,7 +36,7 @@ pub(crate) fn utf8(bytes: &[u8]) -> Option<(&str, bool)> {
     all(target_arch = "wasm32", target_feature = "simd128"),
 ))]
 mod vectors {
-    use super::family::{all, and, any, equal, least, load, or, xor, Bytes};
+    use super::family::{all, and, any, bytes, equal, least, or, xor, Bytes};
 
     /// Shorter texts take less time in the standard library. There have to be [`BLOCK`] bytes.
     pub(super) const LEAST: usize = 128;
@@ -44,8 +44,8 @@ mod vectors {
     const BLOCK: usize = 67;
 
     /// Whether these at least [`LEAST`] bytes are ASCII, or `None` when they are not UTF-8.
-    pub(super) fn utf8(bytes: &[u8]) -> Option<bool> {
-        let (first, last) = (bytes.first_chunk::<16>()?, bytes.last_chunk::<BLOCK>()?);
+    pub(super) fn utf8(text: &[u8]) -> Option<bool> {
+        let (first, last) = (text.first_chunk::<16>()?, text.last_chunk::<BLOCK>()?);
         // Zeros in front of the text, and zeros behind it: those do not go on with a scalar value
         // that the text has begun.
         let (mut front, mut end) = ([0; 19], [0; 19]);
@@ -54,19 +54,19 @@ mod vectors {
         let mut wrong = or(misplaced(&front), misplaced(&end));
         let mut seen = or(part(&front, 3), part(&end, 0));
         let mut step = |block: &[u8; BLOCK]| {
-            let bytes = or(
+            let together = or(
                 or(part(block, 0), part(block, 16)),
                 or(part(block, 32), or(part(block, 48), part(block, 51))),
             );
             // ASCII is right everywhere, also behind the three bytes before the 64.
-            if any(and(bytes, all(0x80))) {
-                seen = or(seen, bytes);
+            if any(and(together, all(0x80))) {
+                seen = or(seen, together);
                 for window in block.windows(19).step_by(16) {
                     wrong = or(wrong, misplaced(window));
                 }
             }
         };
-        let mut rest = &bytes[first.len() - 3..];
+        let mut rest = &text[first.len() - 3..];
         while let Some(block) = rest.first_chunk() {
             step(block);
             rest = &rest[64..];
@@ -76,12 +76,12 @@ mod vectors {
         (!any(wrong)).then(|| !any(and(seen, all(0x80))))
     }
 
-    /// The 16 bytes at `at`. Where there are not as many it takes bytes no text has, so that a
-    /// mistake in this module could refuse a text and never let a bad one through.
+    /// The 16 bytes at `at`, which the compiler loads at once. If there were fewer, it would take
+    /// bytes that no text has.
     #[inline(always)]
-    fn part(bytes: &[u8], at: usize) -> Bytes {
-        let bytes = bytes.get(at..).and_then(|bytes| bytes.first_chunk());
-        bytes.map_or(all(0xff), load)
+    fn part(text: &[u8], at: usize) -> Bytes {
+        let part = text.get(at..).and_then(|rest| rest.first_chunk());
+        bytes(part.map_or(u128::MAX, |part| u128::from_le_bytes(*part)))
     }
 
     /// Of 16 bytes behind three others, those that UTF-8 does not have at their place: not zero.
@@ -110,7 +110,8 @@ mod vectors {
     }
 }
 
-/// 16 bytes and what [`vectors`] does with them. Comparisons give FF for yes and 0 for no.
+/// 16 bytes and what [`vectors`] does with them. Comparisons give FF for yes and 0 for no. None of
+/// it goes through an address.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod family {
     use core::arch::wasm32::*;
@@ -118,9 +119,8 @@ mod family {
     pub(super) type Bytes = v128;
 
     #[inline(always)]
-    pub(super) fn load(bytes: &[u8; 16]) -> Bytes {
-        // SAFETY: the 16 bytes that are read are those of the array, and any address is allowed.
-        unsafe { v128_load(bytes.as_ptr().cast()) }
+    pub(super) fn bytes(bits: u128) -> Bytes {
+        u64x2(bits as u64, (bits >> 64) as u64)
     }
     #[inline(always)]
     pub(super) fn all(byte: u8) -> Bytes {
@@ -166,46 +166,46 @@ mod family {
     pub(super) type Bytes = uint8x16_t;
 
     #[inline(always)]
-    pub(super) fn load(bytes: &[u8; 16]) -> Bytes {
-        // SAFETY: this module is there only when the program is built for NEON, which goes for all
-        // functions here. The 16 bytes that are read are those of the array, at any address.
-        unsafe { vld1q_u8(bytes.as_ptr()) }
+    pub(super) fn bytes(bits: u128) -> Bytes {
+        // SAFETY: the instructions here need nothing but a processor that has them. This module is
+        // there only when the program is built for NEON, which goes for all functions in it.
+        unsafe { vreinterpretq_u8_p128(bits) }
     }
     #[inline(always)]
     pub(super) fn all(byte: u8) -> Bytes {
-        // SAFETY: as above, and no memory is involved.
+        // SAFETY: as above.
         unsafe { vdupq_n_u8(byte) }
     }
     #[inline(always)]
     pub(super) fn equal(a: Bytes, b: Bytes) -> Bytes {
-        // SAFETY: as above, and no memory is involved.
+        // SAFETY: as above.
         unsafe { vceqq_u8(a, b) }
     }
     /// Whether each byte is at least this one.
     #[inline(always)]
     pub(super) fn least(bytes: Bytes, byte: u8) -> Bytes {
-        // SAFETY: as above, and no memory is involved.
+        // SAFETY: as above.
         unsafe { vcgeq_u8(bytes, all(byte)) }
     }
     #[inline(always)]
     pub(super) fn or(a: Bytes, b: Bytes) -> Bytes {
-        // SAFETY: as above, and no memory is involved.
+        // SAFETY: as above.
         unsafe { vorrq_u8(a, b) }
     }
     #[inline(always)]
     pub(super) fn and(a: Bytes, b: Bytes) -> Bytes {
-        // SAFETY: as above, and no memory is involved.
+        // SAFETY: as above.
         unsafe { vandq_u8(a, b) }
     }
     #[inline(always)]
     pub(super) fn xor(a: Bytes, b: Bytes) -> Bytes {
-        // SAFETY: as above, and no memory is involved.
+        // SAFETY: as above.
         unsafe { veorq_u8(a, b) }
     }
     /// Whether any bit is set.
     #[inline(always)]
     pub(super) fn any(bytes: Bytes) -> bool {
-        // SAFETY: as above, and no memory is involved.
+        // SAFETY: as above.
         unsafe { vmaxvq_u8(bytes) != 0 }
     }
 }
@@ -218,47 +218,47 @@ mod family {
     pub(super) type Bytes = __m128i;
 
     #[inline(always)]
-    pub(super) fn load(bytes: &[u8; 16]) -> Bytes {
-        // SAFETY: this module is there only when the program is built for SSE2, which goes for all
-        // functions here. The 16 bytes that are read are those of the array, at any address.
-        unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) }
+    pub(super) fn bytes(bits: u128) -> Bytes {
+        // SAFETY: the instructions here need nothing but a processor that has them. This module is
+        // there only when the program is built for SSE2, which goes for all functions in it.
+        unsafe { _mm_set_epi64x((bits >> 64) as i64, bits as i64) }
     }
     #[inline(always)]
     pub(super) fn all(byte: u8) -> Bytes {
-        // SAFETY: as above, and no memory is involved.
+        // SAFETY: as above.
         unsafe { _mm_set1_epi8(byte as i8) }
     }
     #[inline(always)]
     pub(super) fn equal(a: Bytes, b: Bytes) -> Bytes {
-        // SAFETY: as above, and no memory is involved.
+        // SAFETY: as above.
         unsafe { _mm_cmpeq_epi8(a, b) }
     }
     /// Whether each byte is at least this one. SSE2 compares signed bytes only, but it knows the
     /// larger of two unsigned ones.
     #[inline(always)]
     pub(super) fn least(bytes: Bytes, byte: u8) -> Bytes {
-        // SAFETY: as above, and no memory is involved.
+        // SAFETY: as above.
         unsafe { _mm_cmpeq_epi8(_mm_max_epu8(bytes, all(byte)), bytes) }
     }
     #[inline(always)]
     pub(super) fn or(a: Bytes, b: Bytes) -> Bytes {
-        // SAFETY: as above, and no memory is involved.
+        // SAFETY: as above.
         unsafe { _mm_or_si128(a, b) }
     }
     #[inline(always)]
     pub(super) fn and(a: Bytes, b: Bytes) -> Bytes {
-        // SAFETY: as above, and no memory is involved.
+        // SAFETY: as above.
         unsafe { _mm_and_si128(a, b) }
     }
     #[inline(always)]
     pub(super) fn xor(a: Bytes, b: Bytes) -> Bytes {
-        // SAFETY: as above, and no memory is involved.
+        // SAFETY: as above.
         unsafe { _mm_xor_si128(a, b) }
     }
     /// Whether any bit is set.
     #[inline(always)]
     pub(super) fn any(bytes: Bytes) -> bool {
-        // SAFETY: as above, and no memory is involved.
+        // SAFETY: as above.
         unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(bytes, _mm_setzero_si128())) != 0xffff }
     }
 }
@@ -362,5 +362,83 @@ mod tests {
             }
             check(&text);
         }
+    }
+
+    /// A text that is valid around the `row` bytes at `at`, in characters like this one.
+    fn around(filler: char, size: usize, at: usize, row: usize) -> Vec<u8> {
+        let fill = |size: usize| {
+            let rest = "a".repeat(size % filler.len_utf8());
+            rest + &filler.to_string().repeat(size / filler.len_utf8())
+        };
+        let text = [fill(at), "a".repeat(row), fill(size - at - row)];
+        text.concat().into_bytes()
+    }
+
+    /// Puts each of these rows of `SIZE` bytes, lowest first, at each of these places.
+    fn prove<const SIZE: usize>(rows: impl Iterator<Item = u32> + Clone, places: &[usize]) -> u64 {
+        let mut count = 0;
+        for filler in ['a', 'é', '漢', '🚀'] {
+            for &at in places {
+                let mut text = around(filler, TEXT, at, SIZE);
+                for row in rows.clone() {
+                    let mut bytes = [0; SIZE];
+                    bytes.copy_from_slice(&row.to_le_bytes()[..SIZE]);
+                    text[at..at + SIZE].copy_from_slice(&bytes);
+                    // Whole characters end before the row, and others begin behind it.
+                    let valid = std::str::from_utf8(&bytes).is_ok();
+                    let ascii = filler == 'a' && bytes.is_ascii();
+                    let found = utf8(&text).map(|(_, ascii)| ascii);
+                    assert_eq!(found, valid.then_some(ascii), "{bytes:02x?} at {at}");
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// The size of the texts of [`prove`]. Vectors begin at 0, at every 16th byte from 16 to 128,
+    /// at 89, 105, 121, 137 and 140, and for the three bytes before each up to three bytes sooner.
+    const TEXT: usize = 153;
+
+    /// `cargo test --release --lib -- --ignored` takes a minute for it.
+    #[test]
+    #[ignore = "goes through four billion texts"]
+    fn all_rows_of_bytes_are_judged_as_by_the_standard_library() {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        const PARTS: u32 = 64;
+        let (next, count) = (AtomicU32::new(0), AtomicU64::new(0));
+        let work = || loop {
+            let part = next.fetch_add(1, Ordering::Relaxed);
+            if part >= PARTS {
+                break;
+            }
+            if part == 0 {
+                let places: Vec<usize> = (0..TEXT).collect();
+                let one = prove::<1>(0..1 << 8, &places);
+                count.fetch_add(
+                    one + prove::<2>(0..1 << 16, &places[..TEXT - 1]),
+                    Ordering::Relaxed,
+                );
+            }
+            // Every row of three, and every row of four that begins with F0 to F7.
+            let rows = part * (1 << 24) / PARTS..(part + 1) * (1 << 24) / PARTS;
+            let places = [
+                0, 1, 11, 12, 13, 14, 15, 16, 29, 30, 31, 45, 47, 62, 63, 77, 78, 79, 80, 87, 88,
+                103, 119, 135, 136, 138, 139, 148, 149, 150,
+            ];
+            let mut texts = prove::<3>(rows.clone(), &places);
+            for lead in 0xf0..=0xf7 {
+                let rows = rows.clone().map(|row| row << 8 | lead);
+                texts += prove::<4>(rows, &[13, 78, 86, 149]);
+            }
+            count.fetch_add(texts, Ordering::Relaxed);
+        };
+        // WebAssembly has one thread and cannot start others.
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        std::thread::scope(|scope| {
+            (1..threads.min(6)).for_each(|_| drop(scope.spawn(work)));
+            work();
+        });
+        println!("{} texts", count.into_inner());
     }
 }

@@ -247,6 +247,7 @@ many! {
 /// Structs inside the variants, which are read where they stay in a list.
 #[derive(Typed, Debug, Clone)]
 #[serde(tag = "kind")]
+#[allow(clippy::large_enum_variant)]
 enum Item {
     Many(Many),
     Boxed(Box<Run>),
