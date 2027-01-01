@@ -16,33 +16,35 @@ const PATIENCE: usize = 1000;
 pub(super) struct Strings {
     pub(super) text: Vec<u8>,
     pub(super) count: usize,
-    /// The ends of the first strings; all ends are in `ends` once there are more.
+    /// The ends of the first strings.
     few: [usize; FEW],
+    /// The ends of all strings, once there are more. The first ones may still be missing here and
+    /// in what follows: they come with the next string that is not one of the first.
     ends: Vec<usize>,
-    /// The hashes of the strings in `ends`, so that a table that grows does not go through the text
+    /// The hashes of the strings in the table, so that one that grows does not go through the text
     /// again.
     hashes: Vec<u32>,
     /// An open-addressed table of string numbers plus one, a power of two in size.
     slots: Vec<u32>,
     /// How many slots may still be passed. Comparing with a string that turns out to be another one
     /// counts for as many as it has words, and every lookup adds as much for itself. So whatever
-    /// the strings are, all lookups together take time in proportion to their length.
+    /// the strings are, all lookups together take time in proportion to their length. Without
+    /// patience the tree finds the strings.
     patience: usize,
-    /// Finds the strings in place of the table once the patience is used up.
     tree: Tree,
 }
 
 #[cfg(test)]
 thread_local! {
-    /// How many slots, nodes and words of other strings lookups of this thread have looked at.
+    /// How many slots, nodes and words of strings lookups of this thread have looked at.
     static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Counts one of `STEPS` in tests.
+/// Counts some of `STEPS` in tests.
 #[inline(always)]
-fn step() {
+fn step(_count: usize) {
     #[cfg(test)]
-    STEPS.with(|steps| steps.set(steps.get() + 1));
+    STEPS.with(|steps| steps.set(steps.get() + _count));
 }
 
 /// The eight bytes at the front of a text, as a number, and the text behind them.
@@ -73,7 +75,7 @@ fn same(mut a: &[u8], mut b: &[u8]) -> bool {
         return false;
     }
     while let (Some((left, a_rest)), Some((right, b_rest))) = (word(a), word(b)) {
-        step();
+        step(1);
         if left != right {
             return false;
         }
@@ -94,6 +96,7 @@ fn mix(hash: u64, word: u64) -> u64 {
 fn hash(mut text: &[u8]) -> u32 {
     let mut hash = SEED;
     while let Some((word, rest)) = word(text) {
+        step(1);
         hash = mix(hash, word);
         text = rest;
     }
@@ -130,7 +133,7 @@ impl Strings {
         let mask = self.slots.len() - 1;
         let mut at = hash as usize & mask;
         for passed in 0.. {
-            step();
+            step(1);
             debug_assert!(passed <= mask, "no slot of the table is free");
             match self.slots.get(at) {
                 Some(&number) if number != 0 && !is(number as usize - 1) => at = (at + 1) & mask,
@@ -144,50 +147,60 @@ impl Strings {
     #[cold]
     #[inline(never)]
     fn grow(&mut self) {
-        if self.hashes.is_empty() {
-            let hashes = (0..self.count).map(|at| hash(string(&self.text, &self.ends, at)));
-            self.hashes = hashes.collect();
-        }
         // A mask takes a power of two.
         self.slots = vec![0; (self.count * 4).next_power_of_two()];
+        let mut passed = 0;
         for number in 0..self.hashes.len() {
             // No two of them are equal.
-            let at = self.slot(self.hashes[number], |_| false);
+            let at = self.slot(self.hashes[number], |_| {
+                passed += 1;
+                false
+            });
             self.slots[at] = number as u32 + 1;
         }
+        self.patience = self.patience.saturating_sub(passed);
     }
 
-    /// Puts all strings into the tree, which takes over from the table.
+    /// Puts the first strings into the table that are not there.
     #[cold]
     #[inline(never)]
-    fn plant(&mut self) {
-        for number in 0..self.count {
-            let text = string(&self.text, &self.ends, number);
-            self.tree.known(text, &self.text, &self.ends);
+    fn catch_up(&mut self) {
+        for number in self.hashes.len()..self.count {
+            let hash = hash(string(&self.text, &self.ends, number));
+            self.hashes.push(hash);
+            if !self.slots.is_empty() {
+                let at = self.slot(hash, |_| false);
+                self.slots[at] = number as u32 + 1;
+            }
         }
-        self.hashes = Vec::new();
-        self.slots = Vec::new();
     }
 
     /// Looks `text` up in the table, or takes a slot for it.
     #[inline(always)]
     fn tabled(&mut self, text: &[u8]) -> Option<usize> {
+        if self.hashes.len() < self.count {
+            self.catch_up();
+        }
         if self.count * 2 >= self.slots.len() {
             self.grow();
         }
         let hash = hash(text);
-        let mut cost = 0;
+        let (words, mut cost) = (text.len() / 8, 0usize);
         let at = self.slot(hash, |number| {
+            let mut passed = 1;
             if self.hashes.get(number) == Some(&hash) {
-                if same(string(&self.text, &self.ends, number), text) {
+                let other = string(&self.text, &self.ends, number);
+                if same(other, text) {
                     return true;
                 }
-                cost += text.len() / 8;
+                if other.len() == text.len() {
+                    passed += words;
+                }
             }
-            cost += 1;
+            cost = cost.saturating_add(passed);
             false
         });
-        let credit = self.patience.saturating_add(CREDIT + text.len() / 8);
+        let credit = self.patience.saturating_add(CREDIT + words);
         self.patience = credit.saturating_sub(cost);
         if let Some(known) = (self.slots[at] as usize).checked_sub(1) {
             return Some(known);
@@ -195,6 +208,19 @@ impl Strings {
         self.slots[at] = self.count as u32 + 1;
         self.hashes.push(hash);
         None
+    }
+
+    /// Looks `text` up in the tree, or puts it there, behind all strings that are not there yet.
+    #[cold]
+    #[inline(never)]
+    fn planted(&mut self, text: &[u8]) -> Option<usize> {
+        self.hashes = Vec::new();
+        self.slots = Vec::new();
+        for number in self.tree.len()..self.count {
+            let text = string(&self.text, &self.ends, number);
+            self.tree.known(text, &self.text, &self.ends);
+        }
+        self.tree.known(text, &self.text, &self.ends)
     }
 
     /// The number of `text` among the strings, or `None` after adding it to them.
@@ -209,15 +235,12 @@ impl Strings {
             }
             self.few[count] = end;
         } else {
-            if self.ends.is_empty() {
-                self.ends = self.few.to_vec();
+            if let Some(missing) = self.few.get(self.ends.len()..) {
+                self.ends.extend_from_slice(missing);
             }
-            if self.patience == 0 && self.tree.is_empty() {
-                self.plant();
-            }
-            let known = match self.tree.is_empty() {
-                true => self.tabled(text),
-                false => self.tree.known(text, &self.text, &self.ends),
+            let known = match self.patience {
+                0 => self.planted(text),
+                _ => self.tabled(text),
             };
             if known.is_some() {
                 return known;
@@ -242,28 +265,17 @@ impl Strings {
         [self.count, self.text.len()]
     }
 
-    /// Takes back the strings that came since [`Self::mark`], and no others: a document can have as
-    /// many of these as strings.
+    /// Takes back the strings that came since [`Self::mark`], and keeps what is known of all others:
+    /// a document can have as many of these as strings.
     pub(super) fn undo(&mut self, [count, text]: [usize; 2]) {
-        if count < FEW {
-            // The first ones are found without all this.
-            let few = self.few;
-            *self = Strings {
-                text: std::mem::take(&mut self.text),
-                few,
-                ..Strings::new()
-            };
-        } else if self.tree.is_empty() {
-            // The last string took the first free slot, and none has looked for one since. Without
-            // it the same goes for the one before.
-            for number in (count..self.hashes.len()).rev() {
-                let at = self.slot(self.hashes[number], |other| other == number);
-                self.slots[at] = 0;
-            }
-            self.hashes.truncate(count);
-        } else {
-            self.tree.undo(count);
+        // The last string took the first free slot, and none has looked for one since. Without it
+        // the same goes for the one before.
+        for number in (count..self.hashes.len()).rev() {
+            let at = self.slot(self.hashes[number], |other| other == number);
+            self.slots[at] = 0;
         }
+        self.hashes.truncate(count);
+        self.tree.undo(count);
         self.ends.truncate(count);
         self.count = count;
         self.text.truncate(text);
@@ -312,8 +324,9 @@ impl Tree {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.links.is_empty()
+    /// How many strings it has.
+    fn len(&self) -> usize {
+        self.links.len().div_ceil(2)
     }
 
     /// The number of `text` among the strings of the tree, which end at `ends` in `all`, or `None`
@@ -327,7 +340,7 @@ impl Tree {
         // The bits of the text lead to a string that begins like it for as long as any does.
         let mut link = top;
         let like = loop {
-            step();
+            step(1);
             if link & 1 != 0 {
                 break link >> 1;
             }
@@ -341,6 +354,7 @@ impl Tree {
         let other = string(all, ends, like);
         let equal = text.iter().zip(other).take_while(|(a, b)| a == b);
         let byte = equal.count();
+        step(byte / 8);
         let differ = unit(text, byte) ^ unit(other, byte);
         if differ == 0 {
             // Both end here.
@@ -349,7 +363,7 @@ impl Tree {
         // The place of the new node is above the first one that tells strings apart further on.
         let (bit, mut from) = (differ.leading_zeros(), 0);
         let below = loop {
-            step();
+            step(1);
             let link = self.links[from];
             match self.nodes.get(link >> 1) {
                 Some(node) if link & 1 == 0 && (node.byte, node.bit) < (byte, bit) => {
@@ -367,9 +381,9 @@ impl Tree {
         None
     }
 
-    /// Takes back all strings after the first `count`, which are not none.
+    /// Takes back all strings after the first `count`.
     fn undo(&mut self, count: usize) {
-        while self.nodes.len() >= count {
+        while self.nodes.len() >= count.max(1) {
             let Some(node) = self.nodes.pop() else {
                 break;
             };
@@ -378,6 +392,9 @@ impl Tree {
             let pair = self.links.split_off(self.nodes.len() * 2 + 1);
             let below = pair.into_iter().find(|link| *link != own);
             self.links[node.from] = below.unwrap_or_default();
+        }
+        if count == 0 {
+            self.links.clear();
         }
     }
 }
@@ -552,6 +569,43 @@ mod tests {
     }
 
     #[test]
+    fn a_long_string_is_gone_through_once_for_all_tries_behind_it() {
+        for tree in [false, true] {
+            for before in [0, 1, 5, 7, 8, 9, 20] {
+                let long = "x".repeat(80_000);
+                let mut all: Vec<String> = (0..before).map(|number| format!("w{number}")).collect();
+                all.insert(before / 2, long);
+                let tries = (0..2_000).map(|at| {
+                    let text = |number| format!("try {at} {number}");
+                    (0..12).map(text).collect::<Vec<_>>()
+                });
+                let mut strings = Strings::new();
+                let steps = steps(|| {
+                    let put = |strings: &mut Strings, text: &String| {
+                        if tree {
+                            strings.patience = 0;
+                        }
+                        strings.known(text.as_bytes());
+                    };
+                    all.iter().for_each(|text| put(&mut strings, text));
+                    let mark = strings.mark();
+                    for texts in tries.clone() {
+                        texts.iter().for_each(|text| put(&mut strings, text));
+                        strings.undo(mark);
+                    }
+                });
+                all.extend(tries.flatten());
+                // The long string alone has 10,000 words.
+                let bound = bound(&all);
+                assert!(
+                    steps <= bound,
+                    "{before} before: {steps} steps, {bound} may be"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn long_strings_do_not_live_on_what_short_ones_have_left() {
         let mut strings = Strings::new();
         let (mut taken, mut words) = (0, 0);
@@ -658,16 +712,21 @@ mod tests {
             assert!(size == 0 || size.is_power_of_two());
             assert_eq!(taken, strings.hashes.len());
             assert!(taken * 2 <= size);
-            if !strings.tree.is_empty() {
-                assert_eq!(strings.tree.nodes.len(), self.texts.len() - 1);
-                assert_eq!(strings.tree.links.len(), self.texts.len() * 2 - 1);
+            let (tree, all) = (&strings.tree, self.texts.len());
+            assert_eq!(tree.nodes.len(), tree.len().saturating_sub(1));
+            // Only the first strings may be missing where others are looked up.
+            for found in [strings.ends.len(), taken.max(tree.len())] {
+                assert!(
+                    found == all || found < all && all <= FEW,
+                    "{found} of {all}"
+                );
             }
         }
 
         /// Puts strings, some of them in tries of their own, and takes them all back.
         fn tried(&self, strings: &mut Strings, texts: &[Vec<u8>], deep: usize) {
             let (mark, mut inside) = (strings.mark(), self.clone());
-            let (slots, tree) = (strings.slots.clone(), !strings.tree.is_empty());
+            let (slots, tree) = (strings.slots.clone(), strings.tree.len());
             let links = strings.tree.links.clone();
             for (at, text) in texts.iter().enumerate() {
                 inside.put(strings, text);
@@ -678,10 +737,10 @@ mod tests {
             strings.undo(mark);
             self.check(strings);
             // Nothing is left of the try, also not where strings were passed on the way to a slot.
-            if self.texts.len() >= FEW && strings.slots.len() == slots.len() {
+            if self.texts.len() > FEW && strings.slots.len() == slots.len() {
                 assert_eq!(strings.slots, slots);
             }
-            if tree && self.texts.len() >= FEW {
+            if tree == self.texts.len() {
                 assert_eq!(strings.tree.links, links);
             }
         }
@@ -779,18 +838,17 @@ mod tests {
                     .iter()
                     .for_each(|text| model.put(&mut strings, text));
                 strings.patience = strings.patience.min(patience);
-                if !strings.tree.is_empty() {
+                if strings.tree.len() > 0 {
                     continue;
                 }
                 let (mark, mut inside) = (strings.mark(), model.clone());
                 texts[count..]
                     .iter()
                     .for_each(|text| inside.put(&mut strings, text));
-                assert!(!strings.tree.is_empty(), "{count} {patience}");
+                assert_eq!(strings.tree.len(), texts.len(), "{count} {patience}");
                 taken[usize::from(count >= FEW)] += 1;
                 strings.undo(mark);
-                // Below a few strings it begins anew.
-                assert_eq!(strings.tree.is_empty(), count < FEW);
+                assert_eq!(strings.tree.len(), count);
                 model.check(&strings);
                 texts
                     .iter()
