@@ -2,4 +2,4 @@
 "@hyperfly/rust": patch
 ---
 
-Fix null values that arrived as the default in `Typed` fields with `#[serde(default)]` when the type is one of your own that is called `Option`. In a transparent struct, a type of your own that is called `PhantomData` no longer compiles instead of being left out.
+Fix null values that arrived as the default in `Typed` fields with `#[serde(default)]` when a type of your own is called `Option`. One called `PhantomData` in a transparent struct is now a build error, no longer left out.
