@@ -60,19 +60,25 @@
 mod codec;
 #[doc(hidden)]
 pub mod derive;
+mod from_value;
 #[cfg(feature = "serde_json")]
 mod json;
 mod read;
 mod schema;
 mod shape;
 mod table;
+mod to_value;
 mod types;
+mod untyped;
 mod view;
 mod walk;
 mod write;
 
 pub use codec::TypedCodec;
+pub use from_value::{from_value, from_value_with_depth};
+pub use to_value::{to_value, to_value_with_depth};
 pub use types::{Bytes, Key};
+pub use untyped::Untyped;
 pub use walk::{hash, same, walk, Event};
 
 #[cfg(feature = "derive")]
@@ -154,6 +160,10 @@ pub trait Encode: Sized {
     /// Whether the schema of this type admits null by itself, so that no nullable may hold it.
     #[doc(hidden)]
     const OWN_NULL: bool = false;
+    /// Whether serde asks for a struct field of this type although [`Self::MAY_MISS`] says that it
+    /// may be missing: a struct of one unnamed `Option`.
+    #[doc(hidden)]
+    const HYPERFLY_ASKED: bool = false;
     /// The type without its lifetimes, which tells types of one name apart. Two types may share it
     /// when they have the same schema.
     #[doc(hidden)]
@@ -249,7 +259,7 @@ pub trait Fields: Encode {
     const TABLE: &'static Table;
     /// The types of the travelling fields, in wire order, for each [`Use`].
     #[doc(hidden)]
-    const TYPES: [&'static [Get]; 1];
+    const TYPES: [&'static [Get]; 2];
     /// The value as a struct.
     #[doc(hidden)]
     fn as_struct(&self) -> &dyn Struct;

@@ -420,15 +420,13 @@ impl<'t> Record<'t> {
     pub fn types(&self) -> TokenStream {
         let lib = &self.target.lib;
         if self.flats().next().is_none() {
-            let types = self
-                .travelling()
-                .map(|member| self.target.get(&self.wire(member)));
+            let types = self.travelling().map(|member| self.get(member));
             return quote!(&[#(#types),*]);
         }
         // One list for each part, in the order of `Self::parts`.
         let given = self.members.iter().filter_map(|member| match member.role {
             Role::Travels => {
-                let get = self.target.get(&self.wire(member));
+                let get = self.get(member);
                 Some(quote!(const { &[#get as #lib::Get] }))
             }
             Role::Flat => {
@@ -439,12 +437,45 @@ impl<'t> Record<'t> {
             Role::Hidden | Role::Ignored => None,
         });
         let (parts, count) = (self.parts(), self.count());
-        quote!(const { &#lib::types::<#count>(#parts, &[#(#given),*]) })
+        quote!(const { &#lib::types::<Self, __Use, #count>(#parts, &[#(#given),*]) })
     }
 
-    /// The fields as data, for a constant.
-    pub fn data(&self) -> TokenStream {
+    /// The function that gives the data of a field's type.
+    fn get(&self, member: &Member) -> TokenStream {
+        let (lib, wire) = (&self.target.lib, self.wire(member));
+        match member.attrs.fallback.is_some() || self.defaults || is_shallow(&member.ty) {
+            true => self.target.get(&wire),
+            false => quote!(#lib::asked::<#wire, __Use>()),
+        }
+    }
+
+    /// The names of fields that serde knows and that do not travel.
+    pub fn hidden(&self) -> Vec<&str> {
+        let hidden =
+            |member: &&Member| matches!(member.role, Role::Hidden) && !member.attrs.flatten;
+        let members = self.members.iter().filter(hidden);
+        members.map(|member| member.name.as_str()).collect()
+    }
+
+    /// How serde reads the fields: whether it refuses others, which `closed` says, and whether it
+    /// reads them from a list as well, if `listed` says that the place of the fields allows it.
+    pub fn rules(&self, closed: bool, listed: bool) -> TokenStream {
         let lib = &self.target.lib;
+        let flat = |member: &Member| member.attrs.flatten && !member.attrs.skip;
+        let list = match listed && !self.members.iter().any(flat) {
+            false => quote!(0),
+            true if self.hidden().is_empty() => quote!(#lib::LISTED),
+            true => quote!(#lib::UNSURE),
+        };
+        match closed {
+            true => quote!(#lib::CLOSED | #list),
+            false => list,
+        }
+    }
+
+    /// The fields as data, for a constant, with the rules that [`Self::rules`] gives.
+    pub fn data(&self, rules: TokenStream) -> TokenStream {
+        let (lib, hidden) = (&self.target.lib, self.hidden());
         let (parts, count, table, types) = (self.parts(), self.count(), self.table(), self.types());
         quote! {
             const {
@@ -452,6 +483,8 @@ impl<'t> Record<'t> {
                     names: const { &#lib::names::<#count>(#parts) },
                     types: #types,
                     table: #table,
+                    hidden: &[#(#hidden),*],
+                    rules: #rules,
                 }
             }
         }

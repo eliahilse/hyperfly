@@ -112,8 +112,8 @@ impl Block {
     }
 }
 
-struct Writer<'l> {
-    out: &'l mut Vec<u8>,
+pub(super) struct Writer<'l> {
+    pub(super) out: &'l mut Vec<u8>,
     block: Block,
     depth: u32,
     items: u64,
@@ -121,8 +121,49 @@ struct Writer<'l> {
     limits: &'l Limits,
 }
 
-impl Writer<'_> {
-    fn uvarint(&mut self, mut value: u64) {
+impl<'l> Writer<'l> {
+    /// Appends a body to `out`.
+    pub(super) fn new(limits: &'l Limits, out: &'l mut Vec<u8>) -> Writer<'l> {
+        Writer {
+            out,
+            block: Block {
+                text: Vec::new(),
+                count: 0,
+                few: [0; FEW],
+                ends: Vec::new(),
+                slots: Vec::new(),
+            },
+            depth: 0,
+            items: limits.max_total_items,
+            bytes: 0,
+            limits,
+        }
+    }
+
+    /// Ends the body with the block.
+    pub(super) fn finish(&mut self) -> Step {
+        let size = u32::try_from(self.block.text.len()).map_err(|_| ErrorCode::Limit)?;
+        self.out.extend_from_slice(&self.block.text);
+        self.out.extend_from_slice(&size.to_le_bytes());
+        Ok(())
+    }
+
+    /// Where the body stands now, for [`Self::undo`].
+    pub(super) fn mark(&self) -> [usize; 3] {
+        [self.out.len(), self.block.count, self.block.text.len()]
+    }
+
+    /// Takes back what was written since [`Self::mark`].
+    pub(super) fn undo(&mut self, [out, count, text]: [usize; 3]) {
+        self.out.truncate(out);
+        self.block.count = count;
+        self.block.text.truncate(text);
+        self.block.ends.truncate(count);
+        // The next string that looks for its slot fills the table again.
+        self.block.slots.clear();
+    }
+
+    pub(super) fn uvarint(&mut self, mut value: u64) {
         while value > 0x7f {
             self.out.push(value as u8 | 0x80);
             value >>= 7;
@@ -130,7 +171,7 @@ impl Writer<'_> {
         self.out.push(value as u8);
     }
 
-    fn signed(&mut self, value: i64) -> Step {
+    pub(super) fn signed(&mut self, value: i64) -> Step {
         if !(INT_MIN..=INT_MAX).contains(&value) {
             return Err(ErrorCode::Type);
         }
@@ -156,7 +197,7 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn str(&mut self, text: &str) -> Step {
+    pub(super) fn str(&mut self, text: &str) -> Step {
         self.charge(text.len())?;
         let reference = self.block.reference(text);
         self.uvarint(reference);
@@ -229,7 +270,7 @@ impl Writer<'_> {
     }
 
     #[inline(always)]
-    fn flag(&mut self, set: bool, bitmap: usize, bit: usize) {
+    pub(super) fn flag(&mut self, set: bool, bitmap: usize, bit: usize) {
         if let Some(byte) = self.out.get_mut(bitmap + (bit >> 3)) {
             *byte |= u8::from(set) << (bit & 7);
         }
@@ -321,24 +362,9 @@ impl Writer<'_> {
 /// Appends the body of `value` to `out`.
 pub(crate) fn write(value: Ref<'_>, limits: &Limits, out: &mut Vec<u8>) -> Step {
     let header = out.len();
-    let mut writer = Writer {
-        out,
-        block: Block {
-            text: Vec::new(),
-            count: 0,
-            few: [0; FEW],
-            ends: Vec::new(),
-            slots: Vec::new(),
-        },
-        depth: 0,
-        items: limits.max_total_items,
-        bytes: 0,
-        limits,
-    };
+    let mut writer = Writer::new(limits, out);
     writer.value(value)?;
-    let size = u32::try_from(writer.block.text.len()).map_err(|_| ErrorCode::Limit)?;
-    writer.out.extend_from_slice(&writer.block.text);
-    writer.out.extend_from_slice(&size.to_le_bytes());
+    writer.finish()?;
     // `bytes > maxByteAmplification * (body length + 1)`, without a product that could overflow.
     let body = (writer.out.len() - header) as u64;
     if writer.bytes > 0 && (writer.bytes - 1) / (body + 1) >= limits.max_byte_amplification {

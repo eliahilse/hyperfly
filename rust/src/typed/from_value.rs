@@ -1,0 +1,743 @@
+//! Values without a type, read as a type: one walker over the [`Shape`] of the type writes the body
+//! of a message, which never leaves the program, and the reader of messages makes the value.
+
+use super::read::Reader;
+use super::shape::{
+    ForValue, Form, Get, Kind, Record, Shape, Union, Variant, CLOSED, LISTED, UNSURE,
+};
+use super::table::{NEEDED, NULLABLE, OPTIONAL};
+use super::untyped::{Look, Tree, Untyped};
+use super::write::Writer;
+use super::Typed;
+use crate::wire::{Error, ErrorCode, Limits, Result, INT_MAX, INT_MIN};
+
+/// How deep lists and objects may nest where the caller does not say: as deep as `serde_json` reads
+/// them from text.
+pub(super) const DEPTH: u32 = 128;
+
+/// The value is in memory already, so the message made of it needs no bounds.
+static UNBOUNDED: Limits = Limits {
+    max_depth: u32::MAX,
+    max_items: u64::MAX,
+    max_byte_length: u64::MAX,
+    max_amplification: u64::MAX,
+    max_total_items: u64::MAX,
+    max_total_bytes: u64::MAX,
+    max_byte_amplification: u64::MAX,
+};
+
+/// Reads a value without a type as a `T`.
+pub fn from_value<T: Typed>(value: &impl Untyped) -> Result<T> {
+    from_value_with_depth(value, DEPTH)
+}
+
+/// [`from_value`] for lists and objects that nest up to `depth` levels.
+pub fn from_value_with_depth<T: Typed>(value: &impl Untyped, depth: u32) -> Result<T> {
+    let shape = T::shape::<ForValue>();
+    let body = write(value, shape, depth, None)?;
+    let mut reader = Reader::new(&body, &UNBOUNDED);
+    reader.exact = true;
+    let read = T::take(&mut reader);
+    match reader.finish() {
+        None => Ok(read),
+        Some(failure) => Err(refused(value, shape, depth, failure)),
+    }
+}
+
+/// The body of `value`. With `stop` it ends where the reader has failed with this code at this byte.
+fn write<V: Tree>(
+    value: &V,
+    shape: &'static Shape,
+    depth: u32,
+    stop: Option<(ErrorCode, usize)>,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut walker = Walker {
+        out: Writer::new(&UNBOUNDED, &mut body),
+        left: depth,
+        stop,
+        failure: Failure {
+            code: ErrorCode::Limit,
+            why: "the value is too large",
+            sure: false,
+        },
+        path: String::new(),
+    };
+    let done = walker.value(shape, value);
+    if done.is_ok() && walker.out.finish().is_ok() {
+        return Ok(body);
+    }
+    Err(error(walker.failure.code, &walker.path, walker.failure.why))
+}
+
+/// The error of a value that only its type has refused, with the place.
+#[cold]
+fn refused<V: Tree>(
+    value: &V,
+    shape: &'static Shape,
+    depth: u32,
+    failure: (ErrorCode, usize),
+) -> Error {
+    match write(value, shape, depth, Some(failure)) {
+        Err(error) => error,
+        Ok(_) => error(failure.0, "", "the type refuses the value"),
+    }
+}
+
+/// An error at `path` below the whole value.
+#[cold]
+pub(super) fn error(code: ErrorCode, path: &str, why: &str) -> Error {
+    Error::new(code, ["$", path, ": ", why].concat())
+}
+
+/// Puts the name of a field before the `path` below it.
+#[cold]
+pub(super) fn at_field(path: &mut String, name: &str) {
+    path.insert_str(0, name);
+    path.insert(0, '.');
+}
+
+/// Puts a key of a map before the `path` below it.
+#[cold]
+pub(super) fn at_key(path: &mut String, key: &str) {
+    path.insert_str(0, "\"]");
+    for letter in key.chars().rev() {
+        path.insert(0, letter);
+        if letter == '"' || letter == '\\' {
+            path.insert(0, '\\');
+        }
+    }
+    path.insert_str(0, "[\"");
+}
+
+/// Puts the number of an element before the `path` below it.
+#[cold]
+pub(super) fn at_index(path: &mut String, mut index: usize) {
+    path.insert(0, ']');
+    loop {
+        path.insert(0, char::from(b'0' + (index % 10) as u8));
+        index /= 10;
+        if index == 0 {
+            break;
+        }
+    }
+    path.insert(0, '[');
+}
+
+/// [`Walker::failure`] says why, and [`Walker::path`] where.
+struct Failed;
+
+type Step = std::result::Result<(), Failed>;
+
+#[derive(Clone, Copy)]
+struct Failure {
+    code: ErrorCode,
+    why: &'static str,
+    /// Whether serde refuses the value as well. Otherwise nobody may take it for another variant.
+    sure: bool,
+}
+
+struct Walker<'l> {
+    out: Writer<'l>,
+    /// How many levels of lists and objects may still open.
+    left: u32,
+    stop: Option<(ErrorCode, usize)>,
+    failure: Failure,
+    /// The place of the failure below the value that is being written.
+    path: String,
+}
+
+/// Where the fields of a struct come from.
+enum Source<'v, V: Tree> {
+    /// An object, which also has the tag of an enum when it has a name.
+    Object(&'v V::Entries, &'static str),
+    List(&'v [V]),
+}
+
+impl<V: Tree> Clone for Source<'_, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<V: Tree> Copy for Source<'_, V> {}
+
+impl Walker<'_> {
+    /// Fails as serde does.
+    #[cold]
+    fn fail(&mut self, code: ErrorCode, why: &'static str) -> Step {
+        let sure = true;
+        self.failure = Failure { code, why, sure };
+        self.path.clear();
+        Err(Failed)
+    }
+
+    /// Fails where serde may read the value.
+    #[cold]
+    fn refuse(&mut self, code: ErrorCode, why: &'static str) -> Step {
+        let _ = self.fail(code, why);
+        self.failure.sure = false;
+        Err(Failed)
+    }
+
+    #[cold]
+    fn mismatch(&mut self) -> Step {
+        self.fail(ErrorCode::Type, "the value does not fit the type")
+    }
+
+    /// Ends the walk when the reader has failed after what was written last.
+    fn check(&mut self) -> Step {
+        match self.stop {
+            Some((code, at)) if at == self.out.out.len() => {
+                let why = match code {
+                    ErrorCode::Duplicate => "the key is there twice",
+                    _ => "the type refuses the value",
+                };
+                self.refuse(code, why)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn str(&mut self, text: &str) -> Step {
+        match self.out.str(text) {
+            Ok(()) => Ok(()),
+            Err(code) => self.refuse(code, "the text is too long"),
+        }
+    }
+
+    fn float(&mut self, value: f64) -> Step {
+        if !value.is_finite() {
+            return self.refuse(ErrorCode::Float, "the number is not finite");
+        }
+        self.out.out.extend_from_slice(&value.to_le_bytes());
+        Ok(())
+    }
+
+    /// An integer as a message holds it.
+    fn signed(&mut self, value: i64) -> Step {
+        if !(INT_MIN..=INT_MAX).contains(&value) {
+            return self.beyond();
+        }
+        match self.out.signed(value) {
+            Ok(()) => Ok(()),
+            Err(_) => self.beyond(),
+        }
+    }
+
+    #[cold]
+    fn beyond(&mut self) -> Step {
+        self.refuse(ErrorCode::Range, "the integer is beyond 2^53 - 1")
+    }
+
+    /// Opens a list or object, which [`Self::leave`] ends.
+    fn enter(&mut self) -> Step {
+        match self.left.checked_sub(1) {
+            Some(left) => self.left = left,
+            None => return self.refuse(ErrorCode::Depth, "lists and objects nest too deep"),
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) -> Step {
+        self.left += 1;
+        Ok(())
+    }
+
+    /// A number or anything else of free JSON, after the byte that says what it is.
+    fn json<V: Tree>(&mut self, value: &V) -> Step {
+        let kind = match value.look() {
+            Look::Null => 0,
+            Look::Bool(value) => 1 + u8::from(value),
+            Look::Signed(_) => 3,
+            Look::Float(_) => 4,
+            Look::Str(_) => 5,
+            Look::List(_) => 6,
+            Look::Object(_) => 7,
+            Look::Unsigned(_) => return self.beyond(),
+            Look::Bytes(_) | Look::Unfit => return self.mismatch(),
+        };
+        self.out.out.push(kind);
+        match value.look() {
+            Look::Signed(value) => self.signed(value),
+            Look::Float(value) => self.float(value),
+            Look::Str(value) => self.str(value),
+            Look::List(items) => self.items(items, None),
+            Look::Object(object) => self.map::<V>(object, None),
+            _ => Ok(()),
+        }
+    }
+
+    /// A list and its length. The elements are free JSON when they have no type.
+    fn items<V: Tree>(&mut self, items: &[V], ty: Option<Get>) -> Step {
+        self.out.uvarint(items.len() as u64);
+        self.elements(items, ty)
+    }
+
+    fn elements<V: Tree>(&mut self, items: &[V], ty: Option<Get>) -> Step {
+        self.enter()?;
+        for (index, item) in items.iter().enumerate() {
+            let step = match ty {
+                Some(ty) => self.value(ty(), item),
+                None => self.json(item),
+            };
+            if step.is_err() {
+                at_index(&mut self.path, index);
+                return step;
+            }
+        }
+        self.leave()
+    }
+
+    /// A map, or an object of free JSON.
+    fn map<V: Tree>(&mut self, object: &V::Entries, ty: Option<Get>) -> Step {
+        self.enter()?;
+        self.out.uvarint(V::entries(object).count() as u64);
+        for (key, value) in V::entries(object) {
+            let step = self.str(key).and_then(|()| self.check());
+            let step = step.and_then(|()| match ty {
+                Some(ty) => self.value(ty(), value),
+                None => self.json(value),
+            });
+            if step.is_err() {
+                at_key(&mut self.path, key);
+                return step;
+            }
+        }
+        self.leave()
+    }
+
+    fn value<V: Tree>(&mut self, shape: &'static Shape, value: &V) -> Step {
+        match (shape, value.look()) {
+            (Shape::Wrapper(_, wrapper), _) => {
+                self.value((wrapper.inner)(), value)?;
+                match wrapper.kind {
+                    Kind::Via => self.check(),
+                    _ => Ok(()),
+                }
+            }
+            (Shape::Option(inner, true), _) => self.value(inner(), value),
+            (Shape::Option(..), Look::Null) => {
+                self.out.out.push(0);
+                Ok(())
+            }
+            (Shape::Option(inner, false), _) => {
+                self.out.out.push(1);
+                self.value(inner(), value)
+            }
+            (Shape::Json, _) => self.json(value),
+            (Shape::Number, Look::Signed(_) | Look::Unsigned(_) | Look::Float(_)) => {
+                self.json(value)
+            }
+            (Shape::Bool, Look::Bool(value)) => {
+                self.out.out.push(value.into());
+                Ok(())
+            }
+            (Shape::Float, Look::Signed(value)) => self.float(value as f64),
+            (Shape::Float, Look::Unsigned(value)) => self.float(value as f64),
+            (Shape::Float, Look::Float(value)) => self.float(value),
+            (Shape::Single, Look::Signed(value)) => self.single(value as f32),
+            (Shape::Single, Look::Unsigned(value)) => self.single(value as f32),
+            (Shape::Single, Look::Float(value)) => self.single(value as f32),
+            (Shape::Str, Look::Str(value)) => self.str(value),
+            (Shape::Bytes, Look::Bytes(bytes)) => {
+                self.out.uvarint(bytes.len() as u64);
+                self.out.out.extend_from_slice(bytes);
+                Ok(())
+            }
+            // What serde_json makes of bytes.
+            (Shape::Bytes, Look::List(items)) => {
+                self.out.uvarint(items.len() as u64);
+                for (index, item) in items.iter().enumerate() {
+                    match item.look() {
+                        Look::Signed(byte @ 0..=255) => self.out.out.push(byte as u8),
+                        _ => {
+                            let step = self.mismatch();
+                            at_index(&mut self.path, index);
+                            return step;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            (Shape::Unsigned(bits, _), Look::Signed(value)) => {
+                if value < 0 || value.checked_shr(*bits).is_some_and(|rest| rest > 0) {
+                    return self.fail(ErrorCode::Range, "the integer does not fit the type");
+                }
+                if value > INT_MAX {
+                    return self.beyond();
+                }
+                self.out.uvarint(value as u64);
+                Ok(())
+            }
+            (Shape::Signed(bits), Look::Signed(value)) => {
+                let spare = 64 - bits;
+                if value << spare >> spare != value {
+                    return self.fail(ErrorCode::Range, "the integer does not fit the type");
+                }
+                self.signed(value)
+            }
+            (Shape::Unsigned(64, _), Look::Unsigned(_)) => self.beyond(),
+            (Shape::Unsigned(..) | Shape::Signed(_), Look::Unsigned(_)) => {
+                self.fail(ErrorCode::Range, "the integer does not fit the type")
+            }
+            (Shape::List(ty), Look::List(items)) => self.items(items, Some(*ty)),
+            (Shape::Fixed(ty, length), Look::List(items)) => {
+                if items.len() != *length {
+                    return self.fail(ErrorCode::Type, "the list has another length");
+                }
+                self.elements(items, Some(*ty))
+            }
+            (Shape::Map(ty), Look::Object(object)) => self.map::<V>(object, Some(*ty)),
+            (Shape::Struct(_, record), look) => self.structure(record, look),
+            (Shape::Members(_, names, other), look) => {
+                let name = match look {
+                    Look::Str(name) => name,
+                    Look::Object(object) => match single::<V>(object) {
+                        Some((name, value)) if matches!(value.look(), Look::Null) => name,
+                        _ => return self.mismatch(),
+                    },
+                    _ => return self.mismatch(),
+                };
+                self.pick(names, *other, name).map(drop)
+            }
+            (Shape::Union(_, union), look) => match union.form {
+                Form::External => self.external(union, look),
+                _ => self.tagged(union, look),
+            },
+            (Shape::OneOf(_, variants), _) => self.one_of(variants, value),
+            _ => self.mismatch(),
+        }
+    }
+
+    fn single(&mut self, value: f32) -> Step {
+        if value.is_infinite() {
+            return self.refuse(ErrorCode::Range, "the number does not fit the type");
+        }
+        self.float(value.into())
+    }
+
+    /// Writes the number of the name among `names` and returns it.
+    fn pick(
+        &mut self,
+        names: &[&str],
+        other: usize,
+        name: &str,
+    ) -> std::result::Result<usize, Failed> {
+        let at = names.iter().position(|it| *it == name).unwrap_or(other);
+        if at >= names.len() {
+            self.fail(ErrorCode::Type, "no variant has this name")?;
+        }
+        self.out.uvarint(at as u64);
+        Ok(at)
+    }
+
+    /// A struct that stands by itself.
+    fn structure<V: Tree>(&mut self, record: &'static Record, look: Look<'_, V>) -> Step {
+        let source = match look {
+            Look::Object(object) => Source::Object(object, ""),
+            Look::List(items) => Source::List(items),
+            _ => return self.mismatch(),
+        };
+        self.enter()?;
+        self.fields(record, source)?;
+        self.leave()
+    }
+
+    /// The fields of a struct.
+    fn fields<V: Tree>(&mut self, record: &'static Record, source: Source<'_, V>) -> Step {
+        if let Source::List(items) = source {
+            if record.rules & UNSURE != 0 {
+                return self.refuse(ErrorCode::Type, "the struct is not read from a list");
+            }
+            if record.rules & LISTED == 0 || items.len() > record.names.len() {
+                return self.mismatch();
+            }
+        }
+        let bitmaps = self.bitmaps(record.table.optional, record.table.nullable);
+        let mut bits = [0; 2];
+        let fields = record.names.iter().zip(record.types);
+        for (index, ((name, ty), &flags)) in fields.zip(record.table.entries).enumerate() {
+            let step = match source {
+                Source::Object(object, _) => match V::find(object, name) {
+                    (_, true) => self.fail(ErrorCode::Duplicate, "the field is there twice"),
+                    (value, _) => self.field(*ty, flags, value, bitmaps, &mut bits),
+                },
+                Source::List(items) => match items.get(index) {
+                    // serde takes the default of a missing element, but not `None`.
+                    None if flags & OPTIONAL != 0 => {
+                        self.refuse(ErrorCode::Required, "the field is missing")
+                    }
+                    value => self.field(*ty, flags, value, bitmaps, &mut bits),
+                },
+            };
+            if step.is_err() {
+                at_field(&mut self.path, name);
+                return step;
+            }
+        }
+        match source {
+            Source::Object(object, tag) if record.rules & CLOSED != 0 => {
+                self.closed::<V>(object, &[&[tag], record.names, record.hidden])
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuses an object with a name that none of `known` holds.
+    fn closed<V: Tree>(&mut self, object: &V::Entries, known: &[&[&str]]) -> Step {
+        for (name, _) in V::entries(object) {
+            if !known.iter().any(|names| names.contains(&name)) {
+                let step = self.fail(ErrorCode::Type, "there is no such field");
+                at_field(&mut self.path, name);
+                return step;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes room for the bitmaps of a struct and returns where they start.
+    fn bitmaps(&mut self, optional: usize, nullable: usize) -> [usize; 2] {
+        let present = self.out.out.len();
+        let null = present + optional.div_ceil(8);
+        self.out.out.resize(null + nullable.div_ceil(8), 0);
+        [present, null]
+    }
+
+    /// One field of a struct. `bits` counts those before it that have a bit in each bitmap.
+    fn field<V: Tree>(
+        &mut self,
+        ty: Get,
+        flags: u16,
+        value: Option<&V>,
+        [present, null]: [usize; 2],
+        bits: &mut [usize; 2],
+    ) -> Step {
+        let [at, null_at] = *bits;
+        bits[0] += usize::from(flags & OPTIONAL != 0);
+        bits[1] += usize::from(flags & NULLABLE != 0);
+        let mut shape = ty();
+        let Some(value) = value else {
+            let why = "the field is missing";
+            let asked = matches!(shape, Shape::Wrapper(_, wrapper) if wrapper.kind == Kind::Asked);
+            return match flags & (OPTIONAL | NEEDED) == OPTIONAL {
+                true if !asked => Ok(()),
+                // serde reads an `Option` that is `required` here as `None`.
+                false if shape.null().is_some() => self.refuse(ErrorCode::Required, why),
+                _ => self.fail(ErrorCode::Required, why),
+            };
+        };
+        if matches!(value.look(), Look::Null) {
+            if flags & NULLABLE != 0 {
+                self.out.flag(flags & OPTIONAL != 0, present, at);
+                self.out.flag(true, null, null_at);
+                return Ok(());
+            }
+            // The schema has no null where a field that is left out reads as `None`.
+            if flags & OPTIONAL != 0 && shape.null() == Some(false) {
+                return Ok(());
+            }
+        }
+        self.out.flag(flags & OPTIONAL != 0, present, at);
+        // The flags say what an `Option` would.
+        loop {
+            match shape {
+                Shape::Wrapper(_, wrapper) if wrapper.kind != Kind::Via => {
+                    shape = (wrapper.inner)();
+                }
+                Shape::Option(inner, _) => return self.value(inner(), value),
+                _ => return self.value(shape, value),
+            }
+        }
+    }
+
+    /// An enum with a tag in its JSON.
+    fn tagged<V: Tree>(&mut self, union: &'static Union, look: Look<'_, V>) -> Step {
+        let adjacent = union.form == Form::Adjacent;
+        self.enter()?;
+        let (tag, source) = match look {
+            Look::Object(object) => match V::find(object, union.tag) {
+                (_, true) => (None, Source::Object(object, "")),
+                (tag, _) => (tag, Source::Object(object, union.tag)),
+            },
+            Look::List([tag, rest @ ..]) if !adjacent || rest.len() == 1 => {
+                (Some(tag), Source::List(rest))
+            }
+            _ => return self.mismatch(),
+        };
+        let step = match tag.map(V::look) {
+            Some(Look::Str(name)) => self.pick(union.names, union.other, name),
+            // Inside some other types, serde takes the number of a variant for its name.
+            Some(Look::Signed(number)) if number < union.names.len() as i64 => self
+                .refuse(ErrorCode::Type, "the tag is no name")
+                .map(|()| 0),
+            Some(Look::Object(_)) => self
+                .refuse(ErrorCode::Type, "the tag is no name")
+                .map(|()| 0),
+            Some(_) => self.mismatch().map(|()| 0),
+            None if matches!(source, Source::Object(_, "")) => self
+                .fail(ErrorCode::Duplicate, "the field is there twice")
+                .map(|()| 0),
+            None => self
+                .fail(ErrorCode::Required, "the field is missing")
+                .map(|()| 0),
+        };
+        let at = match step {
+            Ok(at) => at,
+            Err(failed) => {
+                match source {
+                    Source::Object(..) => at_field(&mut self.path, union.tag),
+                    Source::List(_) => at_index(&mut self.path, 0),
+                }
+                return Err(failed);
+            }
+        };
+        let variant = &union.variants[at];
+        if !adjacent {
+            self.beside(variant, source)?;
+            return self.leave();
+        }
+        let content = match source {
+            Source::Object(object, _) => match V::find(object, union.content) {
+                (_, true) => {
+                    let step = self.fail(ErrorCode::Duplicate, "the field is there twice");
+                    at_field(&mut self.path, union.content);
+                    return step;
+                }
+                (content, _) => content,
+            },
+            Source::List(items) => items.first(),
+        };
+        let step = match (variant, content) {
+            (Variant::Unit, None) => Ok(()),
+            _ => self.held(variant, content),
+        };
+        if step.is_err() {
+            match source {
+                Source::Object(..) => at_field(&mut self.path, union.content),
+                Source::List(_) => at_index(&mut self.path, 1),
+            }
+            return step;
+        }
+        if let (Source::Object(object, tag), true) = (source, union.closed) {
+            self.closed::<V>(object, &[&[tag, union.content]])?;
+        }
+        self.leave()
+    }
+
+    /// A variant whose fields stand in the struct of the enum.
+    fn beside<V: Tree>(&mut self, variant: &'static Variant, source: Source<'_, V>) -> Step {
+        match variant {
+            Variant::Unit => Ok(()),
+            Variant::Record(record) => self.fields(record, source),
+            Variant::One(ty) => {
+                let mut shape = ty();
+                while let Shape::Wrapper(_, wrapper) = shape {
+                    shape = (wrapper.inner)();
+                }
+                match shape {
+                    Shape::Struct(_, record) => self.fields(record, source),
+                    _ => self.mismatch(),
+                }
+            }
+        }
+    }
+
+    /// A variant that is the only field of the struct of the enum.
+    fn held<V: Tree>(&mut self, variant: &'static Variant, content: Option<&V>) -> Step {
+        match (variant, content.map(V::look)) {
+            (Variant::Unit, Some(Look::Null)) => Ok(()),
+            (Variant::Unit, _) => self.mismatch(),
+            (Variant::One(ty), _) => {
+                let flags = match ty().null() {
+                    None => 0,
+                    Some(true) => OPTIONAL,
+                    Some(false) => OPTIONAL | NULLABLE,
+                };
+                let bit = |flag| usize::from(flags & flag != 0);
+                let bitmaps = self.bitmaps(bit(OPTIONAL), bit(NULLABLE));
+                self.field(*ty, flags, content, bitmaps, &mut [0; 2])
+            }
+            (Variant::Record(_), None) => self.fail(ErrorCode::Required, "the field is missing"),
+            (Variant::Record(record), Some(look)) => self.structure(record, look),
+        }
+    }
+
+    /// An enum that serde writes as a name, or as an object of the name and what the variant holds.
+    fn external<V: Tree>(&mut self, union: &'static Union, look: Look<'_, V>) -> Step {
+        let (name, content) = match look {
+            Look::Str(name) => (name, None),
+            Look::Object(object) => match single::<V>(object) {
+                Some((name, content)) => (name, Some(content)),
+                None => return self.fail(ErrorCode::Type, "the object needs one field"),
+            },
+            _ => return self.mismatch(),
+        };
+        let at = self.pick(union.names, union.other, name)?;
+        let variant = &union.variants[at];
+        let Some(content) = content else {
+            return match variant {
+                Variant::Unit => Ok(()),
+                _ => self.fail(ErrorCode::Type, "the variant needs a value"),
+            };
+        };
+        self.enter()?;
+        let step = match (variant, content.look()) {
+            (Variant::Unit, _) => self.held(variant, Some(content)),
+            _ if !union.content.is_empty() => self.held(variant, Some(content)),
+            (_, look) => {
+                let source = match look {
+                    Look::Object(object) => Some(Source::Object(object, "")),
+                    Look::List(items) => Some(Source::List(items)),
+                    _ => None,
+                };
+                match source {
+                    Some(source) => self.enter().and_then(|()| {
+                        self.beside(variant, source)?;
+                        self.leave()
+                    }),
+                    None => self.mismatch(),
+                }
+            }
+        };
+        if step.is_err() {
+            at_field(&mut self.path, name);
+            return step;
+        }
+        self.leave()
+    }
+
+    /// An untagged enum: the first variant that takes the value, as in serde. When none does, the
+    /// failure is the one that lies deepest.
+    fn one_of<V: Tree>(&mut self, variants: &'static [Variant], value: &V) -> Step {
+        let (mark, left) = (self.out.mark(), self.left);
+        let mut deepest: Option<(Failure, String)> = None;
+        for (at, variant) in variants.iter().enumerate() {
+            self.out.uvarint(at as u64);
+            let step = match variant {
+                Variant::Record(record) => self.structure(record, value.look()),
+                Variant::One(ty) => self.value(ty(), value),
+                Variant::Unit => self.mismatch(),
+            };
+            if step.is_ok() || !self.failure.sure {
+                return step;
+            }
+            self.out.undo(mark);
+            self.left = left;
+            let path = std::mem::take(&mut self.path);
+            if !matches!(&deepest, Some((_, other)) if other.len() >= path.len()) {
+                deepest = Some((self.failure, path));
+            }
+        }
+        if let Some((failure, path)) = deepest {
+            (self.failure, self.path) = (failure, path);
+        }
+        Err(Failed)
+    }
+}
+
+/// The only entry of an object.
+fn single<V: Tree>(object: &V::Entries) -> Option<(&str, &V)> {
+    let mut entries = V::entries(object);
+    entries.next().filter(|_| entries.next().is_none())
+}

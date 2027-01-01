@@ -258,6 +258,10 @@ pub struct Attrs {
     pub transparent: bool,
     pub fallback: Option<Fallback>,
     pub predicate: Option<ExprPath>,
+    /// `deny_unknown_fields`, which a message needs no check for.
+    pub closed: bool,
+    /// `other`: the variant that serde reads an unknown name as.
+    pub other: bool,
     pub skip: bool,
     /// `skip_serializing` on a type that is only written, where it means the same as `skip`.
     unwritten: bool,
@@ -428,11 +432,18 @@ impl Attrs {
                 self.into = Some(parsed(meta)?);
                 return Ok(());
             }
-            // A schema is closed, so unknown fields cannot arrive. An `other` variant is written
-            // under its own name and nothing else reaches it. The rest is about serde's code.
-            "deny_unknown_fields" | "other" | "bound" | "crate" | "expecting" => {
-                return skip_value(meta)
+            // A schema is closed, so unknown fields cannot arrive in a message. An `other` variant is
+            // written under its own name and nothing else reaches it there.
+            "deny_unknown_fields" => {
+                self.closed = true;
+                return Ok(());
             }
+            "other" => {
+                self.other = true;
+                return Ok(());
+            }
+            // These are about serde's code.
+            "bound" | "crate" | "expecting" => return skip_value(meta),
             "with" | "serialize_with" => {
                 "calls code that only serde can run; convert the field with \
                  `#[hyperfly(via = \"Type\")]`, or add `#[hyperfly(ignore_serde)]` when the code \

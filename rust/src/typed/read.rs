@@ -28,6 +28,9 @@ pub struct Reader<'a> {
     /// The bytes that lists may still reserve before they have elements to fill them.
     room: usize,
     limits: &'a Limits,
+    /// Whether the body comes from [`from_value`](super::from_value()) and not from a message: it
+    /// keeps negative zero, and tells a whole float from an integer in free JSON.
+    pub(super) exact: bool,
     size: usize,
     failure: Option<(ErrorCode, usize)>,
 }
@@ -60,6 +63,7 @@ impl<'a> Reader<'a> {
             bytes: limits.byte_budget(body.len()),
             room: body.len().saturating_mul(ROOM),
             limits,
+            exact: false,
             size: 0,
             failure: None,
         };
@@ -206,7 +210,7 @@ impl<'a> Reader<'a> {
         };
         self.rest = rest;
         let value = f64::from_le_bytes(*bytes);
-        if !value.is_finite() || (value == 0.0 && value.is_sign_negative()) {
+        if !value.is_finite() || (value == 0.0 && value.is_sign_negative() && !self.exact) {
             self.fail(ErrorCode::Float);
             return 0.0;
         }

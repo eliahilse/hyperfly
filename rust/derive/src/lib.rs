@@ -200,7 +200,7 @@ impl Target {
             fn shape<__Use: #lib::Use>() -> &'static #lib::Shape {
                 const {
                     &#lib::Shape::#kind(
-                        if <__Use as #lib::Use>::NAMES {
+                        if <__Use as #lib::Use>::SCHEMA {
                             ::core::option::Option::Some(const {
                                 &#lib::Name {
                                     text: #text,
@@ -361,7 +361,7 @@ fn convert(target: &Target, via: &Type, infallible: bool) -> TokenStream {
     let inner = target.get(via);
     let shape = target.shape(
         "Wrapper",
-        quote!(const { &#lib::Wrapper { inner: #inner, field: false } }),
+        quote!(const { &#lib::Wrapper { inner: #inner, kind: #lib::Kind::Via } }),
     );
     let (blank, depth) = match &target.attrs.blank {
         Some(Fallback::Path(path)) => (quote!(#path()), quote!(1)),

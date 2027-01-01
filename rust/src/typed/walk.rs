@@ -266,9 +266,8 @@ fn same_ref(left: Ref<'_>, right: Ref<'_>) -> bool {
         (Ref::Str(left), Ref::Str(right)) => left == right,
         (Ref::Bytes(left), Ref::Bytes(right)) => left == right,
         (Ref::Member(left), Ref::Member(right)) => left == right,
-        (Ref::Some(left), Ref::Some(right)) | (Ref::Json(left), Ref::Json(right)) => {
-            same_ref(left.item(0), right.item(0))
-        }
+        (Ref::Some(left), Ref::Some(right)) => same_ref(left.item(0), right.item(0)),
+        (Ref::Json(left), Ref::Json(right)) => same_ref(left.item(0), right.item(0)),
         (Ref::List(left), Ref::List(right)) | (Ref::Fixed(left), Ref::Fixed(right)) => {
             left.count() == right.count()
                 && (0..left.count()).all(|index| same_ref(left.item(index), right.item(index)))
