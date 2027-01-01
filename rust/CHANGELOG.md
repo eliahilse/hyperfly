@@ -1,5 +1,18 @@
 # @hyperfly/rust
 
+## 1.2.0
+
+### Minor Changes
+
+- faea404: `typed::from_value`, `typed::to_value`, their `_with_depth` forms and `ErrorCode::Unknown` are stable: they keep their names and meaning in every 1.x release.
+- 45888e7: Tell a newer sender from a wrong value: `typed::from_value` gives `ErrorCode::Unknown` for a field or a variant name that the type does not have, and lists the names it has.
+- 973f346: Use `hyperfly_core::Value` in the fields of `Typed` and `Encode` types for free JSON, without the `serde_json` feature. Messages and schemas are the same as with `serde_json::Value`.
+- 973f346: Turn a `hyperfly_core::Value` or a `serde_json::Value` into your own types with `typed::from_value`, and back with `typed::to_value`, using the serde attributes they already have. Errors name the place, such as `$.blocks[3].width`, and neither serde nor the schema is needed.
+
+### Patch Changes
+
+- 973f346: Fix null values that arrived as the default in `Typed` fields with `#[serde(default)]` when a type of your own is called `Option`. One called `PhantomData` in a transparent struct is now a build error, no longer left out.
+
 ## 1.2.0-alpha.1
 
 ### Minor Changes
