@@ -66,8 +66,9 @@ fn same(mut a: &[u8], mut b: &[u8]) -> bool {
 
 impl Block {
     fn hash(mut text: &[u8]) -> usize {
+        const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
         let mix = |hash: u64, word: u64| {
-            let hash = (hash ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let hash = (hash ^ word).wrapping_mul(ODD);
             hash ^ hash >> 32
         };
         let mut hash = 0xcbf2_9ce4_8422_2325;
@@ -75,7 +76,8 @@ impl Block {
             hash = mix(hash, word);
             text = rest;
         }
-        mix(hash, tail(text)) as usize
+        // A product carries a difference upwards only, so the slot comes from its upper half.
+        (mix(hash, tail(text)).wrapping_mul(ODD) >> 32) as usize
     }
 
     /// The text of the string `number` of those that end at `ends`.
@@ -431,7 +433,8 @@ pub(crate) fn write(value: Ref<'_>, limits: &Limits, out: &mut Vec<u8>) -> Step 
 
 #[cfg(test)]
 mod tests {
-    use super::{same, Block};
+    use super::{same, Block, Writer};
+    use crate::wire::Limits;
 
     #[test]
     fn texts_are_compared_to_the_last_byte() {
@@ -448,6 +451,81 @@ mod tests {
                     assert!(!same(one, &two), "{at} of {size}");
                     two[at] ^= 0x80;
                 }
+            }
+        }
+    }
+
+    /// How many slots past its own all strings of a message together have to look.
+    fn detours(texts: impl Iterator<Item = Vec<u8>>) -> (usize, usize) {
+        let (limits, mut out) = (Limits::default(), Vec::new());
+        let mut block = Writer::new(&limits, &mut out).block;
+        let count = texts.filter(|text| block.known(text).is_none()).count();
+        let mask = block.slots.len() - 1;
+        let detours = block
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, number)| **number != 0);
+        let detours = detours.map(|(at, number)| {
+            let text = block.string(&block.ends, *number as usize - 1);
+            at.wrapping_sub(Block::hash(text)) & mask
+        });
+        (count, detours.sum())
+    }
+
+    #[test]
+    fn strings_that_are_alike_do_not_share_a_slot() {
+        let check = |name: &str, texts: &mut dyn Iterator<Item = Vec<u8>>| {
+            let (count, detours) = detours(texts);
+            assert!(detours <= count * 2, "{name}: {detours} detours of {count}");
+        };
+        type Make = fn(u32) -> String;
+        let alike: &[(&str, Make)] = &[
+            ("short names", |i| format!("w{i}")),
+            ("padded", |i| format!("{i:08}")),
+            ("colours", |i| format!("#{:06x}", i * 167)),
+            ("colours with alpha", |i| format!("{:06x}ff", i * 167)),
+            ("blocks", |i| format!("block-{i}")),
+            ("equal beginnings", |i| {
+                format!("word/document.xml#paragraph-{i}")
+            }),
+            ("equal endings", |i| {
+                format!("{i}-paragraph-of-the-document")
+            }),
+            ("GUIDs", |i| {
+                let x = u128::from(i + 1).wrapping_mul(0x2545_f491_4f6c_dd1d_8a5c_d789_635d_2dff);
+                format!(
+                    "{{{:08X}-{:04X}-4{:03X}-8{:03X}-{:012X}}}",
+                    x as u32,
+                    x >> 32 & 0xffff,
+                    x >> 48 & 0xfff,
+                    x >> 60 & 0xfff,
+                    x >> 80
+                )
+            }),
+            ("GUIDs in order", |i| {
+                format!("{{{i:08X}-0000-4000-8000-000000000000}}")
+            }),
+        ];
+        for (name, make) in alike {
+            check(name, &mut (0..50_000).map(|i| make(i).into_bytes()));
+        }
+        // Texts that differ in one byte, or in one bit of two bytes, wherever those are.
+        for size in 1..=26 {
+            for at in 0..size {
+                let one = |byte| {
+                    let mut text = vec![b'a'; size];
+                    text[at] = byte;
+                    text
+                };
+                check("one byte", &mut (0..=255).map(one));
+                let two = |bytes: u16| {
+                    let mut text = vec![b'a'; size];
+                    text[at] = bytes as u8;
+                    text[(at + 7) % size] ^= (bytes >> 8) as u8;
+                    text
+                };
+                check("two bytes", &mut (0..1 << 12).map(two));
             }
         }
     }
