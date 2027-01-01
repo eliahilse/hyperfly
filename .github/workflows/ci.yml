@@ -151,6 +151,43 @@ jobs:
       # usize has 32 bits there
       - run: cargo check --manifest-path rust/Cargo.toml --lib --no-default-features --features derive --target wasm32-unknown-unknown
 
+  # the text of a message is checked with the vectors of each processor: here on 64-bit ARM and in
+  # WebAssembly, and on x86-64 by the job above
+  rust-vectors:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: wasm32-wasip1
+            # those need threads with a stack of their own
+            skip: --skip stack --skip without_recursion --skip how_deep --skip as_deep
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      CARGO_TARGET_WASM32_WASIP1_RUNNER: node ${{ github.workspace }}/.github/scripts/run-wasi.mjs
+      CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS: -C target-feature=+simd128
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - run: cargo test --manifest-path rust/Cargo.toml --all-features --lib --tests -- ${{ matrix.skip }}
+
+      # every row of up to three bytes, and of four where four can be right, against the standard library
+      - run: cargo test --manifest-path rust/Cargo.toml --release --lib -- --ignored
+
   # the library builds on the rust-version Cargo.toml declares; the dev-dependencies need a newer toolchain
   rust-msrv:
     runs-on: ubuntu-latest
