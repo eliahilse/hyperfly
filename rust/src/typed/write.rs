@@ -28,18 +28,54 @@ struct Block {
     slots: Vec<u32>,
 }
 
-impl Block {
-    fn hash(text: &[u8]) -> usize {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for chunk in text.chunks(8) {
-            let mut word = [0; 8];
-            for (to, from) in word.iter_mut().zip(chunk) {
-                *to = *from;
-            }
-            hash = (hash ^ u64::from_le_bytes(word)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            hash ^= hash >> 32;
+/// The eight bytes at the front of a text, as a number, and the text behind them.
+#[inline(always)]
+fn word(text: &[u8]) -> Option<(u64, &[u8])> {
+    let (word, rest) = text.split_first_chunk()?;
+    Some((u64::from_le_bytes(*word), rest))
+}
+
+/// The bytes of a text of less than eight, as a number that no other text of its length has.
+#[inline(always)]
+fn tail(text: &[u8]) -> u64 {
+    match (text.first_chunk(), text.last_chunk()) {
+        (Some(first), Some(last)) => {
+            u64::from(u32::from_le_bytes(*first)) << 32 | u64::from(u32::from_le_bytes(*last))
         }
-        hash as usize
+        _ => text
+            .iter()
+            .fold(0, |word, byte| word << 8 | u64::from(*byte)),
+    }
+}
+
+/// Whether two texts are equal. Most strings are a few words long, for which comparing those costs
+/// less than a call: the `memcmp` of WebAssembly goes byte by byte.
+#[inline(always)]
+fn same(mut a: &[u8], mut b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    while let (Some((left, a_rest)), Some((right, b_rest))) = (word(a), word(b)) {
+        if left != right {
+            return false;
+        }
+        (a, b) = (a_rest, b_rest);
+    }
+    tail(a) == tail(b)
+}
+
+impl Block {
+    fn hash(mut text: &[u8]) -> usize {
+        let mix = |hash: u64, word: u64| {
+            let hash = (hash ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            hash ^ hash >> 32
+        };
+        let mut hash = 0xcbf2_9ce4_8422_2325;
+        while let Some((word, rest)) = word(text) {
+            hash = mix(hash, word);
+            text = rest;
+        }
+        mix(hash, tail(text)) as usize
     }
 
     /// The text of the string `number` of those that end at `ends`.
@@ -57,7 +93,7 @@ impl Block {
         loop {
             match self.slots.get(at) {
                 Some(&number)
-                    if number != 0 && self.string(&self.ends, number as usize - 1) != text =>
+                    if number != 0 && !same(self.string(&self.ends, number as usize - 1), text) =>
                 {
                     at = (at + 1) & mask;
                 }
@@ -70,7 +106,7 @@ impl Block {
     fn known(&mut self, text: &[u8]) -> Option<usize> {
         let count = self.count;
         if count < FEW {
-            let known = (0..count).find(|&number| self.string(&self.few, number) == text);
+            let known = (0..count).find(|&number| same(self.string(&self.few, number), text));
             if known.is_some() {
                 return known;
             }
@@ -372,4 +408,28 @@ pub(crate) fn write(value: Ref<'_>, limits: &Limits, out: &mut Vec<u8>) -> Step 
         return Err(ErrorCode::Limit);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{same, Block};
+
+    #[test]
+    fn texts_are_compared_to_the_last_byte() {
+        let text: Vec<u8> = (0..40).collect();
+        for size in 0..=32 {
+            for start in 0..8 {
+                let one = &text[start..start + size];
+                let mut two = one.to_vec();
+                assert!(same(one, &two));
+                assert_eq!(Block::hash(one), Block::hash(&two));
+                assert!(!same(one, &text[start..=start + size]));
+                for at in 0..size {
+                    two[at] ^= 0x80;
+                    assert!(!same(one, &two), "{at} of {size}");
+                    two[at] ^= 0x80;
+                }
+            }
+        }
+    }
 }
