@@ -94,6 +94,11 @@ impl<'a> Reader<'a> {
         self.failure
     }
 
+    /// The first failure and the byte it was found at, whatever is left over.
+    pub(crate) fn failure(self) -> Option<(ErrorCode, usize)> {
+        self.failure
+    }
+
     /// Records a failure, unless there is one, and ends the input.
     #[cold]
     #[inline(never)]

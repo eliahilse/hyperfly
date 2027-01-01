@@ -130,10 +130,8 @@ pub enum Kind {
 pub const NONE: usize = usize::MAX;
 /// Of a [`Record`]: an object with a field of any other name is refused.
 pub const CLOSED: u8 = 1;
-/// Of a [`Record`]: serde also reads it from a list.
+/// Of a [`Record`]: serde also reads it from a list, where its place allows that.
 pub const LISTED: u8 = 2;
-/// Of a [`Record`]: serde may read it from a list, which has places for fields that do not travel.
-pub const UNSURE: u8 = 4;
 
 /// The travelling fields of a struct, in wire order.
 pub struct Record {
@@ -143,10 +141,13 @@ pub struct Record {
     pub types: &'static [Get],
     /// Their flags.
     pub table: &'static Table,
-    /// The names of fields that serde knows and that do not travel.
-    pub hidden: &'static [&'static str],
-    /// How serde reads it: [`CLOSED`], [`LISTED`] and [`UNSURE`].
+    /// The fields that serde knows and that do not travel: their names, and how many travelling ones
+    /// stand before each.
+    pub hidden: &'static [(&'static str, u16)],
+    /// How serde reads it: [`CLOSED`] and [`LISTED`].
     pub rules: u8,
+    /// How many elements serde needs in a list. Every later field has a default.
+    pub least: u16,
 }
 
 /// An enum with a tag.

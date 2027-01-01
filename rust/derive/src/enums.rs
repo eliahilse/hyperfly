@@ -603,7 +603,7 @@ fn held(target: &Target, form: &Form, variant: &Variant) -> TokenStream {
             quote!(#lib::Variant::One(#get))
         }
         Content::Record(record) => {
-            let rules = record.rules(target.attrs.closed, *form == Form::Tagged);
+            let rules = record.rules(target.attrs.closed, *form != Form::Untagged);
             let data = record.data(rules);
             quote!(#lib::Variant::Record(#data))
         }

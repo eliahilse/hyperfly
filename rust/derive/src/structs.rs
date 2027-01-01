@@ -37,6 +37,7 @@ pub fn expand(target: &Target, data: DataStruct) -> Result<TokenStream> {
 fn named(target: &Target, record: &Record) -> TokenStream {
     let lib = &target.lib;
     let (hidden, rules) = (record.hidden(), record.rules(target.attrs.closed, true));
+    let least = record.least();
     let shape = target.shape(
         "Struct",
         quote! {
@@ -47,6 +48,7 @@ fn named(target: &Target, record: &Record) -> TokenStream {
                     table: <Self as #lib::Fields>::TABLE,
                     hidden: &[#(#hidden),*],
                     rules: #rules,
+                    least: #least,
                 }
             }
         },

@@ -926,6 +926,7 @@ impl<T: Encode> Encode for Range<T> {
                         table: Self::TABLE,
                         hidden: &[],
                         rules: CLOSED | LISTED,
+                        least: 2,
                     }
                 },
             )

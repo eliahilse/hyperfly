@@ -280,7 +280,7 @@ fn every_type_of_the_library() {
         "ratio": 16777217, "single": 16777217, "text": "", "boxed": "", "cow": "c", "option": null,
         "nested": [], "fixed": [0, 0, 0], "pair": [0, 0], "set": [], "byName": {}, "byNumber": {}
     });
-    explore::<Everything>(&[full, sparse], &[ErrorCode::Required]);
+    explore::<Everything>(&[full, sparse], &[]);
 }
 
 /// A struct of one unnamed `Option`, which serde asks for.
@@ -331,7 +331,7 @@ fn a_field_may_be_missing_or_null_where_serde_says_so() {
         "maybe": 1, "clear": 2, "boxed": 3, "nine": 4, "lost": [5], "fine": 6,
         "defaults": {"a": 1, "b": "b", "c": 3, "e": 1.5}, "range": {"start": 1, "end": null}
     });
-    explore::<Missing>(std::slice::from_ref(&sample), &[ErrorCode::Required]);
+    explore::<Missing>(std::slice::from_ref(&sample), &[]);
     let without = |name: &str| {
         let mut sample = sample.clone();
         sample.as_object_mut().unwrap().remove(name);
@@ -429,15 +429,15 @@ fn enums_with_a_tag() {
             {"kind": "point", "x": 1.5}, ["point", 1, 2], {"kind": "pageBreak", "more": 1},
             {"kind": "table", "rowCount": 1, "cells": [{"kind": "pageBreak"}, {"kind": "new"}]}
         ])],
-        // The cells are inside another tagged enum, where serde takes a number for a tag.
-        &[ErrorCode::Required, ErrorCode::Type],
+        // The cells are inside another enum with a tag, where serde takes a number for a tag.
+        &[ErrorCode::Type],
     );
     explore::<Vec<StrictBlock>>(
         &[json!([
             {"kind": "Point", "x": 1.5}, {"kind": "Strict", "a": 1}, {"kind": "Empty"},
             {"kind": "Own", "a": 1, "b": 2}
         ])],
-        &[ErrorCode::Required],
+        &[],
     );
 }
 
@@ -474,11 +474,11 @@ fn enums_with_a_tag_and_content() {
         {"t": "Two", "c": [1, 2]}, {"t": "Fields", "c": {"a": 1}}, ["Point", [1, 2]],
         {"t": "Point", "c": {"x": 1}}, {"t": "List", "c": [{"t": "Unit"}]}
     ]);
-    explore::<Vec<Held>>(&[held], &[ErrorCode::Required, ErrorCode::Type]);
+    explore::<Vec<Held>>(&[held], &[]);
     let strict = json!([
         {"z": "Unit"}, {"z": "Fields", "c": {"a": 1}}, {"z": "Point", "c": {"x": 1}}, {"z": "new"}
     ]);
-    explore::<Vec<StrictHeld>>(&[strict], &[ErrorCode::Required, ErrorCode::Type]);
+    explore::<Vec<StrictHeld>>(&[strict], &[]);
 }
 
 /// An enum whose JSON is the default form of serde.
@@ -519,9 +519,9 @@ fn enums_in_the_default_form_of_serde() {
         {"text": "t"}, "empty", {"empty": null}, {"option": 1}, {"option": null},
         {"pair": [1, 2]}, {"fields": {"a": 1, "b": 2}}, {"point": [1, 2]}, {"point": {"x": 2}}
     ]);
-    explore::<Vec<Label>>(&[labels], &[ErrorCode::Required]);
+    explore::<Vec<Label>>(&[labels], &[]);
     let beside = json!([{"Point": {"x": 1}}, "Empty", {"Fields": {"a": 1}}]);
-    explore::<Vec<Beside>>(&[beside], &[ErrorCode::Required]);
+    explore::<Vec<Beside>>(&[beside], &[]);
     explore::<Vec<Plainly>>(&[json!(["one", {"one": null}, "1", "two"])], &[]);
 }
 
@@ -557,11 +557,190 @@ enum AfterTag {
 fn untagged_enums_take_the_variant_serde_takes() {
     let shapes = json!([{"x": 1, "y": 2}, [1, 2], "one", 3, {"one": null}]);
     explore::<Vec<Shape>>(&[shapes], &[]);
-    let known = [ErrorCode::Required, ErrorCode::Type];
     let ambiguous = json!([{"x": 1}, [1, 2], [1, 2, 3], ["a"], [[1, 2], [true]], 4, "t", false]);
-    explore::<Vec<Ambiguous>>(&[ambiguous], &known);
+    explore::<Vec<Ambiguous>>(&[ambiguous], &[]);
     let after = json!([{"kind": "Empty"}, ["Empty"], [1.5], ["one"], "one", {"one": null}]);
-    explore::<Vec<AfterTag>>(&[after], &known);
+    explore::<Vec<AfterTag>>(&[after], &[]);
+}
+
+/// One thing or a list of them, in both orders.
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(untagged)]
+enum OneOrMany<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(untagged)]
+enum ManyOrOne<T> {
+    Many(Vec<T>),
+    One(T),
+}
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(tag = "type")]
+enum Item {
+    Text { text: String },
+    Image(Point),
+    Rule,
+}
+
+/// No field is needed, so an empty list is this struct as well.
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
+#[serde(default)]
+struct Loose {
+    a: u8,
+    b: Option<u8>,
+}
+
+/// The first field is an `Option` that has no default, which an empty list cannot leave out.
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+struct Optional {
+    name: Option<String>,
+    #[serde(default)]
+    next: Option<u8>,
+}
+
+#[test]
+fn one_or_many() {
+    let items = json!([{"type": "Text", "text": "a"}, {"type": "Image", "x": 1}, {"type": "Rule"}]);
+    for value in [&items, &items[0], &json!([items[1]]), &json!([])] {
+        assert_eq!(compare::<OneOrMany<Item>>(value), Outcome::Same, "{value}");
+        assert_eq!(compare::<ManyOrOne<Item>>(value), Outcome::Same, "{value}");
+    }
+    let sample = json!([items, items[0], [], ["Text", "a"], ["Rule"]]);
+    explore::<Vec<OneOrMany<Item>>>(std::slice::from_ref(&sample), &[]);
+    explore::<Vec<ManyOrOne<Item>>>(&[json!([items, items[0], []])], &[]);
+    let held = json!([{"t": "One", "c": 1}, {"t": "Unit"}]);
+    explore::<Vec<OneOrMany<Held>>>(&[json!([held, held[0], ["One", 2], []])], &[]);
+    let labels = json!([{"text": "t"}, "empty", {"fields": [1, 2]}]);
+    explore::<Vec<OneOrMany<Label>>>(&[json!([labels, "empty", {"pair": [1, 2]}])], &[]);
+    let points = json!([{"x": 1}, {"x": 2, "y": 3}]);
+    explore::<Vec<OneOrMany<Point>>>(&[json!([points, points[0], [1], [1, 2]])], &[]);
+    explore::<Vec<OneOrMany<Loose>>>(&[json!([[{"a": 1}], {"b": 2}, [], [3]])], &[]);
+    explore::<Vec<OneOrMany<Optional>>>(&[json!([[{"name": "a"}], {"next": 2}, [], ["b"]])], &[]);
+}
+
+/// What serde takes for the number or the name of a variant, kind by kind.
+#[test]
+fn a_tag_in_a_list_is_a_name_or_a_number() {
+    let tags = [
+        json!(null),
+        json!(true),
+        json!(0),
+        json!(1),
+        json!(2),
+        json!(3),
+        json!(u64::MAX),
+        json!(-1),
+        json!(1.0),
+        json!("Rule"),
+        json!("nobody"),
+        json!([]),
+        json!({}),
+        json!({"Rule": null}),
+        json!({"Unit": null}),
+        json!({"Unit": 1}),
+        json!({"One": null}),
+    ];
+    for tag in tags {
+        for rest in [vec![], vec![json!(1)], vec![json!(null)], vec![json!("a")]] {
+            let list = Value::Array([vec![tag.clone()], rest.clone()].concat());
+            compare_all(&list);
+            compare_all(&json!([list]));
+        }
+        compare_all(&json!({"type": tag, "text": "a", "x": 1}));
+        compare_all(&json!({"t": tag, "c": 1}));
+        compare_all(&json!({"c": null, "t": tag}));
+        compare_all(&json!({"z": tag}));
+        compare_all(&json!({"kind": tag, "x": 1}));
+    }
+}
+
+fn compare_all(value: &Value) {
+    fn same<T: Both>(value: &Value) {
+        let outcome = compare::<T>(value);
+        // An integer that is too large for a message is the only thing that serde alone reads.
+        let fine = !matches!(outcome, Outcome::Ours(code) if code != ErrorCode::Range);
+        assert!(fine, "{value}: {outcome:?}");
+    }
+    same::<OneOrMany<Item>>(value);
+    same::<OneOrMany<Held>>(value);
+    same::<OneOrMany<StrictHeld>>(value);
+    same::<OneOrMany<Block>>(value);
+    same::<AfterTag>(value);
+    same::<Item>(value);
+    same::<Held>(value);
+    same::<StrictHeld>(value);
+    same::<Block>(value);
+}
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+struct Empty {}
+
+#[test]
+fn structs_without_fields() {
+    for value in [
+        json!([]),
+        json!([{}]),
+        json!([{}, {"a": 1}, []]),
+        json!([1]),
+        json!([[1]]),
+    ] {
+        assert_ne!(
+            compare::<Vec<Empty>>(&value),
+            Outcome::Ours(ErrorCode::Limit)
+        );
+    }
+    let many = Value::Array(vec![json!({}); 1000]);
+    assert_eq!(compare::<Vec<Empty>>(&many), Outcome::Same);
+    assert_eq!(
+        compare::<Vec<Vec<Empty>>>(&json!([many, [], [{}]])),
+        Outcome::Same
+    );
+    explore::<Vec<OneOrMany<Empty>>>(&[json!([[{}, {}], {}, []])], &[]);
+    explore::<BTreeMap<String, [Empty; 2]>>(&[json!({"a": [{}, []], "b": [{}, {}]})], &[]);
+}
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+struct Keys {
+    small: BTreeMap<u8, u8>,
+    signed: BTreeMap<i64, u8>,
+    wide: BTreeMap<u64, Option<u8>>,
+}
+
+#[test]
+fn integer_keys_are_spelled_as_serde_spells_them() {
+    for key in [
+        "1",
+        "01",
+        "+1",
+        " 1",
+        "1 ",
+        "1.0",
+        "1e0",
+        "-0",
+        "0",
+        "00",
+        "256",
+        "-1",
+        "",
+        "0x1",
+        "true",
+        "\u{661}",
+        "9007199254740993",
+        "18446744073709551615",
+        "18446744073709551616",
+        "-9223372036854775808",
+    ] {
+        for field in ["small", "signed", "wide"] {
+            let mut value = json!({"small": {}, "signed": {}, "wide": {}});
+            value[field] = json!({ key: 1 });
+            let outcome = compare::<Keys>(&value);
+            assert!(!matches!(outcome, Outcome::Ours(_)), "{key:?} in {field}");
+        }
+    }
 }
 
 #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
@@ -820,7 +999,7 @@ fn an_error_names_the_place() {
     );
     assert_eq!(
         message(json!([])),
-        "required: $.blocks: the field is missing"
+        "required: $: the list has too few elements"
     );
     assert_eq!(
         message(json!(3)),
@@ -985,6 +1164,50 @@ fn a_field_that_does_not_travel_is_not_looked_at() {
     assert_eq!(with(json!("no number")), Partly { a: 1, b: 7 });
     assert_eq!(to_value::<Value>(&with(json!(2))).unwrap(), json!({"a": 1}));
     assert!(from_value::<Partly>(&json!({"a": 1, "c": 2})).is_err());
+}
+
+/// Fields that do not travel have their places in a list.
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+struct Gaps {
+    #[hyperfly(skip)]
+    first: u8,
+    a: u8,
+    #[hyperfly(skip)]
+    between: Option<u8>,
+    #[serde(default)]
+    b: Option<u8>,
+    #[serde(skip)]
+    unknown: u8,
+    c: String,
+    #[serde(default)]
+    #[hyperfly(skip)]
+    last: u8,
+}
+
+#[test]
+fn a_list_has_places_for_fields_that_do_not_travel() {
+    let read = |value: Value| from_value::<Gaps>(&value).map_err(|error| error.to_string());
+    let list = json!([0, 1, 0, 2, "c"]);
+    let gaps = read(list.clone()).unwrap();
+    assert_eq!((gaps.a, gaps.b, gaps.c.as_str()), (1, Some(2), "c"));
+    // serde reads `between` as well, which is blank here.
+    let serde: Gaps = serde_json::from_value(list.clone()).unwrap();
+    assert_eq!(serde.between, Some(0));
+    let between = None;
+    assert_eq!(gaps, Gaps { between, ..serde });
+    assert_eq!(
+        read(json!([0, 1])).unwrap_err(),
+        "required: $: the list has too few elements"
+    );
+    assert!(read(json!([0, 1, 0, 2, "c", 0, 0])).is_err());
+    // In an untagged enum the list is no such struct for certain, or nobody knows.
+    let many = json!([{"first": 0, "a": 1, "between": 0, "c": "c"}]);
+    assert!(matches!(from_value(&many), Ok(OneOrMany::<Gaps>::Many(_))));
+    let error = from_value::<OneOrMany<Gaps>>(&list).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "type: $: the struct is not read from a list"
+    );
 }
 
 /// serde does not support `deny_unknown_fields` with a flattened struct that flattens another one: it

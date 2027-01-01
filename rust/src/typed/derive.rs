@@ -5,7 +5,7 @@ pub use super::read::{FieldWalk, DONE};
 pub use super::schema::Said;
 pub use super::shape::{
     asked, converted, converted_option, identity, types, ForSchema, ForValue, Form, Get, Kind,
-    Name, Record, Shape, Union, Use, Variant, Wrapper, CLOSED, LISTED, NONE, UNSURE,
+    Name, Record, Shape, Union, Use, Variant, Wrapper, CLOSED, LISTED, NONE,
 };
 pub use super::table::{
     count, entries, holds, names, Part, Table, INDEX, NEEDED, NULLABLE, ON_NULL, OPTIONAL,
