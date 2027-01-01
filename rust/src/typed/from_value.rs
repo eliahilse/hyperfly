@@ -33,7 +33,7 @@ pub fn from_value<T: Typed>(value: &impl Untyped) -> Result<T> {
 
 /// [`from_value`] for lists and objects that nest up to `depth` levels.
 pub fn from_value_with_depth<T: Typed>(value: &impl Untyped, depth: u32) -> Result<T> {
-    let shape = T::shape::<ForValue>();
+    let shape = T::hyperfly_shape::<ForValue>();
     let body = write(value, shape, depth, None)?;
     let mut reader = Reader::new(&body, &UNBOUNDED);
     reader.exact = true;

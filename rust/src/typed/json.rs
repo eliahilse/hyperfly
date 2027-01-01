@@ -41,7 +41,7 @@ impl Encode for Number {
     const CLASS: Class = Class::Number;
     type Identity = Self;
 
-    fn shape<U: Use>() -> &'static Shape {
+    fn hyperfly_shape<U: Use>() -> &'static Shape {
         &Shape::Number
     }
     fn view(&self) -> Ref<'_> {
@@ -101,7 +101,7 @@ impl Encode for Value {
     const OWN_NULL: bool = true;
     type Identity = Self;
 
-    fn shape<U: Use>() -> &'static Shape {
+    fn hyperfly_shape<U: Use>() -> &'static Shape {
         &Shape::Json
     }
     fn view(&self) -> Ref<'_> {
@@ -180,8 +180,8 @@ impl Encode for Map<String, Value> {
     const CLASS: Class = Class::Object;
     type Identity = Self;
 
-    fn shape<U: Use>() -> &'static Shape {
-        const { &Shape::Map(Value::shape::<U>) }
+    fn hyperfly_shape<U: Use>() -> &'static Shape {
+        const { &Shape::Map(Value::hyperfly_shape::<U>) }
     }
     fn view(&self) -> Ref<'_> {
         Ref::Map(self)

@@ -43,7 +43,7 @@ fn named(target: &Target, record: &Record) -> TokenStream {
             const {
                 &#lib::Record {
                     names: <Self as #lib::Fields>::NAMES,
-                    types: <Self as #lib::Fields>::TYPES[<__Use as #lib::Use>::AT],
+                    types: <Self as #lib::Fields>::TYPES[<__HyperflyUse as #lib::Use>::AT],
                     table: <Self as #lib::Fields>::TABLE,
                     hidden: &[#(#hidden),*],
                     rules: #rules,
@@ -103,11 +103,11 @@ fn named(target: &Target, record: &Record) -> TokenStream {
             const TABLE: &'static #lib::Table = #table;
             const TYPES: [&'static [#lib::Get]; 2] = [
                 {
-                    type __Use = #lib::ForSchema;
+                    type __HyperflyUse = #lib::ForSchema;
                     #types
                 },
                 {
-                    type __Use = #lib::ForValue;
+                    type __HyperflyUse = #lib::ForValue;
                     #types
                 },
             ];

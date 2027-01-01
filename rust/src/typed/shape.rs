@@ -193,7 +193,7 @@ pub enum Variant {
 pub const fn asked<T: Encode, U: Use>() -> Get {
     match T::HYPERFLY_ASKED && !U::SCHEMA {
         true => always::<T, U>,
-        false => T::shape::<U>,
+        false => T::hyperfly_shape::<U>,
     }
 }
 
@@ -204,7 +204,7 @@ pub fn always<T: Encode, U: Use>() -> &'static Shape {
             None,
             const {
                 &Wrapper {
-                    inner: T::shape::<U>,
+                    inner: T::hyperfly_shape::<U>,
                     kind: Kind::Asked,
                 }
             },

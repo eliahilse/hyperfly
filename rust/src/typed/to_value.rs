@@ -35,7 +35,7 @@ pub fn to_value_with_depth<V: Untyped>(value: &impl Encode, depth: u32) -> Resul
 }
 
 fn shape_of<T: Encode>(_: &T) -> &'static Shape {
-    T::shape::<ForValue>()
+    T::hyperfly_shape::<ForValue>()
 }
 
 struct Maker {

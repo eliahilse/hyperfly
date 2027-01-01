@@ -477,7 +477,7 @@ impl Shapes {
 /// The schema of `T`, and why it is not a valid one if types in it cannot agree on a name.
 pub(super) fn schema<T: Encode>() -> (Node, Result<()>) {
     let mut shapes = Shapes::default();
-    let root = shapes.node(T::shape::<ForSchema>());
+    let root = shapes.node(T::hyperfly_shape::<ForSchema>());
     let result = match shapes.merge {
         Some(merge) => merge(&mut shapes, &root),
         None => Ok(()),

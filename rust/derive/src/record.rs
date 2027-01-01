@@ -431,13 +431,13 @@ impl<'t> Record<'t> {
             }
             Role::Flat => {
                 let ty = &member.ty;
-                Some(quote!(<#ty as #lib::Fields>::TYPES[<__Use as #lib::Use>::AT]))
+                Some(quote!(<#ty as #lib::Fields>::TYPES[<__HyperflyUse as #lib::Use>::AT]))
             }
             Role::Hidden if !member.attrs.flatten => Some(quote!(&[])),
             Role::Hidden | Role::Ignored => None,
         });
         let (parts, count) = (self.parts(), self.count());
-        quote!(const { &#lib::types::<Self, __Use, #count>(#parts, &[#(#given),*]) })
+        quote!(const { &#lib::types::<Self, __HyperflyUse, #count>(#parts, &[#(#given),*]) })
     }
 
     /// The function that gives the data of a field's type.
@@ -445,7 +445,7 @@ impl<'t> Record<'t> {
         let (lib, wire) = (&self.target.lib, self.wire(member));
         match member.attrs.fallback.is_some() || self.defaults || is_shallow(&member.ty) {
             true => self.target.get(&wire),
-            false => quote!(#lib::asked::<#wire, __Use>()),
+            false => quote!(#lib::asked::<#wire, __HyperflyUse>()),
         }
     }
 

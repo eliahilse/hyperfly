@@ -596,7 +596,7 @@ fn held(target: &Target, form: &Form, variant: &Variant) -> TokenStream {
     match &variant.content {
         Content::Unit => quote!(#lib::Variant::Unit),
         Content::Newtype(ty) => {
-            quote!(#lib::Variant::One(#lib::asked::<#ty, __Use>()))
+            quote!(#lib::Variant::One(#lib::asked::<#ty, __HyperflyUse>()))
         }
         Content::Tuple(types) => {
             let get = target.get(&quote!((#(#types),*)));
