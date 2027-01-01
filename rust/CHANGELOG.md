@@ -1,5 +1,11 @@
 # @hyperfly/rust
 
+## 1.2.0-alpha.1
+
+### Minor Changes
+
+- 45888e7: Tell a newer sender from a wrong value: `typed::from_value` gives `ErrorCode::Unknown` for a field or a variant name that the type does not have, and lists the names it has.
+
 ## 1.2.0-alpha.0
 
 ### Minor Changes

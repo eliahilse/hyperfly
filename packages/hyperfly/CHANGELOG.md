@@ -1,5 +1,11 @@
 # hyperfly
 
+## 1.1.1-alpha.0
+
+### Patch Changes
+
+- 8fe5d58: Encoders of the `pooled` plan, `pooledWriter` included, no longer hold on to up to twice the size of the largest message they have written. Buffers above 4 MB are released after each message.
+
 ## 1.1.0
 
 ### Minor Changes
