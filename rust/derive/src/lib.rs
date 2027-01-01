@@ -181,21 +181,47 @@ impl Target {
         }
     }
 
-    /// An expression for the schema of the type. `build` makes it, and `method` of the shapes takes
-    /// care of its name.
-    fn node(&self, method: &str, build: TokenStream) -> TokenStream {
-        let method = Ident::new(method, proc_macro2::Span::call_site());
-        match &self.attrs.name {
-            Some(name) => quote! {{
-                let node = shapes.#method::<Self>(#name, #build);
-                shapes.say::<Self>();
-                node
-            }},
-            None => {
-                let name = self.ident.unraw().to_string();
-                quote!(shapes.#method::<Self>(#name, #build))
+    /// What the type is, as data: `kind` of the library's `Shape` with the name of the type and
+    /// `data`.
+    fn shape(&self, kind: &str, data: TokenStream) -> TokenStream {
+        let lib = &self.lib;
+        let kind = Ident::new(kind, proc_macro2::Span::call_site());
+        let (text, said) = match &self.attrs.name {
+            Some(name) => (
+                name.value(),
+                quote!(::core::option::Option::Some(const { &#lib::Said::of::<Self>() })),
+            ),
+            None => (
+                self.ident.unraw().to_string(),
+                quote!(::core::option::Option::None),
+            ),
+        };
+        quote! {
+            fn shape<__Use: #lib::Use>() -> &'static #lib::Shape {
+                const {
+                    &#lib::Shape::#kind(
+                        if <__Use as #lib::Use>::NAMES {
+                            ::core::option::Option::Some(const {
+                                &#lib::Name {
+                                    text: #text,
+                                    id: #lib::identity::<Self>,
+                                    said: #said,
+                                }
+                            })
+                        } else {
+                            ::core::option::Option::None
+                        },
+                        #data,
+                    )
+                }
             }
         }
+    }
+
+    /// The function that gives the data of `ty`, for the use that `__Use` names.
+    fn get(&self, ty: &impl ToTokens) -> TokenStream {
+        let lib = &self.lib;
+        quote!(<#ty as #lib::Encode>::shape::<__Use>)
     }
 
     /// The implementation of a trait for reading, if the type is read.
@@ -332,7 +358,11 @@ fn generate(target: &Target, data: Data) -> Result<TokenStream> {
 /// A type that travels as another one.
 fn convert(target: &Target, via: &Type, infallible: bool) -> TokenStream {
     let lib = &target.lib;
-    let node = target.node("wrapper", quote!(<#via as #lib::Encode>::node));
+    let inner = target.get(via);
+    let shape = target.shape(
+        "Wrapper",
+        quote!(const { &#lib::Wrapper { inner: #inner, field: false } }),
+    );
     let (blank, depth) = match &target.attrs.blank {
         Some(Fallback::Path(path)) => (quote!(#path()), quote!(1)),
         None if infallible => (
@@ -352,9 +382,7 @@ fn convert(target: &Target, via: &Type, infallible: bool) -> TokenStream {
             const OWN_NULL: bool = <#via as #lib::Encode>::OWN_NULL;
             type Identity = #identity;
 
-            fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
-                #node
-            }
+            #shape
             fn view(&self) -> #lib::Ref<'_> {
                 const { #lib::assert_via::<#via>() };
                 #lib::Ref::Via(self, 0)

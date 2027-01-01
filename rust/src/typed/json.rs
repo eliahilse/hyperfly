@@ -1,7 +1,6 @@
 //! [`Encode`] and [`Typed`] for the values of `serde_json` (feature `serde_json`).
 
-use super::{Class, Encode, Entries, Items, Reader, Ref, Shapes, Typed};
-use crate::ir::Node;
+use super::{Class, Encode, Entries, Items, Reader, Ref, Shape, Typed, Use};
 use crate::wire::{ErrorCode, INT_MAX, INT_MIN};
 use serde_json::{map::Entry, Map, Number, Value};
 
@@ -34,8 +33,8 @@ impl Encode for Number {
     const CLASS: Class = Class::Number;
     type Identity = Self;
 
-    fn node(_: &mut Shapes) -> Node {
-        Node::Float64
+    fn shape<U: Use>() -> &'static Shape {
+        &Shape::Float
     }
     fn view(&self) -> Ref<'_> {
         match view(self) {
@@ -79,8 +78,8 @@ impl Encode for Value {
     const OWN_NULL: bool = true;
     type Identity = Self;
 
-    fn node(_: &mut Shapes) -> Node {
-        Node::Json
+    fn shape<U: Use>() -> &'static Shape {
+        &Shape::Json
     }
     fn view(&self) -> Ref<'_> {
         Ref::Json(self)
@@ -158,8 +157,8 @@ impl Encode for Map<String, Value> {
     const CLASS: Class = Class::Object;
     type Identity = Self;
 
-    fn node(_: &mut Shapes) -> Node {
-        Node::Map(Box::new(Node::Json))
+    fn shape<U: Use>() -> &'static Shape {
+        const { &Shape::Map(Value::shape::<U>) }
     }
     fn view(&self) -> Ref<'_> {
         Ref::Map(self)

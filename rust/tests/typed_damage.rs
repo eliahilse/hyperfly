@@ -230,8 +230,9 @@ impl Encode for Counted {
     const CLASS: hyperfly_core::typed::derive::Class = hyperfly_core::typed::derive::Class::Boolean;
     type Identity = Self;
 
-    fn node(_: &mut hyperfly_core::typed::derive::Shapes) -> hyperfly_core::Node {
-        hyperfly_core::Node::Bool
+    fn shape<U: hyperfly_core::typed::derive::Use>() -> &'static hyperfly_core::typed::derive::Shape
+    {
+        &hyperfly_core::typed::derive::Shape::Bool
     }
     fn view(&self) -> hyperfly_core::typed::derive::Ref<'_> {
         hyperfly_core::typed::derive::Ref::Bool(true)

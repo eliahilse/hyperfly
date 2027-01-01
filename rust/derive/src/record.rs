@@ -416,29 +416,45 @@ impl<'t> Record<'t> {
         self.flats().map(|member| &member.ty)
     }
 
-    /// The schema of the fields, as a `Vec<Field>`. Uses `shapes`.
-    pub fn schema(&self) -> TokenStream {
-        let (lib, parts) = (&self.target.lib, self.parts());
-        let placed = self.members.iter().filter(|member| match member.role {
-            Role::Travels | Role::Flat => true,
-            Role::Hidden => !member.attrs.flatten,
-            Role::Ignored => false,
-        });
-        let steps = placed.enumerate().filter_map(|(at, member)| {
-            let (wire, ty) = (self.wire(member), &member.ty);
-            match member.role {
-                Role::Travels => Some(quote!(shapes.field::<#wire>(&mut fields, parts, #at);)),
-                Role::Flat => Some(quote!(shapes.flat::<#ty>(&mut fields, parts);)),
-                _ => None,
+    /// The types of the travelling fields, for a constant.
+    pub fn types(&self) -> TokenStream {
+        let lib = &self.target.lib;
+        if self.flats().next().is_none() {
+            let types = self
+                .travelling()
+                .map(|member| self.target.get(&self.wire(member)));
+            return quote!(&[#(#types),*]);
+        }
+        // One list for each part, in the order of `Self::parts`.
+        let given = self.members.iter().filter_map(|member| match member.role {
+            Role::Travels => {
+                let get = self.target.get(&self.wire(member));
+                Some(quote!(const { &[#get as #lib::Get] }))
             }
+            Role::Flat => {
+                let ty = &member.ty;
+                Some(quote!(<#ty as #lib::Fields>::TYPES[<__Use as #lib::Use>::AT]))
+            }
+            Role::Hidden if !member.attrs.flatten => Some(quote!(&[])),
+            Role::Hidden | Role::Ignored => None,
         });
-        quote! {{
-            let parts: &[#lib::Part] = #parts;
-            #[allow(unused_mut)]
-            let mut fields = ::std::vec::Vec::new();
-            #(#steps)*
-            fields
-        }}
+        let (parts, count) = (self.parts(), self.count());
+        quote!(const { &#lib::types::<#count>(#parts, &[#(#given),*]) })
+    }
+
+    /// The fields as data, for a constant.
+    pub fn data(&self) -> TokenStream {
+        let lib = &self.target.lib;
+        let (parts, count, table, types) = (self.parts(), self.count(), self.table(), self.types());
+        quote! {
+            const {
+                &#lib::Record {
+                    names: const { &#lib::names::<#count>(#parts) },
+                    types: #types,
+                    table: #table,
+                }
+            }
+        }
     }
 
     /// Statements that read the field `index` of `reader`.
