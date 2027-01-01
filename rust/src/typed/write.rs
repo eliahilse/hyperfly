@@ -308,7 +308,17 @@ impl<'l> Writer<'l> {
                 state
             }
             field => {
-                self.child(field)?;
+                if self.depth >= self.limits.max_depth {
+                    return Err(ErrorCode::Depth);
+                }
+                // Most fields hold one of these, and need no call to be written.
+                match field {
+                    Ref::Unsigned(value) if value <= INT_MAX as u64 => self.uvarint(value),
+                    Ref::Signed(value) => self.signed(value)?,
+                    Ref::Float(value) => self.float(value)?,
+                    Ref::Str(text) => self.str(text)?,
+                    field => self.child(field)?,
+                }
                 Ok(State::Value)
             }
         }
