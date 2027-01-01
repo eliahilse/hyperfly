@@ -264,7 +264,7 @@ jobs:
             -f state=pending -f context=ci -f description=Running -f target_url="$RUN_URL"
 
   dispatch-report:
-    needs: [dispatch-pending, check, pack, release-checks, python, python-floor, rust, rust-msrv, interop]
+    needs: [dispatch-pending, check, pack, release-checks, python, python-floor, rust, rust-vectors, rust-msrv, interop]
     if: always() && github.event_name == 'workflow_dispatch'
     permissions:
       actions: read
