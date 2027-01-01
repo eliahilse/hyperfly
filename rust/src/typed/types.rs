@@ -90,6 +90,10 @@ impl Encode for f64 {
     fn view(&self) -> Ref<'_> {
         Ref::Float(*self)
     }
+    #[inline]
+    fn write_list(list: &[Self], out: &mut Vec<u8>) -> bool {
+        write_floats(list, |value| *value, out)
+    }
 }
 
 impl Typed for f64 {
@@ -99,6 +103,16 @@ impl Typed for f64 {
     #[inline]
     fn read(&mut self, reader: &mut Reader<'_>) {
         *self = reader.float();
+    }
+    #[inline]
+    fn read_array(array: &mut [Self], reader: &mut Reader<'_>) -> bool {
+        reader.float_array(array, |value| value)
+    }
+    #[inline]
+    fn read_list(list: &mut Vec<Self>, count: usize, reader: &mut Reader<'_>) {
+        if !reader.float_list(list, count, |value| value) {
+            read_each(list, count, reader);
+        }
     }
 }
 
@@ -111,6 +125,10 @@ impl Encode for f32 {
     }
     fn view(&self) -> Ref<'_> {
         Ref::Float(f64::from(*self))
+    }
+    #[inline]
+    fn write_list(list: &[Self], out: &mut Vec<u8>) -> bool {
+        write_floats(list, |value| f64::from(*value), out)
     }
 }
 
@@ -125,6 +143,34 @@ impl Typed for f32 {
             reader.fail(ErrorCode::Range);
         }
     }
+    #[inline]
+    fn read_array(array: &mut [Self], reader: &mut Reader<'_>) -> bool {
+        reader.float_array(array, |value| value as f32)
+    }
+    #[inline]
+    fn read_list(list: &mut Vec<Self>, count: usize, reader: &mut Reader<'_>) {
+        if !reader.float_list(list, count, |value| value as f32) {
+            read_each(list, count, reader);
+        }
+    }
+}
+
+/// Appends the numbers of a list, unless one of them is not finite. There is nothing in the loop
+/// that depends on a number, so that the compiler can take several at a time.
+#[inline]
+fn write_floats<T>(list: &[T], wide: impl Fn(&T) -> f64, out: &mut Vec<u8>) -> bool {
+    let start = out.len();
+    let mut finite = true;
+    out.extend(list.iter().flat_map(|value| {
+        let value = wide(value);
+        finite &= value.is_finite();
+        // Adding zero turns negative zero into zero and leaves every other number alone.
+        (value + 0.0).to_le_bytes()
+    }));
+    if !finite {
+        out.truncate(start);
+    }
+    finite
 }
 
 /// Text, wherever it is held.
@@ -396,6 +442,9 @@ macro_rules! lists {
             fn item(&self, index: usize) -> Ref<'_> {
                 self.get(index).map_or(Ref::Null, T::view)
             }
+            fn write_list(&self, out: &mut Vec<u8>) -> bool {
+                T::write_list(self, out)
+            }
         }
     )* };
 }
@@ -407,6 +456,17 @@ lists! {
     [] Rc<[T]>;
     ['a] Cow<'a, [T]>: Clone;
     ['a] &'a [T];
+}
+
+/// Reads the elements of a list one after the other.
+#[inline]
+pub(super) fn read_each<T: Typed>(list: &mut Vec<T>, count: usize, reader: &mut Reader<'_>) {
+    for _ in 0..count {
+        if !reader.child() {
+            break;
+        }
+        T::push(list, reader);
+    }
 }
 
 impl<T: Typed> Typed for Vec<T> {
@@ -421,19 +481,7 @@ impl<T: Typed> Typed for Vec<T> {
         if self.try_reserve_exact(room).is_err() {
             reader.fail(ErrorCode::Limit);
         }
-        for _ in 0..count {
-            if !reader.child() {
-                break;
-            }
-            if T::NEEDS_BLANK {
-                self.push(T::blank());
-                if let Some(value) = self.last_mut() {
-                    value.read(reader);
-                }
-            } else {
-                self.push(T::take(reader));
-            }
-        }
+        T::read_list(self, count, reader);
         reader.leave();
     }
 }
@@ -632,6 +680,9 @@ impl<T: Typed, const N: usize> Typed for [T; N] {
     }
     fn read(&mut self, reader: &mut Reader<'_>) {
         let count = reader.fixed(N as u64);
+        if count == N && T::read_array(self, reader) {
+            return reader.leave();
+        }
         for value in self.iter_mut().take(count) {
             if !reader.child() {
                 break;
@@ -648,6 +699,9 @@ impl<T: Encode, const N: usize> Items for [T; N] {
     }
     fn item(&self, index: usize) -> Ref<'_> {
         self.get(index).map_or(Ref::Null, T::view)
+    }
+    fn write_list(&self, out: &mut Vec<u8>) -> bool {
+        T::write_list(self, out)
     }
 }
 

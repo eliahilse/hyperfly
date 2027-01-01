@@ -67,6 +67,7 @@ mod json;
 mod read;
 mod schema;
 mod shape;
+mod strings;
 mod table;
 mod to_value;
 mod types;
@@ -189,6 +190,13 @@ pub trait Encode: Sized {
         self.view()
     }
 
+    /// Appends all values of a list at once, or nothing: then they are written one by one.
+    #[doc(hidden)]
+    #[inline]
+    fn write_list(_: &[Self], _: &mut Vec<u8>) -> bool {
+        false
+    }
+
     /// How the `None` of an option of this type is written.
     #[doc(hidden)]
     #[inline]
@@ -233,6 +241,35 @@ pub trait Typed: Encode + 'static {
         let mut value = Self::blank();
         value.read(reader);
         value
+    }
+
+    /// Reads a value onto the end of a list: a large one where it stays, which saves moving it.
+    #[doc(hidden)]
+    #[inline]
+    fn push(list: &mut Vec<Self>, reader: &mut Reader<'_>) {
+        if Self::NEEDS_BLANK {
+            list.push(Self::blank());
+            if let Some(value) = list.last_mut() {
+                value.read(reader);
+            }
+        } else {
+            list.push(Self::take(reader));
+        }
+    }
+
+    /// Reads the elements of a list.
+    #[doc(hidden)]
+    #[inline]
+    fn read_list(list: &mut Vec<Self>, count: usize, reader: &mut Reader<'_>) {
+        types::read_each(list, count, reader);
+    }
+
+    /// Reads all values of an array at once. If it cannot, it has read nothing, and they are read
+    /// one by one.
+    #[doc(hidden)]
+    #[inline]
+    fn read_array(_: &mut [Self], _: &mut Reader<'_>) -> bool {
+        false
     }
 
     /// Reads the value of a struct field that is there and not null.

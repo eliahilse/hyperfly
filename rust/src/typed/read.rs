@@ -5,6 +5,8 @@
 //! generated code therefore holds no error handling at all.
 
 use super::table::{Table, INDEX, NEEDED, NULLABLE, ON_NULL, OPTIONAL};
+use crate::simd::utf8;
+use crate::text::utf16_end;
 use crate::wire::{ErrorCode, Limits, INT_MAX, INT_MIN};
 
 /// How many bytes of memory lists reserve ahead for each byte of a message. Values are larger in
@@ -38,16 +40,44 @@ pub struct Reader<'a> {
 /// The walk over the fields of one struct, made by [`Reader::fields`].
 pub struct FieldWalk<'a> {
     entries: std::slice::Iter<'static, u16>,
-    present: &'a [u8],
+    /// The next presence flags, lowest first, and a one behind the last of them.
+    present: u64,
+    /// The bytes of the bitmap after those.
+    more: &'a [u8],
     null: &'a [u8],
-    optional: usize,
     nullable: usize,
+}
+
+/// How many bytes of a bitmap [`FieldWalk::present`] holds, beside the one that ends them.
+const HELD: usize = 7;
+/// No flags.
+const END: u64 = 1 << (HELD * 8);
+
+impl FieldWalk<'_> {
+    /// Takes the next flags off the bitmap.
+    #[cold]
+    #[inline(never)]
+    fn refill(&mut self) {
+        let (flags, more) = self.more.split_at(self.more.len().min(HELD));
+        let flags = flags.iter().rev();
+        self.present = flags.fold(1, |word, byte| word << 8 | u64::from(*byte));
+        self.more = more;
+    }
 }
 
 fn bit(bitmap: &[u8], at: usize) -> bool {
     bitmap
         .get(at >> 3)
         .is_some_and(|byte| byte >> (at & 7) & 1 != 0)
+}
+
+/// The number in these eight bytes, and whether no message may hold it or its type has no place
+/// for it.
+#[inline]
+fn float<T: Into<f64> + Copy>(bytes: &[u8], narrow: impl Fn(f64) -> T) -> (T, bool) {
+    let bits = u64::from_le_bytes(bytes.try_into().unwrap_or_default());
+    let value = narrow(f64::from_bits(bits));
+    (value, !value.into().is_finite() | (bits == 1 << 63))
 }
 
 impl<'a> Reader<'a> {
@@ -73,13 +103,13 @@ impl<'a> Reader<'a> {
         });
         match parts {
             None => reader.fail(ErrorCode::Truncated),
-            Some((value, block)) => match std::str::from_utf8(block) {
-                Err(_) => reader.fail(ErrorCode::Utf8),
-                Ok(text) => {
+            Some((value, block)) => match utf8(block) {
+                None => reader.fail(ErrorCode::Utf8),
+                Some((text, ascii)) => {
                     reader.rest = value;
                     reader.size = value.len();
                     reader.text = text;
-                    reader.ascii = text.is_ascii();
+                    reader.ascii = ascii;
                 }
             },
         }
@@ -222,6 +252,65 @@ impl<'a> Reader<'a> {
         value
     }
 
+    /// The bytes of `count` numbers in a list that is not too deep, if they are there, and what
+    /// follows them.
+    #[inline]
+    fn floats(&self, count: usize) -> Option<(&'a [u8], &'a [u8])> {
+        let parts = self.rest.split_at_checked(count.saturating_mul(8));
+        parts.filter(|_| self.depth <= self.limits.max_depth)
+    }
+
+    /// Reads `count` numbers onto the end of a list and says whether all of them are there and
+    /// allowed. If not, it reads nothing: one by one the first bad one is found.
+    #[inline]
+    pub(super) fn float_list<T: Into<f64> + Copy>(
+        &mut self,
+        list: &mut Vec<T>,
+        count: usize,
+        narrow: impl Fn(f64) -> T,
+    ) -> bool {
+        let Some((bytes, rest)) = self.floats(count) else {
+            return false;
+        };
+        let (start, mut wrong) = (list.len(), false);
+        // Nothing in the loop depends on a number, so that the compiler can take several at a time.
+        list.extend(bytes.chunks_exact(8).map(|bytes| {
+            let (value, bad) = float(bytes, &narrow);
+            wrong |= bad;
+            value
+        }));
+        if wrong {
+            list.truncate(start);
+        } else {
+            self.rest = rest;
+        }
+        !wrong
+    }
+
+    /// The same for an array.
+    #[inline]
+    pub(super) fn float_array<T: Into<f64> + Copy>(
+        &mut self,
+        array: &mut [T],
+        narrow: impl Fn(f64) -> T,
+    ) -> bool {
+        let Some((bytes, rest)) = self.floats(array.len()) else {
+            return false;
+        };
+        let mut wrong = false;
+        for (bytes, place) in bytes.chunks_exact(8).zip(&mut *array) {
+            let (value, bad) = float(bytes, &narrow);
+            wrong |= bad;
+            *place = value;
+        }
+        if wrong {
+            array.fill(narrow(0.0));
+        } else {
+            self.rest = rest;
+        }
+        !wrong
+    }
+
     /// The text of a string, charged.
     #[inline(never)]
     pub fn str(&mut self) -> &'a str {
@@ -244,23 +333,11 @@ impl<'a> Reader<'a> {
 
     /// Cuts the next `units` UTF-16 code units off the block.
     fn introduce(&mut self, units: u64) -> Option<&'a str> {
-        let mut left = usize::try_from(units).ok()?;
+        let units = usize::try_from(units).ok()?;
         let end = if self.ascii {
-            left
+            units
         } else {
-            let bytes = self.text.as_bytes();
-            let mut end = 0;
-            while left > 0 {
-                let (size, wide) = match *bytes.get(end)? {
-                    0..=0x7f => (1, 1),
-                    0x80..=0xdf => (2, 1),
-                    0xe0..=0xef => (3, 1),
-                    _ => (4, 2),
-                };
-                end += size;
-                left = left.checked_sub(wide)?;
-            }
-            end
+            utf16_end(self.text, units)?
         };
         let (text, rest) = self.text.split_at_checked(end)?;
         self.text = rest;
@@ -368,14 +445,34 @@ impl<'a> Reader<'a> {
     /// Opens a struct: reads its bitmaps.
     #[inline(never)]
     pub fn fields(&mut self, table: &'static Table) -> FieldWalk<'a> {
-        let present = self.bitmap(table.optional);
-        let null = self.bitmap(table.nullable);
+        let size = table.optional.div_ceil(8);
+        let (mut present, mut more) = (END, &[][..]);
+        match (self.rest.first_chunk(), self.rest.get(size..)) {
+            // Nearly every bitmap fits in a word, and nearly every message goes on that far.
+            (Some(word), Some(rest)) if size <= HELD => {
+                let flags = u64::from_le_bytes(*word) & ((1 << (size * 8)) - 1);
+                self.rest = rest;
+                if flags >> table.optional != 0 {
+                    self.fail(ErrorCode::Bitmap);
+                }
+                present |= flags;
+            }
+            _ => {
+                more = self.bitmap(table.optional);
+                present = 1;
+            }
+        }
+        // Most structs have no field that can be null, and calls add up here.
+        let null = match table.nullable {
+            0 => &[],
+            count => self.bitmap(count),
+        };
         self.depth += 1;
         FieldWalk {
             entries: table.entries.iter(),
             present,
+            more,
             null,
-            optional: 0,
             nullable: 0,
         }
     }
@@ -385,11 +482,14 @@ impl<'a> Reader<'a> {
     #[inline(never)]
     pub fn next(&mut self, walk: &mut FieldWalk<'a>) -> usize {
         if !self.failed() {
-            for &entry in walk.entries.by_ref() {
+            while let Some(&entry) = walk.entries.next() {
                 let mut absent = false;
                 if entry & OPTIONAL != 0 {
-                    absent = !bit(walk.present, walk.optional);
-                    walk.optional += 1;
+                    if walk.present == 1 {
+                        walk.refill();
+                    }
+                    absent = walk.present & 1 == 0;
+                    walk.present >>= 1;
                     // Most fields of a large struct are absent and ask for nothing else.
                     if absent && entry & (NULLABLE | NEEDED) == 0 {
                         continue;

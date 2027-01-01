@@ -68,6 +68,11 @@ pub trait Items {
     fn count(&self) -> usize;
     /// The element at `index`, which is below [`Self::count`].
     fn item(&self, index: usize) -> Ref<'_>;
+    /// Appends all elements at once, or nothing: then they are written one by one.
+    #[doc(hidden)]
+    fn write_list(&self, _: &mut Vec<u8>) -> bool {
+        false
+    }
 }
 
 /// The entries of a map.

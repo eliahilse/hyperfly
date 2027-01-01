@@ -1629,10 +1629,18 @@ fn strings_are_found_after_a_variant_that_did_not_fit() {
         Both { name: String, number: u8 },
         Many(Vec<String>),
     }
+    /// Gives up a variant that holds one that gave up a variant.
+    #[derive(Typed, Debug, PartialEq)]
+    #[serde(untagged)]
+    enum Ids {
+        Two { first: Id, second: Id, last: u8 },
+        All(Vec<Id>),
+    }
     #[derive(Typed, Debug, PartialEq)]
     struct List {
         before: Vec<String>,
         id: Id,
+        ids: Ids,
         after: Vec<String>,
     }
     for count in 0..70 {
@@ -1642,13 +1650,23 @@ fn strings_are_found_after_a_variant_that_did_not_fit() {
                 .map(|at| format!("{kind} {}", at % count))
                 .collect()
         };
+        let many = |names: [&str; 2]| Id::Many(names.map(str::to_owned).into());
         let list = List {
             before: strings("before"),
-            id: Id::Many(vec!["new".into(), "before 0".into()]),
+            id: many(["new", "before 0"]),
+            ids: Ids::All(vec![
+                many(["new", "newer"]),
+                many(["after 0", "newest"]),
+                many(["newer", "x"]),
+            ]),
             after: strings("after"),
         };
-        let value =
-            json!({ "before": list.before, "id": ["new", "before 0"], "after": list.after });
+        let value = json!({
+            "before": list.before,
+            "id": ["new", "before 0"],
+            "ids": [["new", "newer"], ["after 0", "newest"], ["newer", "x"]],
+            "after": list.after,
+        });
         assert_eq!(from_value::<List>(&value).unwrap(), list, "{count}");
     }
 }

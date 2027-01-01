@@ -1,5 +1,6 @@
 //! The writing half of the interpreter: one function that writes any [`Ref`].
 
+use super::strings::Strings;
 use super::table::{INDEX, NULLABLE, OPTIONAL};
 use super::view::{Ref, Struct};
 use crate::wire::{ErrorCode, Limits, INT_MAX, INT_MIN};
@@ -13,109 +14,9 @@ enum State {
     Value,
 }
 
-/// How many strings are compared one by one before a table pays for itself.
-const FEW: usize = 8;
-
-/// The strings of a body: their text, one after the other, and where each one ends in it. A
-/// message with few strings needs one allocation here, for the text.
-struct Block {
-    text: Vec<u8>,
-    count: usize,
-    /// The ends of the first strings; all ends are in `ends` once there are more.
-    few: [usize; FEW],
-    ends: Vec<usize>,
-    /// An open-addressed table of string numbers plus one, a power of two in size.
-    slots: Vec<u32>,
-}
-
-impl Block {
-    fn hash(text: &[u8]) -> usize {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for chunk in text.chunks(8) {
-            let mut word = [0; 8];
-            for (to, from) in word.iter_mut().zip(chunk) {
-                *to = *from;
-            }
-            hash = (hash ^ u64::from_le_bytes(word)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            hash ^= hash >> 32;
-        }
-        hash as usize
-    }
-
-    /// The text of the string `number` of those that end at `ends`.
-    fn string(&self, ends: &[usize], number: usize) -> &[u8] {
-        let start = number.checked_sub(1).and_then(|before| ends.get(before));
-        ends.get(number)
-            .and_then(|end| self.text.get(*start.unwrap_or(&0)..*end))
-            .unwrap_or_default()
-    }
-
-    /// The slot that holds `text`, or the free one where it belongs.
-    fn slot(&self, text: &[u8]) -> usize {
-        let mask = self.slots.len() - 1;
-        let mut at = Block::hash(text) & mask;
-        loop {
-            match self.slots.get(at) {
-                Some(&number)
-                    if number != 0 && self.string(&self.ends, number as usize - 1) != text =>
-                {
-                    at = (at + 1) & mask;
-                }
-                _ => return at,
-            }
-        }
-    }
-
-    /// The number of `text` among the strings, or `None` after adding it to them.
-    fn known(&mut self, text: &[u8]) -> Option<usize> {
-        let count = self.count;
-        if count < FEW {
-            let known = (0..count).find(|&number| self.string(&self.few, number) == text);
-            if known.is_some() {
-                return known;
-            }
-            self.few[count] = self.text.len() + text.len();
-        } else {
-            if count == FEW {
-                self.ends = self.few.to_vec();
-            }
-            if count * 2 >= self.slots.len() {
-                // The count is any number after an undo, and a mask takes a power of two.
-                self.slots = vec![0; (count * 4).next_power_of_two()];
-                for number in 0..count {
-                    let at = self.slot(self.string(&self.ends, number));
-                    self.slots[at] = number as u32 + 1;
-                }
-            }
-            let at = self.slot(text);
-            if self.slots[at] != 0 {
-                return Some(self.slots[at] as usize - 1);
-            }
-            self.slots[at] = count as u32 + 1;
-            self.ends.push(self.text.len() + text.len());
-        }
-        self.count += 1;
-        self.text.extend_from_slice(text);
-        None
-    }
-
-    /// The reference to `text`, which joins the block when it is new.
-    fn reference(&mut self, text: &str) -> u64 {
-        if let Some(number) = self.known(text.as_bytes()) {
-            return number as u64 * 2 + 1;
-        }
-        // One unit per scalar value, two above U+FFFF, counted at the bytes that begin one.
-        let units = text
-            .bytes()
-            .map(|byte| u64::from(byte & 0xc0 != 0x80) + u64::from(byte >= 0xf0))
-            .sum::<u64>();
-        units * 2
-    }
-}
-
 pub(super) struct Writer<'l> {
     pub(super) out: &'l mut Vec<u8>,
-    block: Block,
+    strings: Strings,
     depth: u32,
     items: u64,
     bytes: u64,
@@ -127,13 +28,7 @@ impl<'l> Writer<'l> {
     pub(super) fn new(limits: &'l Limits, out: &'l mut Vec<u8>) -> Writer<'l> {
         Writer {
             out,
-            block: Block {
-                text: Vec::new(),
-                count: 0,
-                few: [0; FEW],
-                ends: Vec::new(),
-                slots: Vec::new(),
-            },
+            strings: Strings::new(),
             depth: 0,
             items: limits.max_total_items,
             bytes: 0,
@@ -143,25 +38,22 @@ impl<'l> Writer<'l> {
 
     /// Ends the body with the block.
     pub(super) fn finish(&mut self) -> Step {
-        let size = u32::try_from(self.block.text.len()).map_err(|_| ErrorCode::Limit)?;
-        self.out.extend_from_slice(&self.block.text);
+        let size = u32::try_from(self.strings.text.len()).map_err(|_| ErrorCode::Limit)?;
+        self.out.extend_from_slice(&self.strings.text);
         self.out.extend_from_slice(&size.to_le_bytes());
         Ok(())
     }
 
     /// Where the body stands now, for [`Self::undo`].
     pub(super) fn mark(&self) -> [usize; 3] {
-        [self.out.len(), self.block.count, self.block.text.len()]
+        let [count, text] = self.strings.mark();
+        [self.out.len(), count, text]
     }
 
     /// Takes back what was written since [`Self::mark`].
     pub(super) fn undo(&mut self, [out, count, text]: [usize; 3]) {
         self.out.truncate(out);
-        self.block.count = count;
-        self.block.text.truncate(text);
-        self.block.ends.truncate(count);
-        // The next string that looks for its slot fills the table again.
-        self.block.slots.clear();
+        self.strings.undo([count, text]);
     }
 
     pub(super) fn uvarint(&mut self, mut value: u64) {
@@ -200,7 +92,7 @@ impl<'l> Writer<'l> {
 
     pub(super) fn str(&mut self, text: &str) -> Step {
         self.charge(text.len())?;
-        let reference = self.block.reference(text);
+        let reference = self.strings.reference(text);
         self.uvarint(reference);
         Ok(())
     }
@@ -227,11 +119,20 @@ impl<'l> Writer<'l> {
         Ok(())
     }
 
+    /// Appends zeros up to this size. They are few, and filling in a length only known here is a
+    /// call out of WebAssembly, which takes longer than writing eight bytes that are cut off again.
+    fn zeros(&mut self, size: usize) {
+        while self.out.len() < size {
+            self.out.extend_from_slice(&[0; 8]);
+        }
+        self.out.truncate(size);
+    }
+
     fn fields(&mut self, value: &dyn Struct) -> Step {
         let table = value.table();
         let present = self.out.len();
         let null = present + table.optional.div_ceil(8);
-        self.out.resize(null + table.nullable.div_ceil(8), 0);
+        self.zeros(null + table.nullable.div_ceil(8));
         let (mut optional, mut nullable) = (0, 0);
         for &entry in table.entries {
             let field = value.at(usize::from(entry & INDEX));
@@ -264,7 +165,17 @@ impl<'l> Writer<'l> {
                 state
             }
             field => {
-                self.child(field)?;
+                if self.depth >= self.limits.max_depth {
+                    return Err(ErrorCode::Depth);
+                }
+                // Most fields hold one of these, and need no call to be written.
+                match field {
+                    Ref::Unsigned(value) if value <= INT_MAX as u64 => self.uvarint(value),
+                    Ref::Signed(value) => self.signed(value)?,
+                    Ref::Float(value) => self.float(value)?,
+                    Ref::Str(text) => self.str(text)?,
+                    field => self.child(field)?,
+                }
                 Ok(State::Value)
             }
         }
@@ -303,6 +214,10 @@ impl<'l> Writer<'l> {
                 self.count(count)?;
                 if let Ref::List(_) = value {
                     self.uvarint(count as u64);
+                }
+                // Numbers go out as one block where nothing stands against it.
+                if self.depth < self.limits.max_depth && items.write_list(self.out) {
+                    return Ok(());
                 }
                 for index in 0..count {
                     self.child(items.item(index))?;

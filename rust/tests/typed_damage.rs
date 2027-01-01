@@ -203,6 +203,87 @@ fn heavier_damage_agrees_under_tight_limits_too() {
     }
 }
 
+/// A struct with more optional fields than one word has flags for, some of them nullable and one
+/// required behind them all.
+macro_rules! many {
+    ($($name:ident)*) => {
+        #[derive(Typed, Debug, Clone, Default)]
+        struct Many {
+            first: u8,
+            $(
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                $name: Option<u8>,
+            )*
+            #[serde(default)]
+            null: Option<u8>,
+            #[serde(default)]
+            text: Option<String>,
+            last: u8,
+        }
+
+        impl Many {
+            /// One with these fields, counted in the order of the struct.
+            fn with(present: impl Fn(usize) -> bool) -> Many {
+                let mut many = Many::default();
+                let mut at = 0;
+                $(
+                    many.$name = present(at).then_some(at as u8);
+                    at += 1;
+                )*
+                many.text = present(at).then(|| "é".to_owned());
+                many
+            }
+        }
+    };
+}
+
+many! {
+    a0 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 c0 c1 c2 c3 c4 c5 c6 c7 d0 d1 d2 d3 d4 d5 d6 d7
+    e0 e1 e2 e3 e4 e5 e6 e7 f0 f1 f2 f3 f4 f5 f6 f7 g0 g1 g2 g3 g4 g5 g6 g7 h0 h1 h2 h3 h4 h5 h6 h7
+    i0 i1 i2 i3 i4 i5 i6 i7 j0 j1 j2 j3 j4 j5 j6 j7 k0 k1 k2 k3 k4 k5 k6 k7 l0 l1 l2 l3 l4 l5 l6 l7
+    m0 m1 m2 m3 m4 m5 m6 m7 n0 n1 n2 n3 n4 n5 n6 n7
+}
+
+/// Structs inside the variants, which are read where they stay in a list.
+#[derive(Typed, Debug, Clone)]
+#[serde(tag = "kind")]
+#[allow(clippy::large_enum_variant)]
+enum Item {
+    Many(Many),
+    Boxed(Box<Run>),
+    Shared(std::sync::Arc<Run>),
+    Empty,
+}
+
+#[test]
+fn variants_in_a_list_agree_whatever_is_damaged() {
+    let codecs = codecs::<Vec<Item>>(Limits::default());
+    let Block::Paragraph { runs, .. } = document().swap_remove(0) else {
+        unreachable!()
+    };
+    let mut items = vec![
+        Item::Boxed(Box::new(runs[0].clone())),
+        Item::Empty,
+        Item::Shared(runs[1].clone().into()),
+    ];
+    for step in [1, 2, 7, 55, 56, 57, 111, 112, 200] {
+        items.push(Item::Many(Many::with(|at| at % step == step - 1)));
+        items.push(Item::Many(Many::with(|at| at >= step)));
+    }
+    let body = codecs.0.encode_body(&items).unwrap();
+    assert!(agree(&codecs, &body));
+    let back = codecs.0.decode_body(&body).unwrap();
+    assert_eq!(format!("{back:?}"), format!("{items:?}"));
+    for at in 0..body.len() {
+        agree(&codecs, &[&body[..at], &body[body.len() - 4..]].concat());
+        for bit in 0..8 {
+            let mut damaged = body.clone();
+            damaged[at] ^= 1 << bit;
+            agree(&codecs, &damaged);
+        }
+    }
+}
+
 #[test]
 fn random_bytes_agree() {
     let codecs = codecs::<Block>(Limits::default());
