@@ -38,10 +38,29 @@ pub struct Reader<'a> {
 /// The walk over the fields of one struct, made by [`Reader::fields`].
 pub struct FieldWalk<'a> {
     entries: std::slice::Iter<'static, u16>,
-    present: &'a [u8],
+    /// The next presence flags, lowest first, and a one behind the last of them.
+    present: u64,
+    /// The bytes of the bitmap after those.
+    more: &'a [u8],
     null: &'a [u8],
-    optional: usize,
     nullable: usize,
+}
+
+/// How many bytes of a bitmap [`FieldWalk::present`] holds, beside the one that ends them.
+const HELD: usize = 7;
+/// No flags.
+const END: u64 = 1 << (HELD * 8);
+
+impl FieldWalk<'_> {
+    /// Takes the next flags off the bitmap.
+    #[cold]
+    #[inline(never)]
+    fn refill(&mut self) {
+        let (flags, more) = self.more.split_at(self.more.len().min(HELD));
+        let flags = flags.iter().rev();
+        self.present = flags.fold(1, |word, byte| word << 8 | u64::from(*byte));
+        self.more = more;
+    }
 }
 
 fn bit(bitmap: &[u8], at: usize) -> bool {
@@ -368,14 +387,34 @@ impl<'a> Reader<'a> {
     /// Opens a struct: reads its bitmaps.
     #[inline(never)]
     pub fn fields(&mut self, table: &'static Table) -> FieldWalk<'a> {
-        let present = self.bitmap(table.optional);
-        let null = self.bitmap(table.nullable);
+        let size = table.optional.div_ceil(8);
+        let (mut present, mut more) = (END, &[][..]);
+        match (self.rest.first_chunk(), self.rest.get(size..)) {
+            // Nearly every bitmap fits in a word, and nearly every message goes on that far.
+            (Some(word), Some(rest)) if size <= HELD => {
+                let flags = u64::from_le_bytes(*word) & ((1 << (size * 8)) - 1);
+                self.rest = rest;
+                if flags >> table.optional != 0 {
+                    self.fail(ErrorCode::Bitmap);
+                }
+                present |= flags;
+            }
+            _ => {
+                more = self.bitmap(table.optional);
+                present = 1;
+            }
+        }
+        // Most structs have no field that can be null, and calls add up here.
+        let null = match table.nullable {
+            0 => &[],
+            count => self.bitmap(count),
+        };
         self.depth += 1;
         FieldWalk {
             entries: table.entries.iter(),
             present,
+            more,
             null,
-            optional: 0,
             nullable: 0,
         }
     }
@@ -385,11 +424,14 @@ impl<'a> Reader<'a> {
     #[inline(never)]
     pub fn next(&mut self, walk: &mut FieldWalk<'a>) -> usize {
         if !self.failed() {
-            for &entry in walk.entries.by_ref() {
+            while let Some(&entry) = walk.entries.next() {
                 let mut absent = false;
                 if entry & OPTIONAL != 0 {
-                    absent = !bit(walk.present, walk.optional);
-                    walk.optional += 1;
+                    if walk.present == 1 {
+                        walk.refill();
+                    }
+                    absent = walk.present & 1 == 0;
+                    walk.present >>= 1;
                     // Most fields of a large struct are absent and ask for nothing else.
                     if absent && entry & (NULLABLE | NEEDED) == 0 {
                         continue;
