@@ -64,6 +64,10 @@ static UNBOUNDED: Limits = Limits {
 /// Lists and objects may nest 128 levels deep, which is what `serde_json` reads from text, and is
 /// the error [`ErrorCode::Depth`] beyond that. [`from_value_with_depth`] takes another number.
 ///
+/// The name of a variant that the enum does not have, and with `deny_unknown_fields` a field that the
+/// struct does not have, is the error [`ErrorCode::Unknown`], so that a caller can tell a newer sender
+/// from a wrong value. Its message lists the names there are.
+///
 /// What is an error here and not with serde:
 ///
 /// - An integer beyond 2^53 - 1, also in free JSON, and a number that an `f32` would make infinite.
@@ -90,7 +94,7 @@ static UNBOUNDED: Limits = Limits {
 /// And more is read in two places: integers as the keys of a map inside an enum with a tag, an
 /// untagged enum or a flattened struct, where serde refuses them, and `deny_unknown_fields`
 /// together with `flatten`, which serde does not support: here the fields of all flattened structs
-/// are known.
+/// are known, except for those of them that do not travel.
 ///
 /// A [`hyperfly_core::Value`](crate::Value) can hold an object with the same name twice. That is the
 /// error [`ErrorCode::Duplicate`], unless the type has no such field. A type with a hand-written
@@ -139,6 +143,7 @@ fn write<V: Tree>(
         failure: Failure {
             code: ErrorCode::Limit,
             why: "the value is too large",
+            known: &[],
             sure: false,
         },
         path: String::new(),
@@ -151,7 +156,18 @@ fn write<V: Tree>(
     if done.is_ok() && walker.out.finish().is_ok() {
         return Ok(body);
     }
-    Err(error(walker.failure.code, &walker.path, walker.failure.why))
+    let failure = walker.failure;
+    let mut error = error(failure.code, &walker.path, failure.why);
+    let mut before = ", only `";
+    for name in failure.known {
+        error.message.push_str(before);
+        error.message.push_str(name);
+        before = "`, `";
+    }
+    if !failure.known.is_empty() {
+        error.message.push('`');
+    }
+    Err(error)
 }
 
 /// The error of a value that only its type has refused, with the place.
@@ -211,6 +227,7 @@ pub(super) fn at_index(path: &mut String, mut index: usize) {
 // Why a value is refused, where several places say it.
 const MISSING: &str = "the field is missing";
 const TWICE: &str = "the field is there twice";
+const NO_VARIANT: &str = "no variant has this name";
 const UNFIT: &str = "the integer does not fit the type";
 
 /// [`Walker::failure`] says why, and [`Walker::path`] where.
@@ -222,6 +239,8 @@ type Step = std::result::Result<(), Failed>;
 struct Failure {
     code: ErrorCode,
     why: &'static str,
+    /// The names that would have done, when a name is what is wrong.
+    known: &'static [&'static str],
     /// Whether serde refuses the value as well. Otherwise nobody may take it for another variant.
     sure: bool,
 }
@@ -281,10 +300,19 @@ impl Walker<'_> {
         self.failure = Failure {
             code,
             why,
+            known: &[],
             sure: true,
         };
         self.path.clear();
         self.steps = 0;
+        Failed
+    }
+
+    /// Fails at a name that is none of `known`.
+    #[cold]
+    fn unknown(&mut self, why: &'static str, known: &'static [&'static str]) -> Failed {
+        self.fail(ErrorCode::Unknown, why);
+        self.failure.known = known;
         Failed
     }
 
@@ -522,7 +550,17 @@ impl Walker<'_> {
             (Shape::Struct(_, record), look) => self.structure(record, look),
             (Shape::Members(_, names, other), look) => {
                 let Some(name) = unit_name(look) else {
-                    return Err(self.mismatch());
+                    // A newer sender may have given the variant data, or send one that always had some.
+                    return Err(match value.look() {
+                        Look::Object(object)
+                            if *other >= names.len()
+                                && single::<V>(object)
+                                    .is_some_and(|(name, _)| !names.contains(&name)) =>
+                        {
+                            self.unknown(NO_VARIANT, names)
+                        }
+                        _ => self.mismatch(),
+                    });
                 };
                 self.pick(names, *other, named(names, name)).map(drop)
             }
@@ -545,13 +583,13 @@ impl Walker<'_> {
     /// Writes the number of a variant and returns it: `at`, if it is one of `names`, or `other`.
     fn pick(
         &mut self,
-        names: &[&str],
+        names: &'static [&'static str],
         other: usize,
         at: usize,
     ) -> std::result::Result<usize, Failed> {
         let at = if at < names.len() { at } else { other };
         if at >= names.len() {
-            return Err(self.fail(ErrorCode::Type, "no variant has this name"));
+            return Err(self.unknown(NO_VARIANT, names));
         }
         self.out.uvarint(at as u64);
         Ok(at)
@@ -603,7 +641,7 @@ impl Walker<'_> {
         match source {
             Source::Object(object, tag) if record.rules & CLOSED != 0 => {
                 let hidden = |name: &str| record.hidden.iter().any(|(hidden, _)| *hidden == name);
-                self.closed::<V>(object, &|name| {
+                self.closed::<V>(object, record.names, &|name| {
                     tag == Some(name) || record.names.contains(&name) || hidden(name)
                 })
             }
@@ -616,12 +654,17 @@ impl Walker<'_> {
         }
     }
 
-    /// Refuses an object with a name that is not `known`.
-    fn closed<V: Tree>(&mut self, object: &V::Entries, known: &dyn Fn(&str) -> bool) -> Step {
+    /// Refuses an object with a name that is not `known`, and says the `names` that are.
+    fn closed<V: Tree>(
+        &mut self,
+        object: &V::Entries,
+        names: &'static [&'static str],
+        known: &dyn Fn(&str) -> bool,
+    ) -> Step {
         let mut done = Ok(());
         V::each(object, &mut |name, _| {
             if !known(name) {
-                done = Err(self.fail(ErrorCode::Type, "there is no such field"));
+                done = Err(self.unknown("there is no such field", names));
                 self.at_field(name);
             }
             done.is_ok()
@@ -720,14 +763,18 @@ impl Walker<'_> {
         // takes the tag for an enum without data.
         let beside = adjacent && matches!(source, Source::Object(..));
         let numbers = self.buffered && !beside;
+        let count = union.names.len();
         let at = match tag.map(V::look) {
             _ if twice => Err(self.fail(ErrorCode::Duplicate, TWICE)),
             None => Err(self.fail(ErrorCode::Required, MISSING)),
             Some(Look::Str(name)) => Ok(named(union.names, name)),
-            Some(Look::Signed(number @ 0..)) if numbers => {
-                Ok(usize::try_from(number).unwrap_or(usize::MAX))
+            Some(Look::Signed(number @ 0..)) if numbers && (number as u64) < count as u64 => {
+                Ok(number as usize)
             }
-            Some(Look::Unsigned(_)) if numbers => Ok(usize::MAX),
+            // Any other number is the variant for the rest, if there is one.
+            Some(Look::Signed(0..) | Look::Unsigned(_)) if numbers && union.other < count => {
+                Ok(usize::MAX)
+            }
             Some(look) if beside => unit_name(look)
                 .map(|name| named(union.names, name))
                 .ok_or_else(|| self.mismatch()),
@@ -776,7 +823,9 @@ impl Walker<'_> {
             return step;
         }
         if let (Source::Object(object, _), true) = (source, union.closed) {
-            self.closed::<V>(object, &|name| name == union.tag || name == union.content)?;
+            self.closed::<V>(object, &[], &|name| {
+                name == union.tag || name == union.content
+            })?;
         }
         self.leave()
     }

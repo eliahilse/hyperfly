@@ -42,12 +42,16 @@ pub enum ErrorCode {
     Unsupported,
     /// `duplicate`: a map or JSON object repeats a key.
     Duplicate,
+    /// `unknown`: a value has a field or the name of a variant that its type does not know, as one from
+    /// a newer sender may. Only [`typed::from_value`](crate::typed::from_value()) gives it.
+    Unknown,
 }
 
 impl ErrorCode {
     /// Returns the lowercase wire error code name.
     ///
-    /// These are the same codec error codes the TypeScript and Python packages report.
+    /// These are the same codec error codes the TypeScript and Python packages report, except
+    /// `unknown`.
     pub fn as_str(self) -> &'static str {
         match self {
             ErrorCode::Varint => "varint",
@@ -68,6 +72,7 @@ impl ErrorCode {
             ErrorCode::Packed => "packed",
             ErrorCode::Unsupported => "unsupported",
             ErrorCode::Duplicate => "duplicate",
+            ErrorCode::Unknown => "unknown",
         }
     }
 }
