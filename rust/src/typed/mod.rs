@@ -67,6 +67,7 @@ mod json;
 mod read;
 mod schema;
 mod shape;
+mod strings;
 mod table;
 mod to_value;
 mod types;
