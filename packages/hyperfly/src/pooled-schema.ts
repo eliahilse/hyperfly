@@ -12,7 +12,10 @@ export function resolver(ir: IRNode): Resolve {
   return (node) => (node.kind === "ref" ? defs.get(node.name)! : node);
 }
 
-/** Compiles a valid IR into functions of a value and a depth, each definition once. */
+/**
+ * Compiles a valid IR into functions of a value and a depth. What has a name is built once, when its first value comes:
+ * a schema may have many definitions, and a message few.
+ */
 export function compile<F extends (a: never, b: never, c: never) => unknown>(
   ir: IRNode,
   resolve: Resolve,
@@ -22,12 +25,13 @@ export function compile<F extends (a: never, b: never, c: never) => unknown>(
   const visit = (node: IRNode): F => {
     if (node.kind === "defs") return visit(node.root);
     if (node.kind !== "ref") return (kinds[node.kind] as (node: IRNode) => F)(node);
+    const type = resolve(node);
+    // a list knows numbers by their function
+    if (type.kind === "float64") return visit(type);
     let f = done.get(node.name);
     if (!f) {
-      // uses inside the definition itself go through the finished function
-      done.set(node.name, ((a, b, c) => f!(a, b, c)) as F);
-      f = visit(resolve(node));
-      done.set(node.name, f);
+      let built: F | undefined;
+      done.set(node.name, (f = ((a, b, c) => (built ??= visit(type))(a, b, c)) as F));
     }
     return f;
   };

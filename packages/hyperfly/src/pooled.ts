@@ -15,7 +15,10 @@ export type { PooledWriteOptions } from "./pooled-writer.js";
  * schema, and keeps these two members of the result, for example as JSON. A codec itself fits as well.
  */
 export interface PooledSchema {
-  /** The checked IR. Nothing of it is checked again here. */
+  /**
+   * The checked IR. Nothing of it is checked again here, and it must not change afterwards: a definition is read when its
+   * first value comes.
+   */
   readonly ir: object;
   /** The fingerprint of the pooled artifact of that IR, 32 hex characters; anything else is code `fingerprint`. */
   readonly fingerprint: string;
