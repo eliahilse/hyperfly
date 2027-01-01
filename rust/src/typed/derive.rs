@@ -4,8 +4,8 @@ pub use super::read::Reader;
 pub use super::read::{FieldWalk, DONE};
 pub use super::schema::Said;
 pub use super::shape::{
-    asked, identity, types, ForSchema, ForValue, Form, Get, Kind, Name, Record, Shape, Union, Use,
-    Variant, Wrapper, CLOSED, LISTED, NONE, UNSURE,
+    asked, converted, converted_option, identity, types, ForSchema, ForValue, Form, Get, Kind,
+    Name, Record, Shape, Union, Use, Variant, Wrapper, CLOSED, LISTED, NONE, UNSURE,
 };
 pub use super::table::{
     count, entries, holds, names, Part, Table, INDEX, NEEDED, NULLABLE, ON_NULL, OPTIONAL,

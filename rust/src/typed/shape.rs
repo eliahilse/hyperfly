@@ -212,6 +212,40 @@ pub fn always<T: Encode, U: Use>() -> &'static Shape {
     }
 }
 
+/// The data of a struct field that travels as a `W`, which the type of the field may refuse. A schema
+/// has the `W` alone.
+pub const fn converted<W: Encode, U: Use>() -> Get {
+    match U::SCHEMA {
+        true => W::hyperfly_shape::<U>,
+        false => refusing::<W, U>,
+    }
+}
+
+/// The data of an optional field that travels as a `W`.
+pub const fn converted_option<W: Encode, U: Use>() -> Get {
+    fn option<W: Encode, U: Use>() -> &'static Shape {
+        const { &Shape::Option(refusing::<W, U>, W::OWN_NULL) }
+    }
+    match U::SCHEMA {
+        true => Option::<W>::hyperfly_shape::<U>,
+        false => option::<W, U>,
+    }
+}
+
+fn refusing<W: Encode, U: Use>() -> &'static Shape {
+    const {
+        &Shape::Wrapper(
+            None,
+            const {
+                &Wrapper {
+                    inner: W::hyperfly_shape::<U>,
+                    kind: Kind::Via,
+                }
+            },
+        )
+    }
+}
+
 /// The types of the travelling fields, in wire order, from those of each part: one for a field, none
 /// for a hidden one and all of a flattened struct. Keep in step with
 /// [`names`](super::table::names).

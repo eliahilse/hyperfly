@@ -443,6 +443,13 @@ impl<'t> Record<'t> {
     /// The function that gives the data of a field's type.
     fn get(&self, member: &Member) -> TokenStream {
         let (lib, wire) = (&self.target.lib, self.wire(member));
+        match (&member.attrs.via, option(&member.ty)) {
+            (Some(via), Some(_)) => {
+                return quote!(#lib::converted_option::<#via, __HyperflyUse>());
+            }
+            (Some(via), None) => return quote!(#lib::converted::<#via, __HyperflyUse>()),
+            (None, _) => {}
+        }
         match member.attrs.fallback.is_some() || self.defaults || is_shallow(&member.ty) {
             true => self.target.get(&wire),
             false => quote!(#lib::asked::<#wire, __HyperflyUse>()),

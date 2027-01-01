@@ -786,6 +786,17 @@ fn an_error_names_the_place() {
         message(json!({"blocks": [{"levels": []}, 7]})),
         "type: $.blocks[1]: the value does not fit the type"
     );
+    let message = |value: Value| from_value::<Versions>(&value).unwrap_err().to_string();
+    assert_eq!(
+        message(json!({"version": 2})),
+        "range: $.version: the type refuses the value"
+    );
+    assert_eq!(
+        message(json!({"version": 1, "older": 2})),
+        "range: $.older: the type refuses the value"
+    );
+    let versions: Versions = from_value(&json!({"version": 1, "older": null})).unwrap();
+    assert_eq!((versions.version, versions.older), (1, None));
     let wrong = to_value::<Value>(&vec![Skipped::Here, Skipped::Gone]).unwrap_err();
     assert_eq!(wrong.to_string(), "type: $[1]: the value cannot be written");
     let large = BTreeMap::from([("a".to_owned(), u64::MAX)]);
@@ -806,6 +817,34 @@ struct Everywhere {
 #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
 struct Leveled {
     levels: Vec<Level>,
+}
+
+/// Fields that are checked on their way in, where the message has nothing but the number.
+#[derive(Typed, Debug)]
+struct Versions {
+    #[hyperfly(via = "Version")]
+    version: u8,
+    #[hyperfly(via = "Version")]
+    older: Option<u8>,
+}
+
+#[derive(Typed)]
+struct Version(u8);
+
+impl From<u8> for Version {
+    fn from(version: u8) -> Self {
+        Version(version)
+    }
+}
+
+impl TryFrom<Version> for u8 {
+    type Error = &'static str;
+    fn try_from(version: Version) -> Result<u8, &'static str> {
+        match version.0 {
+            1 => Ok(1),
+            _ => Err("no such version"),
+        }
+    }
 }
 
 #[derive(Typed)]
