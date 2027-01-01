@@ -1,6 +1,6 @@
 //! [`Encode`] and [`Typed`] for the types of the standard library.
 
-use super::derive::{entries, flags, Missing, Part, DONE};
+use super::derive::{entries, flags, Blank, Missing, Part, DONE};
 use super::schema::Of;
 use super::shape::{always, ForSchema, ForValue, Record, CLOSED, LISTED};
 use super::view::Via;
@@ -906,7 +906,7 @@ impl Encode for Bytes {
 
 /// The parts of a range, as serde names them.
 const fn range_parts<T: Encode>() -> [Part; 2] {
-    let flags = flags::<T>(Missing::Never, true, false);
+    let flags = flags::<T>(Missing::Never, Blank::Null, false);
     [Part::Field("start", flags), Part::Field("end", flags)]
 }
 

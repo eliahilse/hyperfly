@@ -38,6 +38,14 @@ pub struct Record<'t> {
     defaults: bool,
 }
 
+/// What a field that is left out reads as, when its type can be null. The library has the same.
+#[derive(Clone, Copy, PartialEq)]
+enum Blank {
+    Null,
+    Default,
+    Other,
+}
+
 /// How generated code reaches the fields.
 #[derive(Clone, Copy)]
 pub enum Access {
@@ -339,7 +347,13 @@ impl<'t> Record<'t> {
                     Some(quote! {
                         #lib::Part::Field(
                             #name,
-                            const { #lib::flags::<#wire>(#lib::Missing::Refused, true, #finite) },
+                            const {
+                                #lib::flags::<#wire>(
+                                    #lib::Missing::Refused,
+                                    #lib::Blank::Null,
+                                    #finite,
+                                )
+                            },
                         )
                     })
                 }
@@ -351,10 +365,14 @@ impl<'t> Record<'t> {
                         (None, true) => quote!(Default),
                         (None, false) => quote!(Never),
                     };
-                    let plain = self.is_plain(member);
+                    let blank = match self.blank_of(member) {
+                        Blank::Null => quote!(Null),
+                        Blank::Default => quote!(Default),
+                        Blank::Other => quote!(Other),
+                    };
                     let (wire, finite) = (self.wire(member), attrs.finite);
                     let mut flags = quote! {
-                        #lib::flags::<#wire>(#lib::Missing::#missing, #plain, #finite)
+                        #lib::flags::<#wire>(#lib::Missing::#missing, #lib::Blank::#blank, #finite)
                     };
                     if attrs.blank.is_some() {
                         flags = quote!(const { #lib::assert_blank::<#wire>(); #flags });
@@ -372,12 +390,15 @@ impl<'t> Record<'t> {
         quote!(&[#(#parts),*])
     }
 
-    /// Whether a missing `Option` field reads as `None`.
-    fn is_plain(&self, member: &Member) -> bool {
+    /// What a field that is missing reads as, if its type can be null.
+    fn blank_of(&self, member: &Member) -> Blank {
         match member.attrs.fallback {
-            Some(Fallback::Default) => true,
-            Some(Fallback::Path(_)) => false,
-            None => !self.defaults,
+            // The `Default` of an `Option` is `None`, and that of any other type is its own matter.
+            Some(Fallback::Default) if option(&member.ty).is_some() => Blank::Null,
+            Some(Fallback::Default) => Blank::Default,
+            Some(Fallback::Path(_)) => Blank::Other,
+            None if self.defaults => Blank::Other,
+            None => Blank::Null,
         }
     }
 
@@ -556,7 +577,7 @@ impl<'t> Record<'t> {
             // Keep in step with `flags` of the library.
             let null = if attrs.finite {
                 quote!(#lib::Finite::not_finite(&mut #place))
-            } else if self.is_plain(member) {
+            } else if self.blank_of(member) == Blank::Null {
                 continue;
             } else if attrs.via.is_none() {
                 quote!(#lib::Typed::set_null(&mut #place))
@@ -566,7 +587,12 @@ impl<'t> Record<'t> {
                 continue;
             };
             let index = Literal::usize_unsuffixed(ON_NULL + at);
-            arms.push(quote!(#index => #null,));
+            // Most types with a default can never be null, and need no code for it.
+            let guard = (self.blank_of(member) == Blank::Default && !attrs.finite).then(|| {
+                let wire = self.wire(member);
+                quote!(if <#wire as #lib::Encode>::NULLABLE)
+            });
+            arms.push(quote!(#index #guard => #null,));
         }
         let own = Literal::usize_unsuffixed(self.travelling().count());
         let mut rest = TokenStream::new();
@@ -613,6 +639,20 @@ impl<'t> Record<'t> {
             } else {
                 quote!(#lib::Encode::view_field(&#place))
             };
+            let special = attrs.via.is_some() || attrs.finite || attrs.keep_null;
+            let default = self.blank_of(member) == Blank::Default;
+            if attrs.predicate.is_some() && default && !special {
+                let ty = &member.ty;
+                view = quote! {
+                    if <#ty as #lib::Encode>::NULLABLE {
+                        #[allow(unused_imports)]
+                        use #lib::{NullDefault as _, UnknownDefault as _};
+                        #lib::kept_null(#view, || (&&#lib::Pick::<#ty>::NEW).is_null())
+                    } else {
+                        #view
+                    }
+                };
+            }
             if let Some(predicate) = &attrs.predicate {
                 view = quote! {
                     if #predicate(&#place) { #lib::Ref::Absent } else { #view }
