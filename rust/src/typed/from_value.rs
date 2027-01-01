@@ -124,6 +124,12 @@ pub(super) fn at_index(path: &mut String, mut index: usize) {
     path.insert(0, '[');
 }
 
+// Why a value is refused, where several places say it.
+const MISSING: &str = "the field is missing";
+const TWICE: &str = "the field is there twice";
+const UNFIT: &str = "the integer does not fit the type";
+const NO_LIST: &str = "the struct is not read from a list";
+
 /// [`Walker::failure`] says why, and [`Walker::path`] where.
 struct Failed;
 
@@ -149,8 +155,8 @@ struct Walker<'l> {
 
 /// Where the fields of a struct come from.
 enum Source<'v, V: Tree> {
-    /// An object, which also has the tag of an enum when it has a name.
-    Object(&'v V::Entries, &'static str),
+    /// An object, which may have the tag of an enum as well.
+    Object(&'v V::Entries, Option<&'static str>),
     List(&'v [V]),
 }
 
@@ -165,24 +171,32 @@ impl<V: Tree> Copy for Source<'_, V> {}
 impl Walker<'_> {
     /// Fails as serde does.
     #[cold]
-    fn fail(&mut self, code: ErrorCode, why: &'static str) -> Step {
-        let sure = true;
-        self.failure = Failure { code, why, sure };
+    fn fail(&mut self, code: ErrorCode, why: &'static str) -> Failed {
+        self.failure = Failure {
+            code,
+            why,
+            sure: true,
+        };
         self.path.clear();
-        Err(Failed)
+        Failed
     }
 
     /// Fails where serde may read the value.
     #[cold]
-    fn refuse(&mut self, code: ErrorCode, why: &'static str) -> Step {
-        let _ = self.fail(code, why);
+    fn refuse(&mut self, code: ErrorCode, why: &'static str) -> Failed {
+        self.fail(code, why);
         self.failure.sure = false;
-        Err(Failed)
+        Failed
     }
 
     #[cold]
-    fn mismatch(&mut self) -> Step {
+    fn mismatch(&mut self) -> Failed {
         self.fail(ErrorCode::Type, "the value does not fit the type")
+    }
+
+    #[cold]
+    fn beyond(&mut self) -> Failed {
+        self.refuse(ErrorCode::Range, "the integer is beyond 2^53 - 1")
     }
 
     /// Ends the walk when the reader has failed after what was written last.
@@ -193,7 +207,7 @@ impl Walker<'_> {
                     ErrorCode::Duplicate => "the key is there twice",
                     _ => "the type refuses the value",
                 };
-                self.refuse(code, why)
+                Err(self.refuse(code, why))
             }
             _ => Ok(()),
         }
@@ -202,13 +216,13 @@ impl Walker<'_> {
     fn str(&mut self, text: &str) -> Step {
         match self.out.str(text) {
             Ok(()) => Ok(()),
-            Err(code) => self.refuse(code, "the text is too long"),
+            Err(code) => Err(self.refuse(code, "the text is too long")),
         }
     }
 
     fn float(&mut self, value: f64) -> Step {
         if !value.is_finite() {
-            return self.refuse(ErrorCode::Float, "the number is not finite");
+            return Err(self.refuse(ErrorCode::Float, "the number is not finite"));
         }
         self.out.out.extend_from_slice(&value.to_le_bytes());
         Ok(())
@@ -217,24 +231,19 @@ impl Walker<'_> {
     /// An integer as a message holds it.
     fn signed(&mut self, value: i64) -> Step {
         if !(INT_MIN..=INT_MAX).contains(&value) {
-            return self.beyond();
+            return Err(self.beyond());
         }
         match self.out.signed(value) {
             Ok(()) => Ok(()),
-            Err(_) => self.beyond(),
+            Err(_) => Err(self.beyond()),
         }
-    }
-
-    #[cold]
-    fn beyond(&mut self) -> Step {
-        self.refuse(ErrorCode::Range, "the integer is beyond 2^53 - 1")
     }
 
     /// Opens a list or object, which [`Self::leave`] ends.
     fn enter(&mut self) -> Step {
         match self.left.checked_sub(1) {
             Some(left) => self.left = left,
-            None => return self.refuse(ErrorCode::Depth, "lists and objects nest too deep"),
+            None => return Err(self.refuse(ErrorCode::Depth, "lists and objects nest too deep")),
         }
         Ok(())
     }
@@ -254,8 +263,8 @@ impl Walker<'_> {
             Look::Str(_) => 5,
             Look::List(_) => 6,
             Look::Object(_) => 7,
-            Look::Unsigned(_) => return self.beyond(),
-            Look::Bytes(_) | Look::Unfit => return self.mismatch(),
+            Look::Unsigned(_) => return Err(self.beyond()),
+            Look::Bytes(_) | Look::Unfit => return Err(self.mismatch()),
         };
         self.out.out.push(kind);
         match value.look() {
@@ -352,7 +361,7 @@ impl Walker<'_> {
                     match item.look() {
                         Look::Signed(byte @ 0..=255) => self.out.out.push(byte as u8),
                         _ => {
-                            let step = self.mismatch();
+                            let step = Err(self.mismatch());
                             at_index(&mut self.path, index);
                             return step;
                         }
@@ -362,10 +371,10 @@ impl Walker<'_> {
             }
             (Shape::Unsigned(bits, _), Look::Signed(value)) => {
                 if value < 0 || value.checked_shr(*bits).is_some_and(|rest| rest > 0) {
-                    return self.fail(ErrorCode::Range, "the integer does not fit the type");
+                    return Err(self.fail(ErrorCode::Range, UNFIT));
                 }
                 if value > INT_MAX {
-                    return self.beyond();
+                    return Err(self.beyond());
                 }
                 self.out.uvarint(value as u64);
                 Ok(())
@@ -373,18 +382,18 @@ impl Walker<'_> {
             (Shape::Signed(bits), Look::Signed(value)) => {
                 let spare = 64 - bits;
                 if value << spare >> spare != value {
-                    return self.fail(ErrorCode::Range, "the integer does not fit the type");
+                    return Err(self.fail(ErrorCode::Range, UNFIT));
                 }
                 self.signed(value)
             }
-            (Shape::Unsigned(64, _), Look::Unsigned(_)) => self.beyond(),
+            (Shape::Unsigned(64, _), Look::Unsigned(_)) => Err(self.beyond()),
             (Shape::Unsigned(..) | Shape::Signed(_), Look::Unsigned(_)) => {
-                self.fail(ErrorCode::Range, "the integer does not fit the type")
+                Err(self.fail(ErrorCode::Range, UNFIT))
             }
             (Shape::List(ty), Look::List(items)) => self.items(items, Some(*ty)),
             (Shape::Fixed(ty, length), Look::List(items)) => {
                 if items.len() != *length {
-                    return self.fail(ErrorCode::Type, "the list has another length");
+                    return Err(self.fail(ErrorCode::Type, "the list has another length"));
                 }
                 self.elements(items, Some(*ty))
             }
@@ -395,9 +404,9 @@ impl Walker<'_> {
                     Look::Str(name) => name,
                     Look::Object(object) => match single::<V>(object) {
                         Some((name, value)) if matches!(value.look(), Look::Null) => name,
-                        _ => return self.mismatch(),
+                        _ => return Err(self.mismatch()),
                     },
-                    _ => return self.mismatch(),
+                    _ => return Err(self.mismatch()),
                 };
                 self.pick(names, *other, name).map(drop)
             }
@@ -406,13 +415,13 @@ impl Walker<'_> {
                 _ => self.tagged(union, look),
             },
             (Shape::OneOf(_, variants), _) => self.one_of(variants, value),
-            _ => self.mismatch(),
+            _ => Err(self.mismatch()),
         }
     }
 
     fn single(&mut self, value: f32) -> Step {
         if value.is_infinite() {
-            return self.refuse(ErrorCode::Range, "the number does not fit the type");
+            return Err(self.refuse(ErrorCode::Range, "the number does not fit the type"));
         }
         self.float(value.into())
     }
@@ -426,7 +435,7 @@ impl Walker<'_> {
     ) -> std::result::Result<usize, Failed> {
         let at = names.iter().position(|it| *it == name).unwrap_or(other);
         if at >= names.len() {
-            self.fail(ErrorCode::Type, "no variant has this name")?;
+            return Err(self.fail(ErrorCode::Type, "no variant has this name"));
         }
         self.out.uvarint(at as u64);
         Ok(at)
@@ -435,9 +444,9 @@ impl Walker<'_> {
     /// A struct that stands by itself.
     fn structure<V: Tree>(&mut self, record: &'static Record, look: Look<'_, V>) -> Step {
         let source = match look {
-            Look::Object(object) => Source::Object(object, ""),
+            Look::Object(object) => Source::Object(object, None),
             Look::List(items) => Source::List(items),
-            _ => return self.mismatch(),
+            _ => return Err(self.mismatch()),
         };
         self.enter()?;
         self.fields(record, source)?;
@@ -448,10 +457,10 @@ impl Walker<'_> {
     fn fields<V: Tree>(&mut self, record: &'static Record, source: Source<'_, V>) -> Step {
         if let Source::List(items) = source {
             if record.rules & UNSURE != 0 {
-                return self.refuse(ErrorCode::Type, "the struct is not read from a list");
+                return Err(self.refuse(ErrorCode::Type, NO_LIST));
             }
             if record.rules & LISTED == 0 || items.len() > record.names.len() {
-                return self.mismatch();
+                return Err(self.mismatch());
             }
         }
         let bitmaps = self.bitmaps(record.table.optional, record.table.nullable);
@@ -460,14 +469,12 @@ impl Walker<'_> {
         for (index, ((name, ty), &flags)) in fields.zip(record.table.entries).enumerate() {
             let step = match source {
                 Source::Object(object, _) => match V::find(object, name) {
-                    (_, true) => self.fail(ErrorCode::Duplicate, "the field is there twice"),
+                    (_, true) => Err(self.fail(ErrorCode::Duplicate, TWICE)),
                     (value, _) => self.field(*ty, flags, value, bitmaps, &mut bits),
                 },
                 Source::List(items) => match items.get(index) {
                     // serde takes the default of a missing element, but not `None`.
-                    None if flags & OPTIONAL != 0 => {
-                        self.refuse(ErrorCode::Required, "the field is missing")
-                    }
+                    None if flags & OPTIONAL != 0 => Err(self.refuse(ErrorCode::Required, MISSING)),
                     value => self.field(*ty, flags, value, bitmaps, &mut bits),
                 },
             };
@@ -478,7 +485,7 @@ impl Walker<'_> {
         }
         match source {
             Source::Object(object, tag) if record.rules & CLOSED != 0 => {
-                self.closed::<V>(object, &[&[tag], record.names, record.hidden])
+                self.closed::<V>(object, &[tag.as_slice(), record.names, record.hidden])
             }
             _ => Ok(()),
         }
@@ -488,7 +495,7 @@ impl Walker<'_> {
     fn closed<V: Tree>(&mut self, object: &V::Entries, known: &[&[&str]]) -> Step {
         for (name, _) in V::entries(object) {
             if !known.iter().any(|names| names.contains(&name)) {
-                let step = self.fail(ErrorCode::Type, "there is no such field");
+                let step = Err(self.fail(ErrorCode::Type, "there is no such field"));
                 at_field(&mut self.path, name);
                 return step;
             }
@@ -518,13 +525,12 @@ impl Walker<'_> {
         bits[1] += usize::from(flags & NULLABLE != 0);
         let mut shape = ty();
         let Some(value) = value else {
-            let why = "the field is missing";
             let asked = matches!(shape, Shape::Wrapper(_, wrapper) if wrapper.kind == Kind::Asked);
             return match flags & (OPTIONAL | NEEDED) == OPTIONAL {
                 true if !asked => Ok(()),
                 // serde reads an `Option` that is `required` here as `None`.
-                false if shape.null().is_some() => self.refuse(ErrorCode::Required, why),
-                _ => self.fail(ErrorCode::Required, why),
+                false if shape.null().is_some() => Err(self.refuse(ErrorCode::Required, MISSING)),
+                _ => Err(self.fail(ErrorCode::Required, MISSING)),
             };
         };
         if matches!(value.look(), Look::Null) {
@@ -555,32 +561,25 @@ impl Walker<'_> {
     fn tagged<V: Tree>(&mut self, union: &'static Union, look: Look<'_, V>) -> Step {
         let adjacent = union.form == Form::Adjacent;
         self.enter()?;
-        let (tag, source) = match look {
-            Look::Object(object) => match V::find(object, union.tag) {
-                (_, true) => (None, Source::Object(object, "")),
-                (tag, _) => (tag, Source::Object(object, union.tag)),
-            },
-            Look::List([tag, rest @ ..]) if !adjacent || rest.len() == 1 => {
-                (Some(tag), Source::List(rest))
+        let (tag, twice, source) = match look {
+            Look::Object(object) => {
+                let (tag, twice) = V::find(object, union.tag);
+                (tag, twice, Source::Object(object, Some(union.tag)))
             }
-            _ => return self.mismatch(),
+            Look::List([tag, rest @ ..]) if !adjacent || rest.len() == 1 => {
+                (Some(tag), false, Source::List(rest))
+            }
+            _ => return Err(self.mismatch()),
         };
         let step = match tag.map(V::look) {
+            _ if twice => Err(self.fail(ErrorCode::Duplicate, TWICE)),
             Some(Look::Str(name)) => self.pick(union.names, union.other, name),
             // Inside some other types, serde takes the number of a variant for its name.
-            Some(Look::Signed(number)) if number < union.names.len() as i64 => self
-                .refuse(ErrorCode::Type, "the tag is no name")
-                .map(|()| 0),
-            Some(Look::Object(_)) => self
-                .refuse(ErrorCode::Type, "the tag is no name")
-                .map(|()| 0),
-            Some(_) => self.mismatch().map(|()| 0),
-            None if matches!(source, Source::Object(_, "")) => self
-                .fail(ErrorCode::Duplicate, "the field is there twice")
-                .map(|()| 0),
-            None => self
-                .fail(ErrorCode::Required, "the field is missing")
-                .map(|()| 0),
+            Some(Look::Signed(0..) | Look::Unsigned(_) | Look::Object(_)) => {
+                Err(self.refuse(ErrorCode::Type, "the tag is no name"))
+            }
+            Some(_) => Err(self.mismatch()),
+            None => Err(self.fail(ErrorCode::Required, MISSING)),
         };
         let at = match step {
             Ok(at) => at,
@@ -600,7 +599,7 @@ impl Walker<'_> {
         let content = match source {
             Source::Object(object, _) => match V::find(object, union.content) {
                 (_, true) => {
-                    let step = self.fail(ErrorCode::Duplicate, "the field is there twice");
+                    let step = Err(self.fail(ErrorCode::Duplicate, TWICE));
                     at_field(&mut self.path, union.content);
                     return step;
                 }
@@ -619,8 +618,8 @@ impl Walker<'_> {
             }
             return step;
         }
-        if let (Source::Object(object, tag), true) = (source, union.closed) {
-            self.closed::<V>(object, &[&[tag, union.content]])?;
+        if let (Source::Object(object, _), true) = (source, union.closed) {
+            self.closed::<V>(object, &[&[union.tag, union.content]])?;
         }
         self.leave()
     }
@@ -628,7 +627,10 @@ impl Walker<'_> {
     /// A variant whose fields stand in the struct of the enum.
     fn beside<V: Tree>(&mut self, variant: &'static Variant, source: Source<'_, V>) -> Step {
         match variant {
-            Variant::Unit => Ok(()),
+            Variant::Unit => match source {
+                Source::List([_, ..]) => Err(self.mismatch()),
+                _ => Ok(()),
+            },
             Variant::Record(record) => self.fields(record, source),
             Variant::One(ty) => {
                 let mut shape = ty();
@@ -637,7 +639,7 @@ impl Walker<'_> {
                 }
                 match shape {
                     Shape::Struct(_, record) => self.fields(record, source),
-                    _ => self.mismatch(),
+                    _ => Err(self.mismatch()),
                 }
             }
         }
@@ -647,7 +649,7 @@ impl Walker<'_> {
     fn held<V: Tree>(&mut self, variant: &'static Variant, content: Option<&V>) -> Step {
         match (variant, content.map(V::look)) {
             (Variant::Unit, Some(Look::Null)) => Ok(()),
-            (Variant::Unit, _) => self.mismatch(),
+            (Variant::Unit, _) => Err(self.mismatch()),
             (Variant::One(ty), _) => {
                 let flags = match ty().null() {
                     None => 0,
@@ -658,7 +660,7 @@ impl Walker<'_> {
                 let bitmaps = self.bitmaps(bit(OPTIONAL), bit(NULLABLE));
                 self.field(*ty, flags, content, bitmaps, &mut [0; 2])
             }
-            (Variant::Record(_), None) => self.fail(ErrorCode::Required, "the field is missing"),
+            (Variant::Record(_), None) => Err(self.fail(ErrorCode::Required, MISSING)),
             (Variant::Record(record), Some(look)) => self.structure(record, look),
         }
     }
@@ -669,29 +671,27 @@ impl Walker<'_> {
             Look::Str(name) => (name, None),
             Look::Object(object) => match single::<V>(object) {
                 Some((name, content)) => (name, Some(content)),
-                None => return self.fail(ErrorCode::Type, "the object needs one field"),
+                None => return Err(self.fail(ErrorCode::Type, "the object needs one field")),
             },
-            _ => return self.mismatch(),
+            _ => return Err(self.mismatch()),
         };
         let at = self.pick(union.names, union.other, name)?;
         let variant = &union.variants[at];
         let Some(content) = content else {
             return match variant {
                 Variant::Unit => Ok(()),
-                _ => self.fail(ErrorCode::Type, "the variant needs a value"),
+                _ => Err(self.fail(ErrorCode::Type, "the variant needs a value")),
             };
         };
         self.enter()?;
         let step = match (variant, content.look()) {
             (Variant::Unit, _) => self.held(variant, Some(content)),
             // serde reads a struct from a list here only inside some other types.
-            (Variant::Record(_), Look::List(_)) => {
-                self.refuse(ErrorCode::Type, "the struct is not read from a list")
-            }
+            (Variant::Record(_), Look::List(_)) => Err(self.refuse(ErrorCode::Type, NO_LIST)),
             _ if !union.content.is_empty() => self.held(variant, Some(content)),
             (_, look) => {
                 let source = match look {
-                    Look::Object(object) => Some(Source::Object(object, "")),
+                    Look::Object(object) => Some(Source::Object(object, None)),
                     Look::List(items) => Some(Source::List(items)),
                     _ => None,
                 };
@@ -700,7 +700,7 @@ impl Walker<'_> {
                         self.beside(variant, source)?;
                         self.leave()
                     }),
-                    None => self.mismatch(),
+                    None => Err(self.mismatch()),
                 }
             }
         };
@@ -721,7 +721,7 @@ impl Walker<'_> {
             let step = match variant {
                 Variant::Record(record) => self.structure(record, value.look()),
                 Variant::One(ty) => self.value(ty(), value),
-                Variant::Unit => self.mismatch(),
+                Variant::Unit => Err(self.mismatch()),
             };
             if step.is_ok() || !self.failure.sure {
                 return step;
