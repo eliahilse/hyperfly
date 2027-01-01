@@ -1,6 +1,7 @@
 //! Pooled bodies keep string references in the value and the UTF-8 text at the end.
 use super::{canon_float, check_int, int_form, int_of, Codec};
 use crate::ir::{admits_null, class, Class, Field, Literal, Node};
+use crate::simd::utf8;
 use crate::text::{utf16_end, utf16_len};
 use crate::value::Value;
 use crate::wire::*;
@@ -290,15 +291,15 @@ pub(super) fn decode(codec: &Codec, body: &[u8]) -> Result<Value> {
         return err(ErrorCode::Truncated, "string block exceeds body");
     };
     let (data, block) = prefix.split_at(start);
-    let text = std::str::from_utf8(block)
-        .map_err(|_| Error::new(ErrorCode::Utf8, "invalid UTF-8 string block"))?;
+    let (text, ascii) =
+        utf8(block).ok_or_else(|| Error::new(ErrorCode::Utf8, "invalid UTF-8 string block"))?;
     let limits = &codec.limits;
     let budget = Budget::new(limits.max_total_items, limits.byte_budget(body.len()));
     let mut dec = Decoder {
         codec,
         reader: Reader::with_budget(data, budget),
         text,
-        ascii: text.is_ascii(),
+        ascii,
         strings: Vec::new(),
     };
     let value = dec.node(&codec.ir, 0).map_err(|e| e.within(""))?;

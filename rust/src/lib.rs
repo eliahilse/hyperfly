@@ -1,9 +1,11 @@
 #![doc = include_str!("../README.md")]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 mod codec;
 mod ir;
+#[allow(unsafe_code)]
+mod simd;
 mod text;
 pub mod typed;
 mod value;

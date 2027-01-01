@@ -5,6 +5,7 @@
 //! generated code therefore holds no error handling at all.
 
 use super::table::{Table, INDEX, NEEDED, NULLABLE, ON_NULL, OPTIONAL};
+use crate::simd::utf8;
 use crate::text::utf16_end;
 use crate::wire::{ErrorCode, Limits, INT_MAX, INT_MIN};
 
@@ -102,13 +103,13 @@ impl<'a> Reader<'a> {
         });
         match parts {
             None => reader.fail(ErrorCode::Truncated),
-            Some((value, block)) => match std::str::from_utf8(block) {
-                Err(_) => reader.fail(ErrorCode::Utf8),
-                Ok(text) => {
+            Some((value, block)) => match utf8(block) {
+                None => reader.fail(ErrorCode::Utf8),
+                Some((text, ascii)) => {
                     reader.rest = value;
                     reader.size = value.len();
                     reader.text = text;
-                    reader.ascii = text.is_ascii();
+                    reader.ascii = ascii;
                 }
             },
         }
