@@ -360,6 +360,10 @@ impl<'l> Writer<'l> {
                 if let Ref::List(_) = value {
                     self.uvarint(count as u64);
                 }
+                // Numbers go out as one block where nothing stands against it.
+                if self.depth < self.limits.max_depth && items.write_list(self.out) {
+                    return Ok(());
+                }
                 for index in 0..count {
                     self.child(items.item(index))?;
                 }

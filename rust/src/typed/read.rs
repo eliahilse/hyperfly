@@ -241,6 +241,38 @@ impl<'a> Reader<'a> {
         value
     }
 
+    /// Reads `count` numbers onto the end of a list and says whether all of them are there and
+    /// allowed. If not, it reads nothing: one by one the first bad one is found.
+    #[inline]
+    pub(super) fn floats<T: Copy + Into<f64>>(
+        &mut self,
+        list: &mut Vec<T>,
+        count: usize,
+        narrow: impl Fn(f64) -> T,
+    ) -> bool {
+        let Some((bytes, rest)) = self.rest.split_at_checked(count.saturating_mul(8)) else {
+            return false;
+        };
+        if self.depth > self.limits.max_depth {
+            return false;
+        }
+        let start = list.len();
+        let mut wrong = false;
+        // Nothing in the loop depends on a number, so that the compiler can take several at a time.
+        list.extend(bytes.chunks_exact(8).map(|bytes| {
+            let bits = u64::from_le_bytes(bytes.try_into().unwrap_or_default());
+            let value = narrow(f64::from_bits(bits));
+            wrong |= !value.into().is_finite() | (bits == 1 << 63);
+            value
+        }));
+        if wrong {
+            list.truncate(start);
+            return false;
+        }
+        self.rest = rest;
+        true
+    }
+
     /// The text of a string, charged.
     #[inline(never)]
     pub fn str(&mut self) -> &'a str {

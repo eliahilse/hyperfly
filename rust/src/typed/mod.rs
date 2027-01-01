@@ -189,6 +189,13 @@ pub trait Encode: Sized {
         self.view()
     }
 
+    /// Appends all values of a list at once, or nothing: then they are written one by one.
+    #[doc(hidden)]
+    #[inline]
+    fn write_list(_: &[Self], _: &mut Vec<u8>) -> bool {
+        false
+    }
+
     /// How the `None` of an option of this type is written.
     #[doc(hidden)]
     #[inline]
@@ -247,6 +254,13 @@ pub trait Typed: Encode + 'static {
         } else {
             list.push(Self::take(reader));
         }
+    }
+
+    /// Reads the elements of a list.
+    #[doc(hidden)]
+    #[inline]
+    fn read_list(list: &mut Vec<Self>, count: usize, reader: &mut Reader<'_>) {
+        types::read_each(list, count, reader);
     }
 
     /// Reads the value of a struct field that is there and not null.
