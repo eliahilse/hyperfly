@@ -4,7 +4,8 @@ pub use super::read::Reader;
 pub use super::read::{FieldWalk, DONE};
 pub use super::schema::Said;
 pub use super::shape::{
-    identity, types, ForSchema, Get, Name, Record, Shape, Union, Use, Variant, Wrapper,
+    asked, converted, converted_option, identity, types, ForSchema, ForValue, Form, Get, Kind,
+    Name, Record, Shape, Union, Use, Variant, Wrapper, CLOSED, LISTED, NONE,
 };
 pub use super::table::{
     count, entries, holds, names, Part, Table, INDEX, NEEDED, NULLABLE, ON_NULL, OPTIONAL,
@@ -33,13 +34,18 @@ pub enum Missing {
 /// What a field that is left out reads as, when its type can be null.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Blank {
-    /// Null, for certain.
+    /// Null.
     Null,
-    /// The `Default` of a type that is not written as an `Option`. That is null for most, and a type
+    /// The `Default` of the type. That is null for an `Option` and for most other types, and a type
     /// can have another one. The schema takes it for null.
     Default,
     /// Another value, as far as anybody knows.
     Other,
+}
+
+/// Whether the `Default` of a type that can be null may be something else.
+pub const fn unsure<T: Encode>() -> bool {
+    T::NULLABLE && !T::HYPERFLY_OPTION
 }
 
 /// The flags of a field of type `T`. `finite` says that a non-finite number is written as null.
@@ -68,7 +74,12 @@ pub const fn flags<T: Encode>(missing: Missing, blank: Blank, finite: bool) -> u
     if null || finite {
         flags |= NULLABLE;
     }
-    if (null && !matches!(blank, Blank::Null)) || (finite && !T::NULLABLE) {
+    let certain = match blank {
+        Blank::Null => true,
+        Blank::Default => !unsure::<T>(),
+        Blank::Other => false,
+    };
+    if (null && !certain) || (finite && !T::NULLABLE) {
         flags |= ON_NULL;
     }
     flags
@@ -335,12 +346,13 @@ impl<const N: usize> Items for List<'_, N> {
     }
 }
 
-/// A field that its predicate keeps, where the schema has no null because a field that is left out
-/// reads as the `Default` of its type. When that is not null, which `default` says, the message would
-/// give another value than the null that was sent, so it is refused.
-pub fn kept_null<'a>(field: Ref<'a>, default: impl FnOnce() -> bool) -> Ref<'a> {
+/// A field of type `T` that its predicate keeps, where the schema has no null because a field that is
+/// left out reads as the `Default` of its type. When that is not null, which `default` says, the
+/// message would give another value than the null that was sent, so it is refused.
+#[inline]
+pub fn kept_null<T: Encode>(field: Ref<'_>, default: impl FnOnce() -> bool) -> Ref<'_> {
     match field {
-        Ref::Null if !default() => Ref::Unfit,
+        Ref::Null if unsure::<T>() && !default() => Ref::Lost,
         field => field,
     }
 }

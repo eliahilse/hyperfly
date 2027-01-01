@@ -162,6 +162,9 @@ jobs:
 
       - run: cargo check --manifest-path rust/Cargo.toml --lib --locked --features derive
 
+      # what the derive writes into the crates of its users; no dependency of this crate needs a newer Rust
+      - run: cargo test --manifest-path rust/Cargo.toml --locked -p hyperfly-no-serde
+
   interop:
     runs-on: ubuntu-latest
     timeout-minutes: 10

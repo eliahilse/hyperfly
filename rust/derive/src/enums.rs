@@ -4,7 +4,7 @@ use crate::attrs::{Attrs, Place, Rule};
 use crate::record::{check_name, Access, Record};
 use crate::Target;
 use proc_macro2::{Literal, TokenStream};
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, ToTokens};
 use syn::ext::IdentExt;
 use syn::{DataEnum, Error, Fields, Ident, LitStr, Result, Type};
 
@@ -20,6 +20,7 @@ struct Variant<'t> {
     ident: Ident,
     name: String,
     blank: bool,
+    other: bool,
     content: Content<'t>,
 }
 
@@ -112,6 +113,7 @@ pub fn expand(target: &Target, data: DataEnum) -> Result<TokenStream> {
             ident,
             name,
             blank: own.blank.is_some(),
+            other: own.other,
             content,
         });
     }
@@ -273,12 +275,22 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
         Form::Tagged | Form::Adjacent => quote!(Object),
         Form::Untagged => quote!(None),
     };
-    let held = variants.iter().map(|variant| held(target, variant));
+    let held = variants.iter().map(|variant| held(target, form, variant));
+    let other = match variants.iter().position(|variant| variant.other) {
+        Some(at) => Literal::usize_unsuffixed(at).into_token_stream(),
+        None => quote!(#lib::NONE),
+    };
     let shape = match form {
-        Form::Plain => target.shape("Members", quote!(const { &[#(#names),*] })),
+        Form::Plain => target.shape("Members", quote!(const { &[#(#names),*] }, #other)),
         Form::Tagged | Form::Adjacent => {
             let tag = target.attrs.tag();
             let content = target.attrs.content().map_or(String::new(), LitStr::value);
+            let json = match (&target.attrs.serde_tag, &target.attrs.serde_content) {
+                (None, _) => quote!(External),
+                (Some(_), None) => quote!(Internal),
+                (Some(_), Some(_)) => quote!(Adjacent),
+            };
+            let closed = target.attrs.closed;
             target.shape(
                 "Union",
                 quote! {
@@ -288,6 +300,9 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
                             content: #content,
                             names: &[#(#names),*],
                             variants: const { &[#(#held),*] },
+                            form: #lib::Form::#json,
+                            other: #other,
+                            closed: #closed,
                         }
                     }
                 },
@@ -576,20 +591,20 @@ fn content(target: &Target, variants: &[Variant]) -> (Option<TokenStream>, Vec<T
 }
 
 /// What a variant holds, as data.
-fn held(target: &Target, variant: &Variant) -> TokenStream {
+fn held(target: &Target, form: &Form, variant: &Variant) -> TokenStream {
     let lib = &target.lib;
     match &variant.content {
         Content::Unit => quote!(#lib::Variant::Unit),
         Content::Newtype(ty) => {
-            let get = target.get(ty);
-            quote!(#lib::Variant::One(#get))
+            quote!(#lib::Variant::One(#lib::asked::<#ty, __HyperflyUse>()))
         }
         Content::Tuple(types) => {
             let get = target.get(&quote!((#(#types),*)));
             quote!(#lib::Variant::One(#get))
         }
         Content::Record(record) => {
-            let data = record.data();
+            let rules = record.rules(target.attrs.closed, *form != Form::Untagged);
+            let data = record.data(rules);
             quote!(#lib::Variant::Record(#data))
         }
     }

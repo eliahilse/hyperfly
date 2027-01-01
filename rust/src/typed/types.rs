@@ -2,7 +2,7 @@
 
 use super::derive::{entries, flags, Blank, Missing, Part, DONE};
 use super::schema::Of;
-use super::shape::{ForSchema, Record};
+use super::shape::{always, ForSchema, ForValue, Record, CLOSED, LISTED};
 use super::view::Via;
 use super::{
     hash, Class, Encode, Entries, Fields, Get, Items, ReadFields, Reader, Ref, Shape, Struct,
@@ -107,7 +107,7 @@ impl Encode for f32 {
     type Identity = Self;
 
     fn hyperfly_shape<U: Use>() -> &'static Shape {
-        &Shape::Float
+        &Shape::Single
     }
     fn view(&self) -> Ref<'_> {
         Ref::Float(f64::from(*self))
@@ -191,6 +191,8 @@ macro_rules! pointers {
             const MAY_MISS: bool = T::MAY_MISS;
             const NULLABLE: bool = T::NULLABLE;
             const OWN_NULL: bool = T::OWN_NULL;
+            const HYPERFLY_ASKED: bool = T::HYPERFLY_ASKED;
+            const HYPERFLY_OPTION: bool = T::HYPERFLY_OPTION;
             type Identity = T::Identity;
 
             fn hyperfly_shape<U: Use>() -> &'static Shape {
@@ -210,7 +212,7 @@ macro_rules! pointers {
         impl<$($life,)? T: Fields $(+ $clone)?> Fields for $type {
             const NAMES: &'static [&'static str] = T::NAMES;
             const TABLE: &'static Table = T::TABLE;
-            const TYPES: [&'static [Get]; 1] = T::TYPES;
+            const TYPES: [&'static [Get]; 2] = T::TYPES;
 
             fn as_struct(&self) -> &dyn Struct {
                 T::as_struct(self)
@@ -308,6 +310,7 @@ impl<T: Encode> Encode for Option<T> {
     };
     const NULLABLE: bool = !T::OWN_NULL;
     const OWN_NULL: bool = T::OWN_NULL;
+    const HYPERFLY_OPTION: bool = true;
     type Identity = Of<Option<()>, T::Identity>;
 
     fn hyperfly_shape<U: Use>() -> &'static Shape {
@@ -923,6 +926,9 @@ impl<T: Encode> Encode for Range<T> {
                         names: Self::NAMES,
                         types: Self::TYPES[U::AT],
                         table: Self::TABLE,
+                        hidden: &[],
+                        rules: CLOSED | LISTED,
+                        least: 2,
                     }
                 },
             )
@@ -955,10 +961,14 @@ impl<T: Encode> Fields for Range<T> {
     const NAMES: &'static [&'static str] = &["start", "end"];
     const TABLE: &'static Table =
         &Table::new(&entries::<2>(&range_parts::<T>()), &range_parts::<T>());
-    const TYPES: [&'static [Get]; 1] = [&[
-        T::hyperfly_shape::<ForSchema>,
-        T::hyperfly_shape::<ForSchema>,
-    ]];
+    const TYPES: [&'static [Get]; 2] = [
+        &[
+            T::hyperfly_shape::<ForSchema>,
+            T::hyperfly_shape::<ForSchema>,
+        ],
+        // serde asks for both, whatever their type is.
+        &[always::<T, ForValue>, always::<T, ForValue>],
+    ];
 
     fn as_struct(&self) -> &dyn Struct {
         self
