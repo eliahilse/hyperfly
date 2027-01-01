@@ -1618,3 +1618,37 @@ fn bytes_are_what_serde_json_makes_of_them() {
         );
     }
 }
+
+/// Strings that come after a variant was given up have to find their place among any number of
+/// strings before it.
+#[test]
+fn strings_are_found_after_a_variant_that_did_not_fit() {
+    #[derive(Typed, Debug, PartialEq)]
+    #[serde(untagged)]
+    enum Id {
+        Both { name: String, number: u8 },
+        Many(Vec<String>),
+    }
+    #[derive(Typed, Debug, PartialEq)]
+    struct List {
+        before: Vec<String>,
+        id: Id,
+        after: Vec<String>,
+    }
+    for count in 0..70 {
+        let strings = |kind: &str| -> Vec<String> {
+            // Each of them twice, the second time as a reference.
+            (0..count * 2)
+                .map(|at| format!("{kind} {}", at % count))
+                .collect()
+        };
+        let list = List {
+            before: strings("before"),
+            id: Id::Many(vec!["new".into(), "before 0".into()]),
+            after: strings("after"),
+        };
+        let value =
+            json!({ "before": list.before, "id": ["new", "before 0"], "after": list.after });
+        assert_eq!(from_value::<List>(&value).unwrap(), list, "{count}");
+    }
+}
