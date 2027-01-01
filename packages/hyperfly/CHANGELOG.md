@@ -1,5 +1,11 @@
 # hyperfly
 
+## 1.1.2
+
+### Patch Changes
+
+- a3c6105: Make readers, writers and codecs of the `pooled` plan about five times faster to create for schemas with many definitions: each definition is set up when its first value comes.
+
 ## 1.1.1
 
 ### Patch Changes
