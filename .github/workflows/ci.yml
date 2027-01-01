@@ -185,8 +185,20 @@ jobs:
 
       - run: cargo test --manifest-path rust/Cargo.toml --all-features --lib --tests -- ${{ matrix.skip }}
 
+      # WebAssembly has one thread and takes five minutes for the proof, so a pull request runs it
+      # there only when it changes what is proven
+      - id: proof
+        run: |
+          if [ "$CARGO_BUILD_TARGET" = wasm32-wasip1 ] && [ -n "$GITHUB_BASE_REF" ]; then
+            git fetch --quiet --depth=1 origin "$GITHUB_BASE_REF"
+            if git diff --quiet FETCH_HEAD HEAD -- rust/src/simd.rs .github/workflows/ci.yml; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
       # every row of up to three bytes, and of four where four can be right, against the standard library
-      - run: cargo test --manifest-path rust/Cargo.toml --release --lib -- --ignored
+      - if: steps.proof.outputs.skip != 'true'
+        run: cargo test --manifest-path rust/Cargo.toml --release --lib -- --ignored
 
   # the library builds on the rust-version Cargo.toml declares; the dev-dependencies need a newer toolchain
   rust-msrv:
