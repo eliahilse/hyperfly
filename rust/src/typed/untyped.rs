@@ -3,6 +3,13 @@
 //! them once for each kind of value it uses, and nothing for the others.
 
 use crate::value::Value;
+use crate::wire::{INT_MAX, INT_MIN};
+
+/// The integer a float is, inside the wire's domain.
+pub(super) fn whole(value: f64) -> Option<i64> {
+    let whole = value as i64;
+    (whole as f64 == value && (INT_MIN..=INT_MAX).contains(&whole)).then_some(whole)
+}
 
 /// A value that says itself what it is: [`hyperfly_core::Value`](crate::Value), or
 /// `serde_json::Value` with the feature `serde_json`.

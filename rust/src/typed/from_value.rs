@@ -6,7 +6,7 @@ use super::shape::{
     ForValue, Form, Get, Kind, Record, Shape, Union, Variant, CLOSED, LISTED, UNSURE,
 };
 use super::table::{NEEDED, NULLABLE, OPTIONAL};
-use super::untyped::{Look, Tree, Untyped};
+use super::untyped::{whole, Look, Tree, Untyped};
 use super::write::Writer;
 use super::Typed;
 use crate::wire::{Error, ErrorCode, Limits, Result, INT_MAX, INT_MIN};
@@ -335,8 +335,17 @@ impl Walker<'_> {
                 self.value(inner(), value)
             }
             (Shape::Json, _) => self.json(value),
-            (Shape::Number, Look::Signed(_) | Look::Unsigned(_) | Look::Float(_)) => {
-                self.json(value)
+            (Shape::Number, Look::Signed(value)) => match value {
+                INT_MIN..=INT_MAX => self.float(value as f64),
+                _ => Err(self.beyond()),
+            },
+            (Shape::Number, Look::Unsigned(_)) => Err(self.beyond()),
+            (Shape::Number, Look::Float(value)) => {
+                // The reader takes a whole number for an integer, unless this comes first.
+                if whole(value).is_some() {
+                    self.float(-0.0)?;
+                }
+                self.float(value)
             }
             (Shape::Bool, Look::Bool(value)) => {
                 self.out.out.push(value.into());

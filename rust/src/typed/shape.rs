@@ -225,6 +225,7 @@ pub const fn types<T, U: Use, const N: usize>(
     fn none() -> &'static Shape {
         &Shape::Bool
     }
+    #[allow(clippy::extra_unused_type_parameters)] // The message of the compiler names `T`.
     fn refused<T, U: Use>() -> &'static Shape {
         const {
             assert!(

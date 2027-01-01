@@ -46,7 +46,7 @@ pub enum Ref<'a> {
     /// A `json`, as the only item: `Null`, `Bool`, `Signed` for an integer, `Float` for any other
     /// number, `Str`, `List` or `Map`, whose own items are `Json` again. The encoder refuses
     /// everything else, `Unsigned` and `Unfit` included, which stand for integers outside `i64`.
-    Json(&'a dyn Json),
+    Json(&'a dyn Items),
 }
 
 /// The fields of a struct.
@@ -64,14 +64,6 @@ pub trait Items {
     fn count(&self) -> usize;
     /// The element at `index`, which is below [`Self::count`].
     fn item(&self, index: usize) -> Ref<'_>;
-}
-
-/// A value of free JSON.
-pub trait Json {
-    /// The value, where a float that is a whole number is an integer.
-    fn item(&self, _: usize) -> Ref<'_>;
-    /// The value, where it is a float.
-    fn exact(&self) -> Ref<'_>;
 }
 
 /// The entries of a map.

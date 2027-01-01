@@ -1,24 +1,10 @@
 //! [`Encode`] and [`Typed`] for the values of `serde_json` (feature `serde_json`).
 
-use super::untyped::{Look, Tree, Untyped};
-use super::view::{Json, Via};
-use super::{Class, Encode, Entries, Reader, Ref, Shape, Typed, Use};
+use super::untyped::{whole, Look, Tree, Untyped};
+use super::view::Via;
+use super::{Class, Encode, Entries, Items, Reader, Ref, Shape, Typed, Use};
 use crate::wire::{ErrorCode, INT_MAX, INT_MIN};
 use serde_json::{map::Entry, Map, Number, Value};
-
-/// The integer a float is, inside the wire's domain.
-fn whole(value: f64) -> Option<i64> {
-    let whole = value as i64;
-    (whole as f64 == value && (INT_MIN..=INT_MAX).contains(&whole)).then_some(whole)
-}
-
-/// The number JSON text would have given: an integer when the value is one.
-fn number(value: f64) -> Number {
-    match whole(value) {
-        Some(value) => value.into(),
-        None => Number::from_f64(value).unwrap_or_else(|| 0.into()),
-    }
-}
 
 /// Reads as a `float64`. Outside of messages it is free JSON, which keeps integers apart.
 impl Typed for Number {
@@ -27,12 +13,16 @@ impl Typed for Number {
     }
     #[inline(never)]
     fn read(&mut self, reader: &mut Reader<'_>) {
-        *self = match reader.exact {
-            false => number(reader.float()),
-            true => match read(reader) {
-                Value::Number(number) => number,
-                _ => 0.into(),
-            },
+        let mut value = reader.float();
+        // No message has a negative zero; outside of one it says that a float follows.
+        let float = value.to_bits() == (-0.0f64).to_bits();
+        if float {
+            value = reader.float();
+        }
+        // The number JSON text would have given: an integer when the value is one.
+        *self = match whole(value) {
+            Some(value) if !float => value.into(),
+            _ => Number::from_f64(value).unwrap_or_else(|| 0.into()),
         };
     }
 }
@@ -45,19 +35,22 @@ impl Encode for Number {
         &Shape::Number
     }
     fn view(&self) -> Ref<'_> {
-        Ref::Via(self, 0)
+        match view(self) {
+            // An integer that binary64 may not hold is refused, not rounded.
+            Ref::Signed(value) if (INT_MIN..=INT_MAX).contains(&value) => match self.is_f64() {
+                false => Ref::Float(value as f64),
+                true => Ref::Via(self, 0),
+            },
+            other => other,
+        }
     }
 }
 
+/// A float that is a whole number shows itself as such, which tells [`to_value`](super::to_value())
+/// that it is no integer.
 impl Via for Number {
-    /// The number 0 asks for what a message holds, and any other one for the number as it is.
-    fn with(&self, number: usize, visit: &mut dyn FnMut(Ref<'_>)) {
-        visit(match view(self) {
-            _ if number != 0 => exact(self),
-            // An integer that binary64 may not hold is refused, not rounded.
-            Ref::Signed(value) if (INT_MIN..=INT_MAX).contains(&value) => Ref::Float(value as f64),
-            other => other,
-        });
+    fn with(&self, _: usize, visit: &mut dyn FnMut(Ref<'_>)) {
+        visit(exact(self));
     }
 }
 
@@ -204,17 +197,17 @@ impl Entries for Map<String, Value> {
     }
 }
 
-impl Json for Value {
-    fn item(&self, _: usize) -> Ref<'_> {
-        match self {
-            Value::Number(number) => view(number),
-            other => other.exact(),
-        }
+/// The item number 0 is the value as a message holds it, where a whole float is an integer. Number 1
+/// is the value as it is.
+impl Items for Value {
+    fn count(&self) -> usize {
+        1
     }
-    fn exact(&self) -> Ref<'_> {
+    fn item(&self, index: usize) -> Ref<'_> {
         match self {
             Value::Null => Ref::Null,
             Value::Bool(value) => Ref::Bool(*value),
+            Value::Number(number) if index == 0 => view(number),
             Value::Number(number) => exact(number),
             Value::String(text) => Ref::Str(text),
             Value::Array(items) => Ref::List(items),

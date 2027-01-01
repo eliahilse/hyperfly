@@ -329,7 +329,7 @@ fn a_field_may_be_missing_or_null_where_serde_says_so() {
         "maybe": 1, "clear": 2, "boxed": 3, "nine": 4, "lost": [5], "fine": 6,
         "defaults": {"a": 1, "b": "b", "c": 3, "e": 1.5}, "range": {"start": 1, "end": null}
     });
-    explore::<Missing>(&[sample.clone()], &[ErrorCode::Required]);
+    explore::<Missing>(std::slice::from_ref(&sample), &[ErrorCode::Required]);
     let without = |name: &str| {
         let mut sample = sample.clone();
         sample.as_object_mut().unwrap().remove(name);
@@ -577,7 +577,7 @@ fn free_json_keeps_its_numbers() {
         "any": {"a": 5.0, "b": [5, -0.0, 0.5, null, {"c": "d"}]}, "option": [1.0],
         "number": 5.0, "object": {"z": 1e300, "a": 1}, "list": [null, true, "t"]
     });
-    explore::<Free>(&[sample.clone()], &[]);
+    explore::<Free>(std::slice::from_ref(&sample), &[]);
     let free: Free = from_value(&sample).unwrap();
     assert_eq!(text(&free), text(&sample));
     // A message makes an integer of a whole float, and zero of negative zero.

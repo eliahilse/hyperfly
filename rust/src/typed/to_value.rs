@@ -4,7 +4,7 @@
 use super::from_value::{at_field, at_index, at_key, error, DEPTH};
 use super::shape::{ForValue, Form, Get, Record, Shape, Union, Variant};
 use super::table::INDEX;
-use super::untyped::{Tree, Untyped};
+use super::untyped::{whole, Tree, Untyped};
 use super::view::{Ref, Struct};
 use super::Encode;
 use crate::wire::{ErrorCode, Result};
@@ -87,22 +87,24 @@ impl Maker {
                 Some(value) => value,
                 None => return self.fail(ErrorCode::Range),
             },
-            Ref::Float(value) => match shape {
-                Shape::Single => V::single(value as f32),
+            Ref::Float(value) => match (shape, whole(value)) {
+                (Shape::Single, _) => V::single(value as f32),
+                (Shape::Number, Some(value)) => V::signed(value),
                 _ => V::float(value),
             },
             Ref::Str(value) => V::str(value),
             Ref::Bytes(value) => V::bytes(value),
             Ref::Some(value) => return self.value(shape, value.item(0)),
-            Ref::Json(value) => return self.value(shape, value.exact()),
+            Ref::Json(value) => return self.value(shape, value.item(1)),
             Ref::Via(owner, number) => {
-                let number = match shape {
-                    // As it is, and not as a message holds it.
-                    Shape::Number => 1,
-                    _ => number,
-                };
                 let mut made = None;
-                owner.with(number, &mut |value| made = self.value(shape, value));
+                owner.with(number, &mut |value| {
+                    made = match (shape, value) {
+                        // The number says that it is a float.
+                        (Shape::Number, Ref::Float(value)) => Some(V::float(value)),
+                        _ => self.value(shape, value),
+                    }
+                });
                 return made;
             }
             Ref::List(items) | Ref::Fixed(items) => {
