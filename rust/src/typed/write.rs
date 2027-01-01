@@ -25,6 +25,9 @@ struct Block {
     /// The ends of the first strings; all ends are in `ends` once there are more.
     few: [usize; FEW],
     ends: Vec<usize>,
+    /// The hashes of the strings in `ends`, so that a table that grows does not go through the text
+    /// again.
+    hashes: Vec<u32>,
     /// An open-addressed table of string numbers plus one, a power of two in size.
     slots: Vec<u32>,
 }
@@ -66,7 +69,7 @@ fn same(mut a: &[u8], mut b: &[u8]) -> bool {
 }
 
 impl Block {
-    fn hash(mut text: &[u8]) -> usize {
+    fn hash(mut text: &[u8]) -> u32 {
         const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
         let mix = |hash: u64, word: u64| {
             let hash = (hash ^ word).wrapping_mul(ODD);
@@ -78,7 +81,7 @@ impl Block {
             text = rest;
         }
         // A product carries a difference upwards only, so the slot comes from its upper half.
-        (mix(hash, tail(text)).wrapping_mul(ODD) >> 32) as usize
+        (mix(hash, tail(text)).wrapping_mul(ODD) >> 32) as u32
     }
 
     /// The text of the string `number` of those that end at `ends`.
@@ -89,49 +92,64 @@ impl Block {
             .unwrap_or_default()
     }
 
-    /// The slot that holds `text`, or the free one where it belongs.
-    fn slot(&self, text: &[u8]) -> usize {
+    /// The first slot for a hash that is free or holds the number of the string asked for.
+    #[inline(always)]
+    fn slot(&self, hash: u32, is: impl Fn(usize) -> bool) -> usize {
         let mask = self.slots.len() - 1;
-        let mut at = Block::hash(text) & mask;
-        loop {
+        let mut at = hash as usize & mask;
+        for step in 0.. {
+            debug_assert!(step <= mask, "no slot of the table is free");
             match self.slots.get(at) {
-                Some(&number)
-                    if number != 0 && !same(self.string(&self.ends, number as usize - 1), text) =>
-                {
-                    at = (at + 1) & mask;
-                }
-                _ => return at,
+                Some(&number) if number != 0 && !is(number as usize - 1) => at = (at + 1) & mask,
+                _ => break,
             }
+        }
+        at
+    }
+
+    /// Makes a table with room for as many strings again as there are.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        if self.ends.len() < FEW {
+            self.ends = self.few.to_vec();
+            let hashes = (0..FEW).map(|number| Block::hash(self.string(&self.ends, number)));
+            self.hashes = hashes.collect();
+        }
+        // The count is any number after an undo, and a mask takes a power of two.
+        self.slots = vec![0; (self.count * 4).next_power_of_two()];
+        for number in 0..self.hashes.len() {
+            // No two of them are equal.
+            let at = self.slot(self.hashes[number], |_| false);
+            self.slots[at] = number as u32 + 1;
         }
     }
 
     /// The number of `text` among the strings, or `None` after adding it to them.
     fn known(&mut self, text: &[u8]) -> Option<usize> {
         let count = self.count;
+        let end = self.text.len() + text.len();
         if count < FEW {
             let known = (0..count).find(|&number| same(self.string(&self.few, number), text));
             if known.is_some() {
                 return known;
             }
-            self.few[count] = self.text.len() + text.len();
+            self.few[count] = end;
         } else {
-            if count == FEW {
-                self.ends = self.few.to_vec();
-            }
             if count * 2 >= self.slots.len() {
-                // The count is any number after an undo, and a mask takes a power of two.
-                self.slots = vec![0; (count * 4).next_power_of_two()];
-                for number in 0..count {
-                    let at = self.slot(self.string(&self.ends, number));
-                    self.slots[at] = number as u32 + 1;
-                }
+                self.grow();
             }
-            let at = self.slot(text);
+            let hash = Block::hash(text);
+            let at = self.slot(hash, |number| {
+                self.hashes.get(number) == Some(&hash)
+                    && same(self.string(&self.ends, number), text)
+            });
             if self.slots[at] != 0 {
                 return Some(self.slots[at] as usize - 1);
             }
             self.slots[at] = count as u32 + 1;
-            self.ends.push(self.text.len() + text.len());
+            self.ends.push(end);
+            self.hashes.push(hash);
         }
         self.count += 1;
         self.text.extend_from_slice(text);
@@ -166,6 +184,7 @@ impl<'l> Writer<'l> {
                 count: 0,
                 few: [0; FEW],
                 ends: Vec::new(),
+                hashes: Vec::new(),
                 slots: Vec::new(),
             },
             depth: 0,
@@ -194,6 +213,7 @@ impl<'l> Writer<'l> {
         self.block.count = count;
         self.block.text.truncate(text);
         self.block.ends.truncate(count);
+        self.block.hashes.truncate(count);
         // The next string that looks for its slot fills the table again.
         self.block.slots.clear();
     }
@@ -469,7 +489,7 @@ mod tests {
             .filter(|(_, number)| **number != 0);
         let detours = detours.map(|(at, number)| {
             let text = block.string(&block.ends, *number as usize - 1);
-            at.wrapping_sub(Block::hash(text)) & mask
+            at.wrapping_sub(Block::hash(text) as usize) & mask
         });
         (count, detours.sum())
     }
@@ -528,6 +548,70 @@ mod tests {
                 };
                 check("two bytes", &mut (0..1 << 12).map(two));
             }
+        }
+    }
+
+    /// Strings that are numbers, and what the block must say about them.
+    #[derive(Clone, Default)]
+    struct Model(Vec<usize>);
+
+    impl Model {
+        fn put(&mut self, writer: &mut Writer<'_>, number: usize) {
+            let known = self.0.iter().position(|one| *one == number);
+            let text = format!("string {number}");
+            assert_eq!(writer.block.known(text.as_bytes()), known, "{number}");
+            if known.is_none() {
+                self.0.push(number);
+            }
+            let size = writer.block.slots.len();
+            assert!(size == 0 || (size.is_power_of_two() && self.0.len() < size));
+        }
+
+        /// Puts these strings and takes them back, with other ones put and taken back on the way.
+        fn tried(&self, writer: &mut Writer<'_>, numbers: std::ops::Range<usize>, deep: usize) {
+            let (mark, mut inside) = (writer.mark(), self.clone());
+            for number in numbers.clone() {
+                inside.put(writer, number);
+                if deep > 0 && number % 3 == 0 {
+                    inside.tried(writer, number + 1..numbers.end + 2, deep - 1);
+                }
+            }
+            writer.undo(mark);
+        }
+    }
+
+    #[test]
+    fn strings_are_found_after_any_undo() {
+        let limits = Limits::default();
+        for count in 0..=130 {
+            // All strings at once behind and before undos that take back none, some or many.
+            for more in [0, 1, 2, 7, 8, 9, count, 2 * count + 1] {
+                let mut out = Vec::new();
+                let mut writer = Writer::new(&limits, &mut out);
+                let mut model = Model::default();
+                model.tried(&mut writer, 0..more, 0);
+                (0..count).for_each(|number| model.put(&mut writer, number));
+                for _ in 0..3 {
+                    model.tried(&mut writer, count / 2..count + more, 0);
+                }
+                (0..count + more).for_each(|number| model.put(&mut writer, number));
+            }
+        }
+        for count in 0..=40 {
+            let mut out = Vec::new();
+            let mut writer = Writer::new(&limits, &mut out);
+            let mut model = Model::default();
+            for number in 0..count {
+                // An undo after every string, with undos inside.
+                model.put(&mut writer, number);
+                model.tried(&mut writer, number..number + 9, 2);
+            }
+            // Back to nothing.
+            writer.undo([0; 3]);
+            let mut model = Model::default();
+            (0..count)
+                .rev()
+                .for_each(|number| model.put(&mut writer, number));
         }
     }
 }
