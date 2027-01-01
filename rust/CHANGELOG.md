@@ -1,5 +1,12 @@
 # @hyperfly/rust
 
+## 1.2.2
+
+### Patch Changes
+
+- 4fe6d42: Writing with `TypedCodec` and reading with `typed::from_value` now take time in proportion to the value, whatever strings it holds and however many untagged enums try a second variant. Some values took minutes before.
+- 4fe6d42: Reading and writing with `TypedCodec` is faster, and several times as fast for long lists of numbers and for text that is not ASCII. WebAssembly builds that turn `simd128` on gain most with such text.
+
 ## 1.2.1
 
 ### Patch Changes
