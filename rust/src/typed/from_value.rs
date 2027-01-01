@@ -684,6 +684,10 @@ impl Walker<'_> {
         self.enter()?;
         let step = match (variant, content.look()) {
             (Variant::Unit, _) => self.held(variant, Some(content)),
+            // serde reads a struct from a list here only inside some other types.
+            (Variant::Record(_), Look::List(_)) => {
+                self.refuse(ErrorCode::Type, "the struct is not read from a list")
+            }
             _ if !union.content.is_empty() => self.held(variant, Some(content)),
             (_, look) => {
                 let source = match look {

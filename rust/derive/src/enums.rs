@@ -603,16 +603,7 @@ fn held(target: &Target, form: &Form, variant: &Variant) -> TokenStream {
             quote!(#lib::Variant::One(#get))
         }
         Content::Record(record) => {
-            let closed = target.attrs.closed;
-            let rules = match (form, &target.attrs.serde_tag) {
-                // Whether serde reads a list depends on where the enum stands.
-                (Form::Tagged | Form::Adjacent, None) => {
-                    let rules = record.rules(closed, false);
-                    quote!(#rules | #lib::UNSURE)
-                }
-                (Form::Tagged, Some(_)) => record.rules(closed, true),
-                _ => record.rules(closed, false),
-            };
+            let rules = record.rules(target.attrs.closed, *form == Form::Tagged);
             let data = record.data(rules);
             quote!(#lib::Variant::Record(#data))
         }

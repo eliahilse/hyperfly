@@ -268,7 +268,7 @@ fn a_tag_of_hyperfly_is_the_same_code_as_one_of_serde() {
                     Err(error) => panic!("{error}: {source}"),
                 }
             };
-            assert_eq!(code("hyperfly"), code("serde"));
+            assert_eq!(in_serde_form(&code("hyperfly"), words), code("serde"));
         }
     }
     let borrowed = r#"enum E<'a> { A(&'a str), B { b: &'a [X] } }"#;
@@ -277,7 +277,21 @@ fn a_tag_of_hyperfly_is_the_same_code_as_one_of_serde() {
             r#"#[{family}(tag = "t", content = "c")] {borrowed}"#
         ))
     };
-    assert_eq!(code("hyperfly").unwrap(), code("serde").unwrap());
+    assert_eq!(
+        in_serde_form(&code("hyperfly").unwrap(), "content"),
+        code("serde").unwrap()
+    );
+}
+
+/// The code of an enum with a tag of hyperfly, with the form that the same words of serde give its
+/// JSON in the one place that says it.
+fn in_serde_form(code: &str, words: &str) -> String {
+    let form = match words.contains("content") {
+        true => "Form :: Adjacent",
+        false => "Form :: Internal",
+    };
+    assert_eq!(code.matches("Form :: External").count(), 1, "{code}");
+    code.replace("Form :: External", form)
 }
 
 #[test]
