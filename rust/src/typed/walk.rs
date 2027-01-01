@@ -86,7 +86,7 @@ fn written(entry: u16, field: Ref<'_>, visit: &mut dyn FnMut(Ref<'_>)) {
 
 fn step(value: Ref<'_>, visit: &mut dyn FnMut(Event<'_>)) {
     match value {
-        Ref::Absent | Ref::Null | Ref::Unfit => visit(Event::Null),
+        Ref::Absent | Ref::Null | Ref::Unfit | Ref::Twice => visit(Event::Null),
         Ref::Bool(value) => visit(Event::Bool(value)),
         Ref::Unsigned(value) => visit(Event::Unsigned(value)),
         Ref::Signed(value) => visit(Event::Signed(value)),

@@ -91,6 +91,10 @@ static UNBOUNDED: Limits = Limits {
 /// A [`hyperfly_core::Value`](crate::Value) can hold an object with the same name twice. That is the
 /// error [`ErrorCode::Duplicate`], unless the type has no such field. A type with a hand-written
 /// `Deserialize` is read as its attributes say, which nothing can compare with the code.
+///
+/// An untagged enum is tried one variant after the other, as in serde. When such enums contain
+/// themselves, a value made for it can take a time that doubles with every level, so for values from
+/// outside keep to enums with a tag or to a small depth.
 pub fn from_value<T: Typed>(value: &impl Untyped) -> Result<T> {
     from_value_with_depth(value, DEPTH)
 }

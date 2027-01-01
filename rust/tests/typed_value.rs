@@ -588,6 +588,50 @@ fn free_json_keeps_its_numbers() {
     assert_eq!(text(&back), r#"{"a":5,"b":[5,0,0.5,null,{"c":"d"}]}"#);
 }
 
+/// The same types with each of the two values for free JSON.
+#[derive(Typed, Debug, PartialEq, Clone)]
+struct Holder<T> {
+    any: T,
+    option: Option<T>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[hyperfly(keep_null)]
+    kept: Option<T>,
+    map: BTreeMap<String, T>,
+    list: Vec<Option<T>>,
+}
+
+#[test]
+fn both_kinds_of_free_json_are_one_in_a_message() {
+    use hyperfly_core::typed::TypedCodec;
+    let codecs = (
+        TypedCodec::<Holder<Value>>::new(Default::default()).unwrap(),
+        TypedCodec::<Holder<Plain>>::new(Default::default()).unwrap(),
+    );
+    assert_eq!(codecs.0.fingerprint(), codecs.1.fingerprint());
+    let any = json!({"b": [1, 2.5, 5.0, null, true], "a": {"z": "t", "": {}}});
+    for sample in [
+        json!({"any": any, "option": any, "kept": null, "map": {"k": any}, "list": [any, null]}),
+        json!({"any": null, "option": null, "map": {}, "list": []}),
+    ] {
+        let serde: Holder<Value> = from_value(&sample).unwrap();
+        let own: Holder<Plain> = from_value(&sample).unwrap();
+        assert_eq!(own, from_value(&plain(&sample)).unwrap());
+        assert_eq!(own.kept.is_some(), sample.get("kept").is_some());
+        let (one, other) = (
+            codecs.0.encode(&serde).unwrap(),
+            codecs.1.encode(&own).unwrap(),
+        );
+        assert_eq!(one, other);
+        // Each reads what the other has written.
+        let (serde, own) = (
+            codecs.0.decode(&other).unwrap(),
+            codecs.1.decode(&one).unwrap(),
+        );
+        let (one, other): (Value, Value) = (to_value(&serde).unwrap(), to_value(&own).unwrap());
+        assert_eq!(one.to_string(), other.to_string());
+    }
+}
+
 #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
 #[serde(try_from = "u8", into = "u8")]
 struct Level(u8);

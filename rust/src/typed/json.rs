@@ -1,5 +1,6 @@
 //! [`Encode`] and [`Typed`] for the values of `serde_json` (feature `serde_json`).
 
+use super::free::{read, Free};
 use super::untyped::{whole, Look, Tree, Untyped};
 use super::view::Via;
 use super::{Class, Encode, Entries, Items, Reader, Ref, Shape, Typed, Use};
@@ -105,37 +106,9 @@ impl Encode for Value {
     }
 }
 
-fn read(reader: &mut Reader<'_>) -> Value {
-    match reader.byte() {
-        0 => Value::Null,
-        1 => Value::Bool(false),
-        2 => Value::Bool(true),
-        3 => Value::Number(reader.signed(INT_MIN, INT_MAX).into()),
-        4 => {
-            let value = reader.float();
-            if whole(value).is_some() && !reader.exact {
-                reader.fail(ErrorCode::Float);
-            }
-            Value::Number(Number::from_f64(value).unwrap_or_else(|| 0.into()))
-        }
-        5 => Value::String(reader.str().to_owned()),
-        6 => {
-            let count = reader.items();
-            let mut items = Vec::with_capacity(reader.room(count, size_of::<Value>()));
-            for _ in 0..count {
-                if !reader.child() {
-                    break;
-                }
-                items.push(read(reader));
-            }
-            reader.leave();
-            Value::Array(items)
-        }
-        7 => Value::Object(read_object(reader)),
-        _ => {
-            reader.fail(ErrorCode::Marker);
-            Value::Null
-        }
+impl Free for Value {
+    fn read_entries(reader: &mut Reader<'_>) -> Self::Entries {
+        read_object(reader)
     }
 }
 
@@ -250,30 +223,37 @@ impl Tree for Value {
         (object.get(name), false)
     }
 
+    // Inlined, these leave the reader of free JSON as small as if it named the type.
+    #[inline(always)]
     fn null() -> Self {
         Value::Null
     }
+    #[inline(always)]
     fn bool(value: bool) -> Self {
         Value::Bool(value)
     }
+    #[inline(always)]
     fn signed(value: i64) -> Self {
         Value::Number(value.into())
     }
     fn unsigned(value: u64) -> Option<Self> {
         Some(Value::Number(value.into()))
     }
+    #[inline(always)]
     fn float(value: f64) -> Self {
         value.into()
     }
     fn single(value: f32) -> Self {
         value.into()
     }
+    #[inline(always)]
     fn str(value: &str) -> Self {
         Value::String(value.to_owned())
     }
     fn bytes(value: &[u8]) -> Self {
         Value::Array(value.iter().map(|byte| (*byte).into()).collect())
     }
+    #[inline(always)]
     fn list(items: Vec<Self>) -> Self {
         Value::Array(items)
     }
@@ -283,6 +263,7 @@ impl Tree for Value {
     fn insert(object: &mut Self::Entries, name: &str, value: Self) {
         object.insert(name.to_owned(), value);
     }
+    #[inline(always)]
     fn object(object: Self::Entries) -> Self {
         Value::Object(object)
     }

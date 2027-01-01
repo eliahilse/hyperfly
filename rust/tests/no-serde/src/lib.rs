@@ -129,6 +129,31 @@ fn messages_need_no_serde_either() {
     assert_eq!(codec.decode(&bytes).unwrap(), page);
 }
 
+/// Fields that hold any JSON.
+#[derive(Typed, Debug, PartialEq, Clone)]
+struct Note {
+    any: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    more: Vec<Value>,
+}
+
+#[test]
+fn free_json_needs_no_serde_either() {
+    let any = object([
+        ("z", Value::Array(vec![Value::Null, Value::Float(5.0)])),
+        ("a", text("b")),
+    ]);
+    let value = object([("any", any), ("more", Value::Array(vec![Value::Int(1)]))]);
+    let note: Note = from_value(&value).unwrap();
+    assert_eq!(to_value::<Value>(&note).unwrap(), value);
+    let codec = TypedCodec::<Note>::new(Limits::default()).unwrap();
+    let read = codec.decode(&codec.encode(&note).unwrap()).unwrap();
+    // A message has no 5.0 in free JSON.
+    let items = Value::Array(vec![Value::Null, Value::Int(5)]);
+    assert_eq!(read.any, object([("z", items), ("a", text("b"))]));
+    assert_eq!(read.more, note.more);
+}
+
 #[test]
 fn an_error_names_the_place() {
     let (value, _) = page();

@@ -60,6 +60,7 @@
 mod codec;
 #[doc(hidden)]
 pub mod derive;
+mod free;
 mod from_value;
 #[cfg(feature = "serde_json")]
 mod json;

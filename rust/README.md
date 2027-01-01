@@ -231,8 +231,11 @@ With the `serde_json` feature they take and give a `serde_json::Value` too.
 `from_value` gives what `serde_json::from_value` gives, or an error with its
 place, such as `$.blocks[3].width`. Its documentation lists the differences.
 
-The `serde_json` feature adds `serde_json::Number` as a `float64`, `Value` as a
-`json` and `Map<String, Value>` as a map of them. An integral `Number` reads
+A field of the type `hyperfly_core::Value` is free JSON, the `json` of a schema.
+It holds everything but bytes, and an object with a name twice is refused.
+
+The `serde_json` feature adds `serde_json::Number` as a `float64`, its `Value`
+as a `json` too and `Map<String, Value>` as a map of them. An integral `Number` reads
 back as an integer, as it does from JSON text. The `indexmap` feature adds
 `IndexMap` as a map that keeps its order.
 

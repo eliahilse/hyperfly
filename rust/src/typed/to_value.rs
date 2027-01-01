@@ -59,6 +59,7 @@ pub fn to_value_with_depth<V: Untyped>(value: &impl Encode, depth: u32) -> Resul
             let why = match maker.code {
                 ErrorCode::Depth => "lists and objects nest too deep",
                 ErrorCode::Range => "the integer has no place in the value",
+                ErrorCode::Duplicate => "the key is there twice",
                 _ => "the value cannot be written",
             };
             error(maker.code, &maker.path, why)
@@ -204,6 +205,7 @@ impl Maker {
                 _ => return None,
             },
             Ref::Absent | Ref::Unfit => return self.fail(ErrorCode::Type),
+            Ref::Twice => return self.fail(ErrorCode::Duplicate),
         })
     }
 
