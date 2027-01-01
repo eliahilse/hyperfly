@@ -2,6 +2,7 @@
 
 use super::table::{INDEX, NULLABLE, OPTIONAL};
 use super::view::{Ref, Struct};
+use crate::text::utf16_len;
 use crate::wire::{ErrorCode, Limits, INT_MAX, INT_MIN};
 
 type Step = std::result::Result<(), ErrorCode>;
@@ -141,12 +142,7 @@ impl Block {
         if let Some(number) = self.known(text.as_bytes()) {
             return number as u64 * 2 + 1;
         }
-        // One unit per scalar value, two above U+FFFF, counted at the bytes that begin one.
-        let units = text
-            .bytes()
-            .map(|byte| u64::from(byte & 0xc0 != 0x80) + u64::from(byte >= 0xf0))
-            .sum::<u64>();
-        units * 2
+        utf16_len(text) as u64 * 2
     }
 }
 

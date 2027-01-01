@@ -1,6 +1,7 @@
 //! Pooled bodies keep string references in the value and the UTF-8 text at the end.
 use super::{canon_float, check_int, int_form, int_of, Codec};
 use crate::ir::{admits_null, class, Class, Field, Literal, Node};
+use crate::text::{utf16_end, utf16_len};
 use crate::value::Value;
 use crate::wire::*;
 use std::collections::{HashMap, HashSet};
@@ -72,7 +73,7 @@ impl<'v> Encoder<'_, 'v> {
             .map_err(|_| Error::new(ErrorCode::Limit, "string block exceeds u32"))?;
         self.indices.insert(text, self.strings.len() as u64);
         self.strings.push(text);
-        write_uleb(&mut self.out, 2 * text.encode_utf16().count() as u64)
+        write_uleb(&mut self.out, 2 * utf16_len(text) as u64)
     }
 
     fn count(&mut self, len: usize, fixed: Option<u64>) -> Result<()> {
@@ -332,17 +333,13 @@ fn byte_offset(text: &str, units: u64, ascii: bool) -> Result<usize> {
     if ascii {
         return Ok(units as usize);
     }
-    let mut left = units as usize;
-    let mut chars = text.chars();
-    while left != 0 {
-        let c = chars
-            .next()
-            .ok_or_else(|| Error::new(ErrorCode::Range, "string extends beyond block"))?;
-        left = left
-            .checked_sub(c.len_utf16())
-            .ok_or_else(|| Error::new(ErrorCode::Range, "string splits a scalar"))?;
-    }
-    Ok(text.len() - chars.as_str().len())
+    utf16_end(text, units as usize).ok_or_else(|| {
+        let message = match utf16_len(text) < units as usize {
+            true => "string extends beyond block",
+            false => "string splits a scalar",
+        };
+        Error::new(ErrorCode::Range, message)
+    })
 }
 
 impl<'b> Decoder<'_, 'b> {

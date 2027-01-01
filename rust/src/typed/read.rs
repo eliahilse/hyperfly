@@ -5,6 +5,7 @@
 //! generated code therefore holds no error handling at all.
 
 use super::table::{Table, INDEX, NEEDED, NULLABLE, ON_NULL, OPTIONAL};
+use crate::text::utf16_end;
 use crate::wire::{ErrorCode, Limits, INT_MAX, INT_MIN};
 
 /// How many bytes of memory lists reserve ahead for each byte of a message. Values are larger in
@@ -329,23 +330,11 @@ impl<'a> Reader<'a> {
 
     /// Cuts the next `units` UTF-16 code units off the block.
     fn introduce(&mut self, units: u64) -> Option<&'a str> {
-        let mut left = usize::try_from(units).ok()?;
+        let units = usize::try_from(units).ok()?;
         let end = if self.ascii {
-            left
+            units
         } else {
-            let bytes = self.text.as_bytes();
-            let mut end = 0;
-            while left > 0 {
-                let (size, wide) = match *bytes.get(end)? {
-                    0..=0x7f => (1, 1),
-                    0x80..=0xdf => (2, 1),
-                    0xe0..=0xef => (3, 1),
-                    _ => (4, 2),
-                };
-                end += size;
-                left = left.checked_sub(wide)?;
-            }
-            end
+            utf16_end(self.text, units)?
         };
         let (text, rest) = self.text.split_at_checked(end)?;
         self.text = rest;

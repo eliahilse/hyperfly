@@ -4,6 +4,7 @@
 
 mod codec;
 mod ir;
+mod text;
 pub mod typed;
 mod value;
 mod wire;
