@@ -30,9 +30,20 @@ pub enum Missing {
     Refused,
 }
 
-/// The flags of a field of type `T`. `plain` says that a field left out reads as the blank value
-/// of its type; `finite` that a non-finite number is written as null.
-pub const fn flags<T: Encode>(missing: Missing, plain: bool, finite: bool) -> u16 {
+/// What a field that is left out reads as, when its type can be null.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Blank {
+    /// Null, for certain.
+    Null,
+    /// The `Default` of a type that is not written as an `Option`. That is null for most, and a type
+    /// can have another one. The schema takes it for null.
+    Default,
+    /// Another value, as far as anybody knows.
+    Other,
+}
+
+/// The flags of a field of type `T`. `finite` says that a non-finite number is written as null.
+pub const fn flags<T: Encode>(missing: Missing, blank: Blank, finite: bool) -> u16 {
     let optional = match missing {
         Missing::Never => T::MAY_MISS,
         Missing::Refused => {
@@ -46,7 +57,7 @@ pub const fn flags<T: Encode>(missing: Missing, plain: bool, finite: bool) -> u1
     };
     // Where a missing field reads as `None`, a `None` its predicate keeps can stay out as well.
     let skipped = matches!(missing, Missing::Skipped | Missing::Lost);
-    let null = T::NULLABLE && !(plain && skipped);
+    let null = T::NULLABLE && !(skipped && !matches!(blank, Blank::Other));
     let mut flags = 0;
     if optional {
         flags |= OPTIONAL;
@@ -57,7 +68,7 @@ pub const fn flags<T: Encode>(missing: Missing, plain: bool, finite: bool) -> u1
     if null || finite {
         flags |= NULLABLE;
     }
-    if (null && !plain) || (finite && !T::NULLABLE) {
+    if (null && !matches!(blank, Blank::Null)) || (finite && !T::NULLABLE) {
         flags |= ON_NULL;
     }
     flags
@@ -270,7 +281,10 @@ impl Struct for Unit {
 pub struct Held<T>(PhantomData<T>);
 
 impl<T: Encode> Held<T> {
-    const PARTS: &'static [Part] = &[Part::Field("", flags::<T>(Missing::Never, true, false))];
+    const PARTS: &'static [Part] = &[Part::Field(
+        "",
+        flags::<T>(Missing::Never, Blank::Null, false),
+    )];
     /// The table of the struct.
     pub const TABLE: &'static Table =
         &Table::new(const { &entries::<1>(Self::PARTS) }, Self::PARTS);
@@ -318,6 +332,42 @@ impl<const N: usize> Items for List<'_, N> {
     }
     fn item(&self, index: usize) -> Ref<'_> {
         self.0.get(index).copied().unwrap_or(Ref::Null)
+    }
+}
+
+/// A field that its predicate keeps, where the schema has no null because a field that is left out
+/// reads as the `Default` of its type. When that is not null, which `default` says, the message would
+/// give another value than the null that was sent, so it is refused.
+pub fn kept_null<'a>(field: Ref<'a>, default: impl FnOnce() -> bool) -> Ref<'a> {
+    match field {
+        Ref::Null if !default() => Ref::Unfit,
+        field => field,
+    }
+}
+
+/// Whether the `Default` of a type is null. Written as `(&&Pick::<T>::NEW).is_null()`, like
+/// [`PickDefault`].
+pub trait NullDefault {
+    /// The answer.
+    fn is_null(&self) -> bool;
+}
+
+impl<T: Default + Encode> NullDefault for &Pick<T> {
+    fn is_null(&self) -> bool {
+        matches!(T::default().view_field(), Ref::Null)
+    }
+}
+
+/// The second choice of [`NullDefault`]: nobody knows, because a type that is only written may have
+/// a parameter without a `Default`.
+pub trait UnknownDefault {
+    /// The answer, which lets the null pass.
+    fn is_null(&self) -> bool;
+}
+
+impl<T> UnknownDefault for Pick<T> {
+    fn is_null(&self) -> bool {
+        true
     }
 }
 
