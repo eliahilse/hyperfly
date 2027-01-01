@@ -76,6 +76,8 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 /// - `#[hyperfly(via = "Type")]` on a field or type: it travels as `Type`, through
 ///   `Clone + Into<Type>` and `TryFrom<Type>`. On an `Option<T>` field it converts the `T`. A
 ///   refused conversion is the error `range`.
+///   [`from_value`](https://docs.rs/hyperfly-core/latest/hyperfly_core/typed/fn.from_value.html)
+///   and `to_value` take the JSON of `Type` for the one of the field.
 /// - `#[hyperfly(required)]` on an `Option` field: it is always there, and may be null. That is
 ///   what a `deserialize_with` does that only calls `Option::deserialize`, because serde then
 ///   reports a missing field.
@@ -84,7 +86,9 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 ///   wraps what it has read in `Some`. A missing field reads as its serde default as always, so
 ///   with such code the field or the struct needs `#[serde(default)]`. For serde to write the same,
 ///   add `skip_serializing_if = "Option::is_none"`.
-/// - `#[hyperfly(ignore_serde)]` on a field: the attribute does not matter here.
+/// - `#[hyperfly(ignore_serde)]` on a field: the attribute does not matter here. `from_value` and
+///   `to_value` do not run its code either, and take the JSON of the field's type. Where the code
+///   drops, checks or rewrites something, they differ from serde without an error.
 /// - `#[hyperfly(null_if_not_finite)]` on an `f64` or `f32` field: NaN and the infinities are
 ///   written as null. Null reads as NaN, or as `None` in an `Option`.
 ///
@@ -109,7 +113,8 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 ///   when it is written. `#[serde(default = "path")]` gives the schema a null. In a type that derives
 ///   `Encode` alone, a field whose type is a parameter or has no `Default` is not checked: there the
 ///   null is left out, and the other side reads the default.
-/// - A field whose type is a struct of one unnamed `Option` may be missing, like the `Option`.
+/// - A field whose type is a struct of one unnamed `Option` may be missing, like the `Option`,
+///   except in `from_value`.
 /// - An `f32` is sent as the number it is. JSON text rounds it to fewer digits, so a peer reads
 ///   0.10000000149011612 here where it reads 0.1 there.
 /// - A `HashSet` is written in an order that depends on its elements alone, so that equal sets
@@ -206,7 +211,7 @@ impl Target {
             fn hyperfly_shape<__HyperflyUse: #lib::Use>() -> &'static #lib::Shape {
                 const {
                     &#lib::Shape::#kind(
-                        if <__HyperflyUse as #lib::Use>::NAMES {
+                        if <__HyperflyUse as #lib::Use>::SCHEMA {
                             ::core::option::Option::Some(const {
                                 &#lib::Name {
                                     text: #text,
@@ -367,7 +372,7 @@ fn convert(target: &Target, via: &Type, infallible: bool) -> TokenStream {
     let inner = target.get(via);
     let shape = target.shape(
         "Wrapper",
-        quote!(const { &#lib::Wrapper { inner: #inner, field: false } }),
+        quote!(const { &#lib::Wrapper { inner: #inner, kind: #lib::Kind::Via } }),
     );
     let (blank, depth) = match &target.attrs.blank {
         Some(Fallback::Path(path)) => (quote!(#path()), quote!(1)),

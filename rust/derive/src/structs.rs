@@ -36,6 +36,8 @@ pub fn expand(target: &Target, data: DataStruct) -> Result<TokenStream> {
 
 fn named(target: &Target, record: &Record) -> TokenStream {
     let lib = &target.lib;
+    let (hidden, rules) = (record.hidden(), record.rules(target.attrs.closed, true));
+    let least = record.least();
     let shape = target.shape(
         "Struct",
         quote! {
@@ -44,6 +46,9 @@ fn named(target: &Target, record: &Record) -> TokenStream {
                     names: <Self as #lib::Fields>::NAMES,
                     types: <Self as #lib::Fields>::TYPES[<__HyperflyUse as #lib::Use>::AT],
                     table: <Self as #lib::Fields>::TABLE,
+                    hidden: #hidden,
+                    rules: #rules,
+                    least: #least,
                 }
             }
         },
@@ -98,9 +103,13 @@ fn named(target: &Target, record: &Record) -> TokenStream {
         quote! {
             const NAMES: &'static [&'static str] = &#lib::names::<#count>(#parts);
             const TABLE: &'static #lib::Table = #table;
-            const TYPES: [&'static [#lib::Get]; 1] = [
+            const TYPES: [&'static [#lib::Get]; 2] = [
                 {
                     type __HyperflyUse = #lib::ForSchema;
+                    #types
+                },
+                {
+                    type __HyperflyUse = #lib::ForValue;
                     #types
                 },
             ];
@@ -207,8 +216,13 @@ fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
     let inner = target.get(&ty);
     let shape = target.shape(
         "Wrapper",
-        quote!(const { &#lib::Wrapper { inner: #inner, field: true } }),
+        quote!(const { &#lib::Wrapper { inner: #inner, kind: #lib::Kind::Field } }),
     );
+    // serde reads a transparent struct as its field also where it is missing.
+    let asked = match target.attrs.transparent {
+        true => quote!(#encoded::HYPERFLY_ASKED),
+        false => quote!(#encoded::MAY_MISS),
+    };
     let ty = quote!(<#ty as #lib::Typed>);
     let identity = target.identity();
     let encode = target.implement(
@@ -218,6 +232,7 @@ fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
             const MAY_MISS: bool = #encoded::MAY_MISS;
             const NULLABLE: bool = #encoded::NULLABLE;
             const OWN_NULL: bool = #encoded::OWN_NULL;
+            const HYPERFLY_ASKED: bool = #asked;
             type Identity = #identity;
 
             #shape

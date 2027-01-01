@@ -1,7 +1,7 @@
 //! The schema of a type, built from its [`Shape`]. Names of fields and types live only in that data, so
 //! a program that takes its fingerprint as a constant carries none of them.
 
-use super::shape::{ForSchema, Get, Name, Record, Shape, Union, Variant, Wrapper};
+use super::shape::{ForSchema, Get, Kind, Name, Record, Shape, Union, Variant, Wrapper};
 use super::table::{NULLABLE, OPTIONAL};
 use super::Encode;
 use crate::ir::{Field, Named, Node};
@@ -59,7 +59,7 @@ impl Shapes {
     fn node(&mut self, shape: &'static Shape) -> Node {
         match shape {
             Shape::Bool => Node::Bool,
-            Shape::Float => Node::Float64,
+            Shape::Float | Shape::Single | Shape::Number => Node::Float64,
             Shape::Str => Node::Str,
             Shape::Bytes => Node::Bytes,
             Shape::Json => Node::Json,
@@ -86,7 +86,7 @@ impl Shapes {
             Shape::Map(value) => Node::Map(Box::new(self.node(value()))),
             Shape::Wrapper(Some(name), wrapper) => self.wrapper(name, wrapper),
             Shape::Struct(Some(name), _)
-            | Shape::Members(Some(name), _)
+            | Shape::Members(Some(name), ..)
             | Shape::Union(Some(name), _)
             | Shape::OneOf(Some(name), _) => self.named(name, shape),
             shape => self.body(shape),
@@ -98,7 +98,9 @@ impl Shapes {
         let mut shape = ty();
         loop {
             match shape {
-                Shape::Wrapper(_, wrapper) if wrapper.field => shape = (wrapper.inner)(),
+                Shape::Wrapper(_, wrapper) if matches!(wrapper.kind, Kind::Field) => {
+                    shape = (wrapper.inner)();
+                }
                 Shape::Option(inner, _) => return self.node(inner()),
                 _ => return self.node(shape),
             }
@@ -110,7 +112,7 @@ impl Shapes {
         match shape {
             Shape::Wrapper(_, wrapper) => self.node((wrapper.inner)()),
             Shape::Struct(_, record) => self.record(record),
-            Shape::Members(_, names) => {
+            Shape::Members(_, names, _) => {
                 Node::Enum(names.iter().map(|name| (*name).to_owned()).collect())
             }
             Shape::Union(_, union) => self.union(union),

@@ -1,31 +1,30 @@
 //! [`Encode`] and [`Typed`] for the values of `serde_json` (feature `serde_json`).
 
+use super::free::{read, Free};
+use super::untyped::{whole, Look, Tree, Untyped};
+use super::view::Via;
 use super::{Class, Encode, Entries, Items, Reader, Ref, Shape, Typed, Use};
 use crate::wire::{ErrorCode, INT_MAX, INT_MIN};
 use serde_json::{map::Entry, Map, Number, Value};
 
-/// The integer a float is, inside the wire's domain.
-fn whole(value: f64) -> Option<i64> {
-    let whole = value as i64;
-    (whole as f64 == value && (INT_MIN..=INT_MAX).contains(&whole)).then_some(whole)
-}
-
-/// The number JSON text would have given: an integer when the value is one.
-fn number(value: f64) -> Number {
-    match whole(value) {
-        Some(value) => value.into(),
-        None => Number::from_f64(value).unwrap_or_else(|| 0.into()),
-    }
-}
-
-/// Reads as a `float64`.
+/// Reads as a `float64`. Outside of messages it is free JSON, which keeps integers apart.
 impl Typed for Number {
     fn blank() -> Self {
         0.into()
     }
     #[inline(never)]
     fn read(&mut self, reader: &mut Reader<'_>) {
-        *self = number(reader.float());
+        let mut value = reader.float();
+        // No message has a negative zero; outside of one it says that a float follows.
+        let float = value.to_bits() == (-0.0f64).to_bits();
+        if float {
+            value = reader.float();
+        }
+        // The number JSON text would have given: an integer when the value is one.
+        *self = match whole(value) {
+            Some(value) if !float => value.into(),
+            _ => Number::from_f64(value).unwrap_or_else(|| 0.into()),
+        };
     }
 }
 
@@ -34,14 +33,25 @@ impl Encode for Number {
     type Identity = Self;
 
     fn hyperfly_shape<U: Use>() -> &'static Shape {
-        &Shape::Float
+        &Shape::Number
     }
     fn view(&self) -> Ref<'_> {
         match view(self) {
             // An integer that binary64 may not hold is refused, not rounded.
-            Ref::Signed(value) if (INT_MIN..=INT_MAX).contains(&value) => Ref::Float(value as f64),
+            Ref::Signed(value) if (INT_MIN..=INT_MAX).contains(&value) => match self.is_f64() {
+                false => Ref::Float(value as f64),
+                true => Ref::Via(self, 0),
+            },
             other => other,
         }
+    }
+}
+
+/// A float that is a whole number shows itself as such, which tells [`to_value`](super::to_value())
+/// that it is no integer.
+impl Via for Number {
+    fn with(&self, _: usize, visit: &mut dyn FnMut(Ref<'_>)) {
+        visit(exact(self));
     }
 }
 
@@ -49,6 +59,14 @@ impl Encode for Number {
 /// the wire's domain stays one, which the encoder refuses. With `arbitrary_precision`, which any
 /// crate of a program can switch on, that includes those outside `i64` and `u64`.
 fn view(number: &Number) -> Ref<'static> {
+    match exact(number) {
+        Ref::Float(value) => whole(value).map_or(Ref::Float(value), Ref::Signed),
+        other => other,
+    }
+}
+
+/// A number in the form it is held in.
+fn exact(number: &Number) -> Ref<'static> {
     if let Some(value) = number.as_i64() {
         return Ref::Signed(value);
     }
@@ -58,8 +76,7 @@ fn view(number: &Number) -> Ref<'static> {
     if !number.is_f64() {
         return Ref::Unfit;
     }
-    let value = number.as_f64().unwrap_or(f64::NAN);
-    whole(value).map_or(Ref::Float(value), Ref::Signed)
+    Ref::Float(number.as_f64().unwrap_or(f64::NAN))
 }
 
 /// Reads as a `json`.
@@ -89,37 +106,9 @@ impl Encode for Value {
     }
 }
 
-fn read(reader: &mut Reader<'_>) -> Value {
-    match reader.byte() {
-        0 => Value::Null,
-        1 => Value::Bool(false),
-        2 => Value::Bool(true),
-        3 => Value::Number(reader.signed(INT_MIN, INT_MAX).into()),
-        4 => {
-            let value = reader.float();
-            if whole(value).is_some() {
-                reader.fail(ErrorCode::Float);
-            }
-            Value::Number(Number::from_f64(value).unwrap_or_else(|| 0.into()))
-        }
-        5 => Value::String(reader.str().to_owned()),
-        6 => {
-            let count = reader.items();
-            let mut items = Vec::with_capacity(reader.room(count, size_of::<Value>()));
-            for _ in 0..count {
-                if !reader.child() {
-                    break;
-                }
-                items.push(read(reader));
-            }
-            reader.leave();
-            Value::Array(items)
-        }
-        7 => Value::Object(read_object(reader)),
-        _ => {
-            reader.fail(ErrorCode::Marker);
-            Value::Null
-        }
+impl Free for Value {
+    fn read_entries(reader: &mut Reader<'_>) -> Self::Entries {
+        read_object(reader)
     }
 }
 
@@ -181,18 +170,101 @@ impl Entries for Map<String, Value> {
     }
 }
 
+/// The item number 0 is the value as a message holds it, where a whole float is an integer. Number 1
+/// is the value as it is.
 impl Items for Value {
     fn count(&self) -> usize {
         1
     }
-    fn item(&self, _: usize) -> Ref<'_> {
+    fn item(&self, index: usize) -> Ref<'_> {
         match self {
             Value::Null => Ref::Null,
             Value::Bool(value) => Ref::Bool(*value),
-            Value::Number(number) => view(number),
+            Value::Number(number) if index == 0 => view(number),
+            Value::Number(number) => exact(number),
             Value::String(text) => Ref::Str(text),
             Value::Array(items) => Ref::List(items),
             Value::Object(entries) => Ref::Map(entries),
         }
+    }
+}
+
+impl Untyped for Value {}
+
+impl Tree for Value {
+    type Entries = Map<String, Value>;
+
+    fn look(&self) -> Look<'_, Self> {
+        match self {
+            Value::Null => Look::Null,
+            Value::Bool(value) => Look::Bool(*value),
+            Value::Number(number) => match exact(number) {
+                Ref::Signed(value) => Look::Signed(value),
+                Ref::Unsigned(value) => Look::Unsigned(value),
+                Ref::Float(value) => Look::Float(value),
+                _ => Look::Unfit,
+            },
+            Value::String(text) => Look::Str(text),
+            Value::Array(items) => Look::List(items),
+            Value::Object(entries) => Look::Object(entries),
+        }
+    }
+    fn count(object: &Self::Entries) -> usize {
+        object.len()
+    }
+    fn each<'a>(object: &'a Self::Entries, visit: &mut dyn FnMut(&'a str, &'a Self) -> bool) {
+        for (name, value) in object {
+            if !visit(name, value) {
+                break;
+            }
+        }
+    }
+    fn find<'a>(object: &'a Self::Entries, name: &str) -> (Option<&'a Self>, bool) {
+        (object.get(name), false)
+    }
+
+    // Inlined, these leave the reader of free JSON as small as if it named the type.
+    #[inline(always)]
+    fn null() -> Self {
+        Value::Null
+    }
+    #[inline(always)]
+    fn bool(value: bool) -> Self {
+        Value::Bool(value)
+    }
+    #[inline(always)]
+    fn signed(value: i64) -> Self {
+        Value::Number(value.into())
+    }
+    fn unsigned(value: u64) -> Option<Self> {
+        Some(Value::Number(value.into()))
+    }
+    #[inline(always)]
+    fn float(value: f64) -> Self {
+        value.into()
+    }
+    fn single(value: f32) -> Self {
+        value.into()
+    }
+    #[inline(always)]
+    fn str(value: &str) -> Self {
+        Value::String(value.to_owned())
+    }
+    fn bytes(value: &[u8]) -> Self {
+        Value::Array(value.iter().map(|byte| (*byte).into()).collect())
+    }
+    #[inline(always)]
+    fn list(items: Vec<Self>) -> Self {
+        Value::Array(items)
+    }
+    fn empty() -> Self::Entries {
+        Map::new()
+    }
+    fn insert(object: &mut Self::Entries, name: &str, value: Self) {
+        object.insert(name.to_owned(), value);
+    }
+    #[inline(always)]
+    fn object(object: Self::Entries) -> Self {
+        Value::Object(object)
     }
 }

@@ -441,15 +441,13 @@ impl<'t> Record<'t> {
     pub fn types(&self) -> TokenStream {
         let lib = &self.target.lib;
         if self.flats().next().is_none() {
-            let types = self
-                .travelling()
-                .map(|member| self.target.get(&self.wire(member)));
+            let types = self.travelling().map(|member| self.get(member));
             return quote!(&[#(#types),*]);
         }
         // One list for each part, in the order of `Self::parts`.
         let given = self.members.iter().filter_map(|member| match member.role {
             Role::Travels => {
-                let get = self.target.get(&self.wire(member));
+                let get = self.get(member);
                 Some(quote!(const { &[#get as #lib::Get] }))
             }
             Role::Flat => {
@@ -460,12 +458,108 @@ impl<'t> Record<'t> {
             Role::Hidden | Role::Ignored => None,
         });
         let (parts, count) = (self.parts(), self.count());
-        quote!(const { &#lib::types::<#count>(#parts, &[#(#given),*]) })
+        quote!(const { &#lib::types::<Self, __HyperflyUse, #count>(#parts, &[#(#given),*]) })
     }
 
-    /// The fields as data, for a constant.
-    pub fn data(&self) -> TokenStream {
+    /// The function that gives the data of a field's type.
+    fn get(&self, member: &Member) -> TokenStream {
+        let (lib, wire) = (&self.target.lib, self.wire(member));
+        match (&member.attrs.via, option(&member.ty)) {
+            (Some(via), Some(_)) => {
+                return quote!(#lib::converted_option::<#via, __HyperflyUse>());
+            }
+            (Some(via), None) => return quote!(#lib::converted::<#via, __HyperflyUse>()),
+            (None, _) => {}
+        }
+        let get = self.target.get(&wire);
+        if is_shallow(&member.ty) {
+            return get;
+        }
+        // Where a null that the predicate keeps could be taken for the default. A closure can name the
+        // parameters of the type, which a function inside the constant cannot.
+        if member.attrs.predicate.is_some() && self.blank_of(member) == Blank::Default {
+            let ty = &member.ty;
+            return quote! {
+                if <__HyperflyUse as #lib::Use>::SCHEMA || !<#wire as #lib::Encode>::NULLABLE {
+                    #get as #lib::Get
+                } else {
+                    || const {
+                        &#lib::Shape::Wrapper(
+                            ::core::option::Option::None,
+                            const {
+                                &#lib::Wrapper {
+                                    inner: #get,
+                                    kind: #lib::Kind::Default(|| {
+                                        #[allow(unused_imports)]
+                                        use #lib::{NullDefault as _, UnknownDefault as _};
+                                        (&&#lib::Pick::<#ty>::NEW).is_null()
+                                    }),
+                                }
+                            },
+                        )
+                    }
+                }
+            };
+        }
+        match member.attrs.fallback.is_some() || self.defaults {
+            true => get,
+            false => quote!(#lib::asked::<#wire, __HyperflyUse>()),
+        }
+    }
+
+    /// The fields that serde knows and that do not travel: their names, each with the number of
+    /// travelling ones before it.
+    /// A schema does without them.
+    pub fn hidden(&self) -> TokenStream {
         let lib = &self.target.lib;
+        let (mut before, mut hidden) = (0, Vec::new());
+        for Member {
+            name, attrs, role, ..
+        } in &self.members
+        {
+            match role {
+                Role::Travels => before += 1,
+                Role::Hidden if !attrs.flatten => {
+                    let before = Literal::usize_unsuffixed(before);
+                    hidden.push(quote!((#name, #before)));
+                }
+                _ => {}
+            }
+        }
+        if hidden.is_empty() {
+            return quote!(&[]);
+        }
+        quote!(if <__HyperflyUse as #lib::Use>::SCHEMA { &[] } else { &[#(#hidden),*] })
+    }
+
+    /// How serde reads the fields: whether it refuses others, which `closed` says, and whether it
+    /// reads them from a list as well, if `listed` says that the form of the struct allows it.
+    pub fn rules(&self, closed: bool, listed: bool) -> TokenStream {
+        let lib = &self.target.lib;
+        let flat = |member: &Member| member.attrs.flatten && !member.attrs.skip;
+        let list = match listed && !self.members.iter().any(flat) {
+            true => quote!(#lib::LISTED),
+            false => quote!(0),
+        };
+        match closed {
+            true => quote!(#lib::CLOSED | #list),
+            false => list,
+        }
+    }
+
+    /// How many elements serde needs to read the fields from a list: all up to the last one without
+    /// a default.
+    pub fn least(&self) -> Literal {
+        let known = |member: &&Member| !matches!(member.role, Role::Ignored);
+        let needed = |member: &Member| member.attrs.fallback.is_none() && !self.defaults;
+        let members = self.members.iter().filter(known).enumerate();
+        let last = members.filter(|(_, member)| needed(member)).last();
+        Literal::usize_unsuffixed(last.map_or(0, |(at, _)| at + 1))
+    }
+
+    /// The fields as data, for a constant, with the rules that [`Self::rules`] gives.
+    pub fn data(&self, rules: TokenStream) -> TokenStream {
+        let (lib, hidden, least) = (&self.target.lib, self.hidden(), self.least());
         let (parts, count, table, types) = (self.parts(), self.count(), self.table(), self.types());
         quote! {
             const {
@@ -473,6 +567,9 @@ impl<'t> Record<'t> {
                     names: const { &#lib::names::<#count>(#parts) },
                     types: #types,
                     table: #table,
+                    hidden: #hidden,
+                    rules: #rules,
+                    least: #least,
                 }
             }
         }

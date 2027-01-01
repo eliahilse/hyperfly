@@ -4,7 +4,8 @@ pub use super::read::Reader;
 pub use super::read::{FieldWalk, DONE};
 pub use super::schema::Said;
 pub use super::shape::{
-    identity, types, ForSchema, Get, Name, Record, Shape, Union, Use, Variant, Wrapper,
+    asked, converted, converted_option, identity, types, ForSchema, ForValue, Form, Get, Kind,
+    Name, Record, Shape, Union, Use, Variant, Wrapper, CLOSED, LISTED, NONE,
 };
 pub use super::table::{
     count, entries, holds, names, Part, Table, INDEX, NEEDED, NULLABLE, ON_NULL, OPTIONAL,
@@ -340,7 +341,7 @@ impl<const N: usize> Items for List<'_, N> {
 /// give another value than the null that was sent, so it is refused.
 pub fn kept_null<'a>(field: Ref<'a>, default: impl FnOnce() -> bool) -> Ref<'a> {
     match field {
-        Ref::Null if !default() => Ref::Unfit,
+        Ref::Null if !default() => Ref::Lost,
         field => field,
     }
 }

@@ -173,6 +173,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hyperfly-no-serde"
+version = "0.0.0"
+dependencies = [
+ "hyperfly-core",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
