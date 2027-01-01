@@ -263,6 +263,10 @@ fn words() -> TypedCodec<Vec<String>> {
 words().check().unwrap();
 ```
 
+In WebAssembly, `-C target-feature=+simd128` in `RUSTFLAGS` lets messages with
+much text that is not ASCII be read in about two thirds of the time, for 2 KB.
+Everything works without it as well.
+
 ## Columnar plan and profiles
 
 `Plan::Columnar` lays arrays of structs out column by column. A `Profile`
@@ -391,8 +395,10 @@ hyperfly-core follows semantic versioning from 1.0. Within 1.x the wire format
 and the public API are stable; the minimum supported Rust version is covered by
 its own policy below. Enums and option structs marked
 `#[non_exhaustive]` may gain variants or fields in minor releases, so match
-them with a wildcard arm and build options from `Default` or `new()`. The crate
-has no `unsafe` code.
+them with a wildcard arm and build options from `Default` or `new()`. The only
+`unsafe` code of the crate is in one small module, which checks with vector
+instructions that the text of a message is UTF-8; the compiler refuses it
+everywhere else.
 
 ## Minimum supported Rust version
 
