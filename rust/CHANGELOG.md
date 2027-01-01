@@ -1,5 +1,12 @@
 # @hyperfly/rust
 
+## 1.1.1
+
+### Patch Changes
+
+- 057c682: Fix null values that arrived as the default in `Typed` fields with `#[serde(default)]` whose type wraps an `Option` and has another `Default`. Where `skip_serializing_if` leaves the schema no null, encoding one is now an error.
+- 8a4e15a: Programs that build the schemas of many `Typed` types get smaller: 54 types of a document engine take 32 KB instead of 89 KB in WebAssembly. Schemas and fingerprints stay the same.
+
 ## 1.1.0
 
 ### Minor Changes
