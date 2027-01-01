@@ -375,23 +375,26 @@ mod tests {
     }
 
     /// Puts each of these rows of `SIZE` bytes, lowest first, at each of these places.
-    fn prove<const SIZE: usize>(rows: impl Iterator<Item = u32> + Clone, places: &[usize]) -> u64 {
+    fn prove<const SIZE: usize>(rows: impl Iterator<Item = u32>, places: &[usize]) -> u64 {
+        let fillers = ['a', 'é', '漢', '🚀'];
+        let texts = fillers.iter().flat_map(|filler| {
+            let text = |at: &usize| (*at, filler.is_ascii(), around(*filler, TEXT, *at, SIZE));
+            places.iter().map(text)
+        });
+        let mut texts: Vec<_> = texts.collect();
         let mut count = 0;
-        for filler in ['a', 'é', '漢', '🚀'] {
-            for &at in places {
-                let mut text = around(filler, TEXT, at, SIZE);
-                for row in rows.clone() {
-                    let mut bytes = [0; SIZE];
-                    bytes.copy_from_slice(&row.to_le_bytes()[..SIZE]);
-                    text[at..at + SIZE].copy_from_slice(&bytes);
-                    // Whole characters end before the row, and others begin behind it.
-                    let valid = std::str::from_utf8(&bytes).is_ok();
-                    let ascii = filler == 'a' && bytes.is_ascii();
-                    let found = utf8(&text).map(|(_, ascii)| ascii);
-                    assert_eq!(found, valid.then_some(ascii), "{bytes:02x?} at {at}");
-                    count += 1;
-                }
+        for row in rows {
+            let mut bytes = [0; SIZE];
+            bytes.copy_from_slice(&row.to_le_bytes()[..SIZE]);
+            // Whole characters end before the row, and others begin behind it.
+            let valid = std::str::from_utf8(&bytes).is_ok();
+            for (at, ascii, text) in &mut texts {
+                text[*at..*at + SIZE].copy_from_slice(&bytes);
+                let expected = valid.then_some(*ascii && bytes.is_ascii());
+                let found = utf8(text).map(|(_, ascii)| ascii);
+                assert_eq!(found, expected, "{bytes:02x?} at {at}");
             }
+            count += texts.len() as u64;
         }
         count
     }
