@@ -233,3 +233,27 @@ fn lists_of_numbers_count_as_a_level() {
     let body = [&[1, 1][..], &1f64.to_le_bytes(), &[0; 4]].concat();
     assert_eq!(code(&body), (ErrorCode::Depth, "body byte 2".to_owned()));
 }
+
+#[cfg(feature = "derive")]
+#[test]
+fn an_array_holds_nothing_from_behind_a_bad_number() {
+    use std::cell::Cell;
+    thread_local! {
+        static LAST: Cell<[f64; 3]> = const { Cell::new([9.0; 3]) };
+    }
+    /// Says what it held, which a program can see after an error too.
+    #[derive(Typed)]
+    #[serde(transparent)]
+    struct Seen {
+        numbers: [f64; 3],
+    }
+    impl Drop for Seen {
+        fn drop(&mut self) {
+            LAST.set(self.numbers);
+        }
+    }
+    let numbers = [1.0, f64::NAN, 3.0].map(f64::to_bits);
+    let error = codec::<Seen>().decode_body(&body(0, &numbers)[1..]).err();
+    assert_eq!(error.unwrap().message(), "body byte 16");
+    assert_eq!(LAST.get(), [1.0, 0.0, 0.0]);
+}

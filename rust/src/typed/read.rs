@@ -287,7 +287,7 @@ impl<'a> Reader<'a> {
         !wrong
     }
 
-    /// The same for an array, which then may hold some of the numbers.
+    /// The same for an array.
     #[inline]
     pub(super) fn float_array<T: Into<f64> + Copy>(
         &mut self,
@@ -298,12 +298,14 @@ impl<'a> Reader<'a> {
             return false;
         };
         let mut wrong = false;
-        for (bytes, place) in bytes.chunks_exact(8).zip(array) {
+        for (bytes, place) in bytes.chunks_exact(8).zip(&mut *array) {
             let (value, bad) = float(bytes, &narrow);
             wrong |= bad;
             *place = value;
         }
-        if !wrong {
+        if wrong {
+            array.fill(narrow(0.0));
+        } else {
             self.rest = rest;
         }
         !wrong
