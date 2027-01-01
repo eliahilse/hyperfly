@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { z } from "zod";
 import { encodeFor, fetchArtifact, loadArtifact, negotiate } from "../src/http.js";
 import { CodecRegistry, compileIR, serializeArtifact, train, validateIR, type IRField, type IRNode, type PlanLayout } from "../src/index.js";
+import { DEFAULT_LIMITS } from "../src/limits.js";
 import { pooledReader, pooledWriter, type PooledWriterOptions } from "../src/pooled.js";
+import { pooledEncoder } from "../src/pooled-writer.js";
 import { compile as compileZod } from "../src/zod.js";
 import { loadableIR } from "./pooled-support.js";
 
@@ -461,6 +463,25 @@ describe("pooled writer options", () => {
 });
 
 describe("pooled buffers", () => {
+  test("a large message does not hold its memory for good", () => {
+    const head = new Uint8Array([7, 7]);
+    const limits = { ...DEFAULT_LIMITS, maxByteAmplification: 2 ** 20 };
+    const encode = pooledEncoder({ kind: "bytes" }, limits, {}, head);
+    const buffer = (size: number) => encode(new Uint8Array(size), (message) => {
+      expect([...message.subarray(0, 2)]).toEqual([7, 7]);
+      return message.buffer;
+    });
+    const usual = buffer(100_000);
+    // the buffer of a message of usual size serves the next one
+    expect(buffer(10)).toBe(usual);
+    expect(buffer(5_000_000).byteLength).toBeGreaterThan(5_000_000);
+    expect(buffer(10).byteLength).toBe(1024);
+    // and after an error as well
+    const fail = () => encode(new Uint8Array(5_000_000), () => { throw new Error("full"); });
+    expect(fail).toThrow("full");
+    expect(buffer(10).byteLength).toBe(1024);
+  });
+
   test("writeInto asks once for the exact size and fills any view", () => {
     const writer = writerOf(S);
     const expected = writer.write("in WebAssembly");

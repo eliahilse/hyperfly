@@ -20,6 +20,8 @@ type Write = (value: unknown, depth: number, tag?: string) => void;
 
 /** Free bytes every child finds: more than is ever written between two checks. */
 const SLACK = 64;
+/** The largest buffer that stays for the next message. A larger one is let go, so that one large message does not hold its memory for good. */
+const KEPT = 4e6;
 
 const OBJECT = "[object Object]";
 const ARRAY = "array";
@@ -67,30 +69,31 @@ export function pooledEncoder(
   const resolve = resolver(ir);
   const utf8 = new TextEncoder();
   // starts with `head`, which stays there
-  let b = new Uint8Array(1024);
-  b.set(head);
-  let view = new DataView(b.buffer);
+  let b: Uint8Array;
+  let view: DataView;
   let n = 0;
-  let strings = new Map<unknown, number>();
-  let sizes: number[] = [];
-  let text = "";
-  let textSize = 0;
-  let items = 0;
-  let bytes = 0;
+  // `reset` gives these their first values
+  let strings: Map<unknown, number>;
+  let sizes: number[];
+  let text: string;
+  let textSize: number;
+  let items: number;
+  let bytes: number;
   /** Whether every struct collects its fields before it writes one, as the order of checks in the specification asks. */
   let exact = false;
   let busy = false;
   /** No enumerable property on Object.prototype, so for-in over a plain object yields its own properties only. */
   let clean = true;
 
+  /** Goes on in a buffer of `size` bytes that starts with `bytes`. */
+  const move = (size: number, bytes: Uint8Array): void => {
+    b = new Uint8Array(size);
+    b.set(bytes);
+    view = new DataView(b.buffer);
+  };
   /** Makes room for `size` bytes and the slack behind them. */
   const room = (size: number): void => {
-    if (n + size + SLACK > b.length) {
-      const grown = new Uint8Array((n + size + SLACK) * 2);
-      grown.set(b);
-      b = grown;
-      view = new DataView(b.buffer);
-    }
+    if (n + size + SLACK > b.length) move((n + size + SLACK) * 2, b);
   };
   const uvarint = (x: number): void => {
     for (; x > 127; x = Math.floor(x / 128)) b[n++] = (x & 127) | 128;
@@ -389,14 +392,13 @@ export function pooledEncoder(
   };
   /** Forgets a message: an encoder outlives its messages and must not keep the last one alive. */
   const reset = (): void => {
+    // there is no buffer yet when nothing stands in front
+    if (!n || b.length > KEPT) move(1024, head);
     n = head.length;
-    items = bytes = 0;
-    if (sizes.length) {
-      strings = new Map();
-      sizes = [];
-      text = "";
-      textSize = 0;
-    }
+    items = bytes = textSize = 0;
+    strings = new Map();
+    sizes = [];
+    text = "";
   };
   reset();
 
