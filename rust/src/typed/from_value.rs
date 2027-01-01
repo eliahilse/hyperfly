@@ -102,9 +102,10 @@ pub fn from_value<T: Typed>(value: &impl Untyped) -> Result<T> {
 /// [`from_value`] for lists and objects that nest up to `depth` levels.
 ///
 /// Every level takes stack, and how much depends on the types and the compiler. As an example, a tree
-/// of a few small types took up to 1.4 KB a level in a release build and up to 5.5 KB in a debug
-/// build. A thread that the standard library starts has 2 MB, and WebAssembly has 1 MB unless it is
-/// linked with more. Before you raise the number, try your deepest value on your smallest stack.
+/// of a few small types took about 0.5 KB a level here in a release build and 3 KB in a debug build,
+/// and twice as much in [`to_value`](super::to_value()). A thread that the standard library starts has
+/// 2 MB, and WebAssembly has 1 MB unless it is linked with more. Before you raise the number, try your
+/// deepest value on your smallest stack.
 pub fn from_value_with_depth<T: Typed>(value: &impl Untyped, depth: u32) -> Result<T> {
     let shape = T::hyperfly_shape::<ForValue>();
     let body = write(value, shape, depth, None)?;
