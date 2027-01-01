@@ -235,6 +235,20 @@ pub trait Typed: Encode + 'static {
         value
     }
 
+    /// Reads a value onto the end of a list: a large one where it stays, which saves moving it.
+    #[doc(hidden)]
+    #[inline]
+    fn push(list: &mut Vec<Self>, reader: &mut Reader<'_>) {
+        if Self::NEEDS_BLANK {
+            list.push(Self::blank());
+            if let Some(value) = list.last_mut() {
+                value.read(reader);
+            }
+        } else {
+            list.push(Self::take(reader));
+        }
+    }
+
     /// Reads the value of a struct field that is there and not null.
     #[doc(hidden)]
     #[inline]

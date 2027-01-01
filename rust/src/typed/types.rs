@@ -425,14 +425,7 @@ impl<T: Typed> Typed for Vec<T> {
             if !reader.child() {
                 break;
             }
-            if T::NEEDS_BLANK {
-                self.push(T::blank());
-                if let Some(value) = self.last_mut() {
-                    value.read(reader);
-                }
-            } else {
-                self.push(T::take(reader));
-            }
+            T::push(self, reader);
         }
         reader.leave();
     }

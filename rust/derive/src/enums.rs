@@ -362,8 +362,39 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
             (Content::Newtype(ty), _) => quote!(Self::#ident(<#ty as #lib::Typed>::take(reader))),
             (Content::Record(record), _) => record.take(quote!(Self::#ident), false),
         };
-        quote!(#pattern => #take,)
+        (pattern, take)
     });
+    let takes: Vec<_> = takes.collect();
+    // A variant that holds a struct can be several hundred bytes. In a list it is read where it
+    // stays, or it would be moved twice.
+    let push = (*form == Form::Tagged).then(|| {
+        let arms = variants.iter().zip(&takes).map(|(variant, (pattern, take))| {
+            let ident = &variant.ident;
+            let place = match &variant.content {
+                Content::Newtype(ty) => Some(quote! {
+                    #pattern if <#ty as #lib::Typed>::NEEDS_BLANK => {
+                        list.push(Self::#ident(<#ty as #lib::Typed>::blank()));
+                        if let ::core::option::Option::Some(Self::#ident(value)) = list.last_mut() {
+                            #lib::Typed::read(value, reader);
+                        }
+                    }
+                }),
+                _ => None,
+            };
+            quote!(#place #pattern => list.push(#take),)
+        });
+        quote! {
+            fn push(list: &mut ::std::vec::Vec<Self>, reader: &mut #lib::Reader<'_>) {
+                const { ::core::assert!(<Self as #lib::Typed>::BLANK_DEPTH > 0) };
+                match reader.variant(#count) {
+                    #(#arms)*
+                }
+            }
+        }
+    });
+    let takes = takes
+        .iter()
+        .map(|(pattern, take)| quote!(#pattern => #take,));
 
     let views = variants.iter().enumerate().map(|(at, variant)| {
         let (at, ident) = (Literal::usize_unsuffixed(at), &variant.ident);
@@ -421,6 +452,7 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
                     #(#takes)*
                 }
             }
+            #push
         },
     );
 
