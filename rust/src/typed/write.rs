@@ -262,11 +262,20 @@ impl<'l> Writer<'l> {
         Ok(())
     }
 
+    /// Appends zeros up to this size. They are few, and filling in a length only known here is a
+    /// call out of WebAssembly, which takes longer than writing eight bytes that are cut off again.
+    fn zeros(&mut self, size: usize) {
+        while self.out.len() < size {
+            self.out.extend_from_slice(&[0; 8]);
+        }
+        self.out.truncate(size);
+    }
+
     fn fields(&mut self, value: &dyn Struct) -> Step {
         let table = value.table();
         let present = self.out.len();
         let null = present + table.optional.div_ceil(8);
-        self.out.resize(null + table.nullable.div_ceil(8), 0);
+        self.zeros(null + table.nullable.div_ceil(8));
         let (mut optional, mut nullable) = (0, 0);
         for &entry in table.entries {
             let field = value.at(usize::from(entry & INDEX));
