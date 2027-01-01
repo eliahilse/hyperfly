@@ -4,6 +4,7 @@ import { encodeFor, fetchArtifact, loadArtifact, negotiate } from "../src/http.j
 import { CodecRegistry, compileIR, serializeArtifact, train, validateIR, type IRField, type IRNode, type PlanLayout } from "../src/index.js";
 import { DEFAULT_LIMITS } from "../src/limits.js";
 import { pooledReader, pooledWriter, type PooledWriterOptions } from "../src/pooled.js";
+import { pooledDecoder } from "../src/pooled-reader.js";
 import { pooledEncoder } from "../src/pooled-writer.js";
 import { compile as compileZod } from "../src/zod.js";
 import { loadableIR } from "./pooled-support.js";
@@ -463,6 +464,38 @@ describe("pooled writer options", () => {
 });
 
 describe("pooled buffers", () => {
+  test("a definition is built when its first value comes, and once", () => {
+    let built = 0;
+    const counted = (type: IRNode): IRNode => new Proxy(type, {
+      get: (node, key) => {
+        if (key === "fields") built++;
+        return Reflect.get(node, key) as unknown;
+      },
+    });
+    const ref = (name: string): IRNode => ({ kind: "ref", name });
+    const ir: IRNode = {
+      kind: "defs",
+      defs: [
+        { name: "Used", type: counted(struct(field("next", ref("Used"), optional), field("other", ref("Unused"), optional))) },
+        { name: "Unused", type: counted(struct(field("text", S))) },
+        { name: "Lists", type: { kind: "array", element: ref("Lists") } },
+      ],
+      root: struct(field("used", ref("Used"), optional), field("lists", ref("Lists"), optional)),
+    };
+    const encode = pooledEncoder(ir, DEFAULT_LIMITS, {}, new Uint8Array());
+    const decode = pooledDecoder(ir, DEFAULT_LIMITS);
+    const again = (value: unknown) => decode(encode(value, (message) => message.slice()), 0);
+    expect(built).toBe(0);
+    const lists = { lists: [[], [[]]] };
+    expect(again(lists)).toEqual(lists);
+    expect(built).toBe(0);
+    const used = { used: { next: { next: {} } } };
+    expect(again(used)).toEqual(used);
+    expect(again(used)).toEqual(used);
+    // once to write and once to read, and never the one without a value
+    expect(built).toBe(2);
+  });
+
   test("a large message does not hold its memory for good", () => {
     const head = new Uint8Array([7, 7]);
     const limits = { ...DEFAULT_LIMITS, maxByteAmplification: 2 ** 20 };
