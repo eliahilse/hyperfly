@@ -119,7 +119,8 @@ impl Block {
                 self.ends = self.few.to_vec();
             }
             if count * 2 >= self.slots.len() {
-                self.slots = vec![0; count * 4];
+                // The count is any number after an undo, and a mask takes a power of two.
+                self.slots = vec![0; (count * 4).next_power_of_two()];
                 for number in 0..count {
                     let at = self.slot(self.string(&self.ends, number));
                     self.slots[at] = number as u32 + 1;
