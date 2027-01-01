@@ -165,7 +165,7 @@ fn write<V: Tree>(
         before = "`, `";
     }
     if !failure.known.is_empty() {
-        error.message.push_str("`");
+        error.message.push('`');
     }
     Err(error)
 }
