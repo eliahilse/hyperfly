@@ -622,6 +622,65 @@ fn one_or_many() {
     explore::<Vec<OneOrMany<Optional>>>(&[json!([[{"name": "a"}], {"next": 2}, [], ["b"]])], &[]);
 }
 
+/// An enum with tag and content before a pair, and a struct with defaults before a list.
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(untagged)]
+enum Pairs {
+    Held(Held),
+    Name(Plainly),
+    Pair([Option<u8>; 2]),
+}
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+struct Partial {
+    a: u8,
+    #[serde(default)]
+    b: Option<u8>,
+    #[serde(default = "seven")]
+    c: i32,
+}
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(untagged)]
+enum Lists {
+    First(Partial),
+    Many(Vec<Option<f64>>),
+    Number(i8),
+}
+
+/// One kind of tagged enum, or a list of another kind.
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(untagged)]
+enum OverTags {
+    Held(Held),
+    Many(Vec<Block>),
+    Word(String),
+}
+
+#[test]
+fn a_list_goes_to_the_variant_serde_gives_it_to() {
+    let pairs = json!([
+        ["One", 1], [null, 3], [1, 2], "one", {"t": "Fields", "c": {"a": 1}}, ["Unit", null],
+        ["Fields", {"a": 1}], ["Two", [1, 2]]
+    ]);
+    // serde reads the fields of a variant beside a tag from an object only.
+    assert_eq!(
+        compare::<Pairs>(&json!(["Fields", [1, "b"]])),
+        Outcome::Refused
+    );
+    explore::<Vec<Pairs>>(&[pairs], &[]);
+    let lists = json!([
+        [1, 2, 3], [1, 2], [1], [1.5], [null, 3, 4, 5], {"a": 1}, [300, 1, 1], [1, 300, 1],
+        [1, 2, 3, 4], -5, []
+    ]);
+    explore::<Vec<Lists>>(&[lists], &[]);
+    let over = json!([
+        {"t": "One", "c": 1}, [{"kind": "point", "x": 1}, {"kind": "new"}], [["new"]], [],
+        ["Option", null], "Unit", {"t": "Unit"}
+    ]);
+    explore::<Vec<OverTags>>(&[over], &[]);
+}
+
 /// What serde takes for the number or the name of a variant, kind by kind.
 #[test]
 fn a_tag_in_a_list_is_a_name_or_a_number() {
