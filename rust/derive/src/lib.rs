@@ -103,6 +103,12 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 ///
 /// - A `None` that its predicate would write, in a field that reads as `None` when it is missing,
 ///   is left out instead of being written as null. Both read the same.
+/// - A type that can be null without being written as `Option<…>`, such as a struct of one `Option`,
+///   may have a `Default` that is another value. With `#[serde(default, skip_serializing_if = "…")]`
+///   the schema has no null for such a field, so a null that the predicate keeps is the error `type`
+///   when it is written. `#[serde(default = "path")]` gives the schema a null. In a type that derives
+///   `Encode` alone, a field whose type is a parameter or has no `Default` is not checked: there the
+///   null is left out, and the other side reads the default.
 /// - A field whose type is a struct of one unnamed `Option` may be missing, like the `Option`.
 /// - An `f32` is sent as the number it is. JSON text rounds it to fewer digits, so a peer reads
 ///   0.10000000149011612 here where it reads 0.1 there.
