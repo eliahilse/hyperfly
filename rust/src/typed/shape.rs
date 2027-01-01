@@ -86,7 +86,13 @@ impl Shape {
     pub(super) fn null(&self) -> Option<bool> {
         match self {
             Shape::Option(_, own) => Some(*own),
-            Shape::Wrapper(_, wrapper) if wrapper.kind != Kind::Via => (wrapper.inner)().null(),
+            Shape::Wrapper(
+                _,
+                Wrapper {
+                    kind: Kind::Via, ..
+                },
+            ) => None,
+            Shape::Wrapper(_, wrapper) => (wrapper.inner)().null(),
             _ => None,
         }
     }
@@ -116,7 +122,7 @@ pub struct Wrapper {
 }
 
 /// What the other type is to a [`Wrapper`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub enum Kind {
     /// What the type is converted to and from.
     Via,
@@ -124,6 +130,9 @@ pub enum Kind {
     Field,
     /// The same, for a struct field that serde asks for although it can be an `Option`.
     Asked,
+    /// The type itself, in a field that has no null in a schema because its default is taken for one.
+    /// The function says whether it is.
+    Default(fn() -> bool),
 }
 
 /// The number of something that is not there.

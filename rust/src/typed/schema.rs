@@ -98,7 +98,7 @@ impl Shapes {
         let mut shape = ty();
         loop {
             match shape {
-                Shape::Wrapper(_, wrapper) if wrapper.kind == Kind::Field => {
+                Shape::Wrapper(_, wrapper) if matches!(wrapper.kind, Kind::Field) => {
                     shape = (wrapper.inner)();
                 }
                 Shape::Option(inner, _) => return self.node(inner()),

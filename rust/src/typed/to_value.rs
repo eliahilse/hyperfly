@@ -114,7 +114,7 @@ impl Maker {
             shape => shape,
         };
         Some(match value {
-            Ref::Null => V::null(),
+            Ref::Null | Ref::Lost => V::null(),
             Ref::Bool(value) => V::bool(value),
             Ref::Signed(value) => V::signed(value),
             Ref::Unsigned(value) => match V::unsigned(value) {

@@ -45,6 +45,8 @@ pub enum Ref<'a> {
     Unfit,
     /// The value of a map entry whose key has been there before.
     Twice,
+    /// A null of a field that has no place for it in a message.
+    Lost,
     /// A `json`, as the only item: `Null`, `Bool`, `Signed` for an integer, `Float` for any other
     /// number, `Str`, `List` or `Map`, whose own items are `Json` again. The encoder refuses
     /// everything else, `Unsigned` and `Unfit` included, which stand for integers outside `i64`.

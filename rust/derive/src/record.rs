@@ -471,8 +471,38 @@ impl<'t> Record<'t> {
             (Some(via), None) => return quote!(#lib::converted::<#via, __HyperflyUse>()),
             (None, _) => {}
         }
-        match member.attrs.fallback.is_some() || self.defaults || is_shallow(&member.ty) {
-            true => self.target.get(&wire),
+        let get = self.target.get(&wire);
+        if is_shallow(&member.ty) {
+            return get;
+        }
+        // Where a null that the predicate keeps could be taken for the default. A closure can name the
+        // parameters of the type, which a function inside the constant cannot.
+        if member.attrs.predicate.is_some() && self.blank_of(member) == Blank::Default {
+            let ty = &member.ty;
+            return quote! {
+                if <__HyperflyUse as #lib::Use>::SCHEMA || !<#wire as #lib::Encode>::NULLABLE {
+                    #get as #lib::Get
+                } else {
+                    || const {
+                        &#lib::Shape::Wrapper(
+                            ::core::option::Option::None,
+                            const {
+                                &#lib::Wrapper {
+                                    inner: #get,
+                                    kind: #lib::Kind::Default(|| {
+                                        #[allow(unused_imports)]
+                                        use #lib::{NullDefault as _, UnknownDefault as _};
+                                        (&&#lib::Pick::<#ty>::NEW).is_null()
+                                    }),
+                                }
+                            },
+                        )
+                    }
+                }
+            };
+        }
+        match member.attrs.fallback.is_some() || self.defaults {
+            true => get,
             false => quote!(#lib::asked::<#wire, __HyperflyUse>()),
         }
     }

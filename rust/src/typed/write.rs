@@ -326,7 +326,7 @@ impl<'l> Writer<'l> {
                 });
                 step?;
             }
-            Ref::Unfit => return Err(ErrorCode::Type),
+            Ref::Unfit | Ref::Lost => return Err(ErrorCode::Type),
             Ref::Twice => return Err(ErrorCode::Duplicate),
             Ref::Via(owner, number) => {
                 let mut step = Ok(());

@@ -345,6 +345,82 @@ fn a_field_may_be_missing_or_null_where_serde_says_so() {
     assert_eq!(without("nine").unwrap().nine, Some(9));
 }
 
+/// Null, or a number. Its default is a number.
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+struct Three(Option<u8>);
+
+impl Default for Three {
+    fn default() -> Self {
+        Three(Some(3))
+    }
+}
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
+struct Null(Option<u8>);
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+struct Nulls<T: Default> {
+    #[serde(default)]
+    three: Three,
+    #[serde(default)]
+    boxed: Box<Three>,
+    #[serde(default)]
+    null: Null,
+    #[serde(default)]
+    generic: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    option: Option<u8>,
+    #[serde(default, skip_serializing_if = "is_one")]
+    left_out: Null,
+}
+
+fn is_one(value: &Null) -> bool {
+    value.0 == Some(1)
+}
+
+/// Where a message has no place for the null, which the JSON has.
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+struct NoPlace<T: Default> {
+    #[serde(default, skip_serializing_if = "is_three")]
+    value: Three,
+    #[serde(default, skip_serializing_if = "is_never")]
+    generic: T,
+}
+
+fn is_three(value: &Three) -> bool {
+    value.0 == Some(3)
+}
+
+fn is_never<T>(_: &T) -> bool {
+    false
+}
+
+#[test]
+fn a_null_is_not_taken_for_a_default() {
+    let nulls = json!({
+        "three": null, "boxed": null, "null": null, "generic": null, "option": null, "left_out": null
+    });
+    let samples = [nulls, json!({}), json!([1, 2, null])];
+    explore::<Nulls<Three>>(&samples, &[]);
+    explore::<Nulls<Option<u8>>>(&samples, &[]);
+
+    explore::<NoPlace<Null>>(&[json!({"value": 1, "generic": null})], &[ErrorCode::Type]);
+    explore::<NoPlace<Three>>(&[json!({"value": 1, "generic": 2})], &[ErrorCode::Type]);
+    let null = json!({"value": 1, "generic": null});
+    assert_eq!(
+        from_value::<NoPlace<Three>>(&null).unwrap_err().to_string(),
+        "type: $.generic: null would be read as the default of the type"
+    );
+    // The way back has a place for it.
+    let value = NoPlace {
+        value: Three(None),
+        generic: Three(None),
+    };
+    let written = json!({"value": null, "generic": null});
+    assert_eq!(serde_json::to_value(&value).unwrap(), written);
+    assert_eq!(to_value::<Value>(&value).unwrap(), written);
+}
+
 #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
 struct Outer {
     id: u32,
@@ -1067,6 +1143,29 @@ fn an_error_names_the_place() {
     assert_eq!(
         message(json!({"blocks": [{"levels": []}, 7]})),
         "type: $.blocks[1]: the value does not fit the type"
+    );
+    // Of an untagged enum the place that lies deepest, however long the names are.
+    #[derive(Typed, Debug)]
+    #[serde(untagged)]
+    enum Either {
+        Struct(Named),
+        Lists(Vec<Vec<u8>>),
+    }
+    #[derive(Typed, Debug)]
+    struct Named {
+        a_name_that_is_longer_than_two_numbers: u8,
+    }
+    assert_eq!(
+        from_value::<Either>(&json!([["x"]]))
+            .unwrap_err()
+            .to_string(),
+        "type: $[0][0]: the value does not fit the type"
+    );
+    assert_eq!(
+        from_value::<Either>(&json!({"a_name_that_is_longer_than_two_numbers": "x"}))
+            .unwrap_err()
+            .to_string(),
+        "type: $.a_name_that_is_longer_than_two_numbers: the value does not fit the type"
     );
     let message = |value: Value| from_value::<Versions>(&value).unwrap_err().to_string();
     assert_eq!(

@@ -341,7 +341,7 @@ impl<const N: usize> Items for List<'_, N> {
 /// give another value than the null that was sent, so it is refused.
 pub fn kept_null<'a>(field: Ref<'a>, default: impl FnOnce() -> bool) -> Ref<'a> {
     match field {
-        Ref::Null if !default() => Ref::Unfit,
+        Ref::Null if !default() => Ref::Lost,
         field => field,
     }
 }

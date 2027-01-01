@@ -2,7 +2,9 @@
 //! of a message, which never leaves the program, and the reader of messages makes the value.
 
 use super::read::Reader;
-use super::shape::{ForValue, Form, Get, Kind, Record, Shape, Union, Variant, CLOSED, LISTED};
+use super::shape::{
+    ForValue, Form, Get, Kind, Record, Shape, Union, Variant, Wrapper, CLOSED, LISTED,
+};
 use super::table::{NEEDED, NULLABLE, OPTIONAL};
 use super::untyped::{whole, Look, Tree, Untyped};
 use super::write::Writer;
@@ -68,6 +70,8 @@ static UNBOUNDED: Limits = Limits {
 /// - A missing `Option` with `#[hyperfly(required)]`.
 /// - The number of a variant in place of its name, which serde takes inside of an enum with a tag or a
 ///   flattened struct. Inside of an untagged enum it is read.
+/// - Null in a field with `#[serde(default, skip_serializing_if = "…")]` whose type can be null, is not
+///   written as `Option<…>` and has a `Default` other than null, which a message refuses too.
 /// - In an untagged enum, a struct that is a list, `[1, 2]` for `{"x": 1, "y": 2}`, when it has fields
 ///   that do not travel: whether serde would take it or the next variant is not known. Any other such
 ///   list is read.
@@ -138,6 +142,7 @@ fn write<V: Tree>(
             sure: false,
         },
         path: String::new(),
+        steps: 0,
     };
     let done = walker.value(shape, value);
     if walker.out.out.len() < walker.reach {
@@ -235,6 +240,8 @@ struct Walker<'l> {
     failure: Failure,
     /// The place of the failure below the value that is being written.
     path: String,
+    /// How many steps lead there.
+    steps: usize,
 }
 
 /// Where the fields of a struct come from.
@@ -253,6 +260,21 @@ impl<V: Tree> Clone for Source<'_, V> {
 impl<V: Tree> Copy for Source<'_, V> {}
 
 impl Walker<'_> {
+    fn at_field(&mut self, name: &str) {
+        self.steps += 1;
+        at_field(&mut self.path, name);
+    }
+
+    fn at_key(&mut self, key: &str) {
+        self.steps += 1;
+        at_key(&mut self.path, key);
+    }
+
+    fn at_index(&mut self, index: usize) {
+        self.steps += 1;
+        at_index(&mut self.path, index);
+    }
+
     /// Fails as serde does.
     #[cold]
     fn fail(&mut self, code: ErrorCode, why: &'static str) -> Failed {
@@ -262,6 +284,7 @@ impl Walker<'_> {
             sure: true,
         };
         self.path.clear();
+        self.steps = 0;
         Failed
     }
 
@@ -376,7 +399,7 @@ impl Walker<'_> {
                 None => self.json(item),
             };
             if step.is_err() {
-                at_index(&mut self.path, index);
+                self.at_index(index);
                 return step;
             }
         }
@@ -397,7 +420,7 @@ impl Walker<'_> {
                 };
             }
             if done.is_err() {
-                at_key(&mut self.path, key);
+                self.at_key(key);
             }
             done.is_ok()
         });
@@ -460,7 +483,7 @@ impl Walker<'_> {
                         Look::Signed(byte @ 0..=255) => self.out.out.push(byte as u8),
                         _ => {
                             let step = Err(self.mismatch());
-                            at_index(&mut self.path, index);
+                            self.at_index(index);
                             return step;
                         }
                     }
@@ -573,7 +596,7 @@ impl Walker<'_> {
                 }
             };
             if step.is_err() {
-                at_field(&mut self.path, name);
+                self.at_field(name);
                 return step;
             }
         }
@@ -599,7 +622,7 @@ impl Walker<'_> {
         V::each(object, &mut |name, _| {
             if !known(name) {
                 done = Err(self.fail(ErrorCode::Type, "there is no such field"));
-                at_field(&mut self.path, name);
+                self.at_field(name);
             }
             done.is_ok()
         });
@@ -628,7 +651,8 @@ impl Walker<'_> {
         bits[1] += usize::from(flags & NULLABLE != 0);
         let mut shape = ty();
         let Some(value) = value else {
-            let asked = matches!(shape, Shape::Wrapper(_, wrapper) if wrapper.kind == Kind::Asked);
+            let asked =
+                matches!(shape, Shape::Wrapper(_, wrapper) if matches!(wrapper.kind, Kind::Asked));
             return match flags & (OPTIONAL | NEEDED) == OPTIONAL {
                 true if !asked => Ok(()),
                 // serde reads an `Option` that is `required` here as `None`.
@@ -642,19 +666,37 @@ impl Walker<'_> {
                 self.out.flag(true, null, null_at);
                 return Ok(());
             }
-            // The schema has no null where a field that is left out reads as `None`.
+            // The schema has no null where a field that is left out reads as one.
             if flags & OPTIONAL != 0 && shape.null() == Some(false) {
-                return Ok(());
+                return match shape {
+                    Shape::Wrapper(
+                        _,
+                        Wrapper {
+                            kind: Kind::Default(is_null),
+                            ..
+                        },
+                    ) if !is_null() => Err(self.refuse(
+                        ErrorCode::Type,
+                        "null would be read as the default of the type",
+                    )),
+                    _ => Ok(()),
+                };
             }
         }
         self.out.flag(flags & OPTIONAL != 0, present, at);
         // The flags say what an `Option` would.
         loop {
             match shape {
-                Shape::Wrapper(_, wrapper) if wrapper.kind != Kind::Via => {
-                    shape = (wrapper.inner)();
-                }
                 Shape::Option(inner, _) => return self.value(inner(), value),
+                Shape::Wrapper(
+                    _,
+                    Wrapper {
+                        kind: Kind::Via, ..
+                    },
+                ) => {
+                    return self.value(shape, value);
+                }
+                Shape::Wrapper(_, wrapper) => shape = (wrapper.inner)(),
                 _ => return self.value(shape, value),
             }
         }
@@ -696,8 +738,8 @@ impl Walker<'_> {
             Ok(at) => at,
             Err(failed) => {
                 match source {
-                    Source::Object(..) => at_field(&mut self.path, union.tag),
-                    Source::List(_) => at_index(&mut self.path, 0),
+                    Source::Object(..) => self.at_field(union.tag),
+                    Source::List(_) => self.at_index(0),
                 }
                 return Err(failed);
             }
@@ -711,7 +753,7 @@ impl Walker<'_> {
             Source::Object(object, _) => match V::find(object, union.content) {
                 (_, true) => {
                     let step = Err(self.fail(ErrorCode::Duplicate, TWICE));
-                    at_field(&mut self.path, union.content);
+                    self.at_field(union.content);
                     return step;
                 }
                 (content, _) => content,
@@ -728,8 +770,8 @@ impl Walker<'_> {
         };
         if step.is_err() {
             match source {
-                Source::Object(..) => at_field(&mut self.path, union.content),
-                Source::List(_) => at_index(&mut self.path, 1),
+                Source::Object(..) => self.at_field(union.content),
+                Source::List(_) => self.at_index(1),
             }
             return step;
         }
@@ -820,7 +862,7 @@ impl Walker<'_> {
             }
         };
         if step.is_err() {
-            at_field(&mut self.path, name);
+            self.at_field(name);
             return step;
         }
         self.leave()
@@ -831,7 +873,7 @@ impl Walker<'_> {
     fn one_of<V: Tree>(&mut self, variants: &'static [Variant], value: &V) -> Step {
         let (mark, left) = (self.out.mark(), self.left);
         let buffered = std::mem::replace(&mut self.buffered, true);
-        let mut deepest: Option<(Failure, String)> = None;
+        let mut deepest: Option<(Failure, String, usize)> = None;
         for (at, variant) in variants.iter().enumerate() {
             self.out.uvarint(at as u64);
             let step = match variant {
@@ -846,12 +888,12 @@ impl Walker<'_> {
             self.out.undo(mark);
             self.left = left;
             let path = std::mem::take(&mut self.path);
-            if !matches!(&deepest, Some((_, other)) if other.len() >= path.len()) {
-                deepest = Some((self.failure, path));
+            if !matches!(&deepest, Some((.., steps)) if *steps >= self.steps) {
+                deepest = Some((self.failure, path, self.steps));
             }
         }
-        if let Some((failure, path)) = deepest {
-            (self.failure, self.path) = (failure, path);
+        if let Some(deepest) = deepest {
+            (self.failure, self.path, self.steps) = deepest;
         }
         Err(Failed)
     }
