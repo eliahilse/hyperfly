@@ -1477,7 +1477,89 @@ fn the_fields_of_all_flattened_structs_are_known() {
     let closed: Closed = from_value(&value).unwrap();
     assert_eq!(to_value::<Value>(&closed).unwrap(), value);
     let error = from_value::<Closed>(&json!({"a": 1, "page": 2, "pages": 3})).unwrap_err();
-    assert_eq!(error.to_string(), "type: $.pages: there is no such field");
+    assert_eq!(
+        error.to_string(),
+        "unknown: $.pages: there is no such field, only `a`, `page`, `id`, `column`"
+    );
+}
+
+/// What a newer sender may write has a code of its own, and the message says what would have done.
+#[test]
+fn an_unknown_name_is_told_from_a_wrong_value() {
+    #[derive(Typed, Debug)]
+    #[serde(rename_all = "camelCase")]
+    enum Side {
+        Left,
+        FarRight,
+    }
+    #[derive(Typed, Debug)]
+    #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+    enum Block {
+        Text { side: Side },
+        PageBreak,
+    }
+    #[derive(Typed, Debug)]
+    #[serde(tag = "kind", content = "value", deny_unknown_fields)]
+    enum Held {
+        One(u8),
+    }
+    #[derive(Typed, Debug)]
+    #[hyperfly(tag = "kind", content = "value")]
+    enum Plain {
+        One(u8),
+    }
+    #[derive(Typed, Debug)]
+    #[serde(untagged)]
+    enum Either {
+        Side(Side),
+        Blocks(Vec<Block>),
+    }
+    fn message<T: Typed + std::fmt::Debug>(value: Value) -> String {
+        let error = from_value::<T>(&value).unwrap_err();
+        assert_eq!(
+            error.code() == ErrorCode::Unknown,
+            error.message().contains(" no ")
+        );
+        error.to_string()
+    }
+    assert_eq!(
+        message::<Side>(json!("up")),
+        "unknown: $: no variant has this name, only `left`, `farRight`"
+    );
+    assert_eq!(
+        message::<Vec<Block>>(json!([{"kind": "pageBreak"}, {"kind": "table"}])),
+        "unknown: $[1].kind: no variant has this name, only `text`, `pageBreak`"
+    );
+    // The tag is known, and is not one of the fields.
+    assert_eq!(
+        message::<Block>(json!({"kind": "text", "side": "left", "size": 1})),
+        "unknown: $.size: there is no such field, only `side`"
+    );
+    assert_eq!(
+        message::<Held>(json!({"kind": "One", "value": 1, "size": 1})),
+        "unknown: $.size: there is no such field"
+    );
+    assert_eq!(
+        message::<Held>(json!({"kind": "Two", "value": 1})),
+        "unknown: $.kind: no variant has this name, only `One`"
+    );
+    assert_eq!(
+        message::<Plain>(json!({"Two": 1})),
+        "unknown: $: no variant has this name, only `One`"
+    );
+    assert_eq!(
+        message::<Either>(json!([{"kind": "text", "side": "up"}])),
+        "unknown: $[0].side: no variant has this name, only `left`, `farRight`"
+    );
+    // A wrong value stays one.
+    assert_eq!(
+        message::<Block>(json!({"kind": 1.5})),
+        "type: $.kind: the value does not fit the type"
+    );
+    assert_eq!(
+        message::<Block>(json!({"kind": "text", "side": null})),
+        "type: $.side: the value does not fit the type"
+    );
 }
 
 /// Maps with integer keys inside what serde reads twice: it looks for an integer there and finds

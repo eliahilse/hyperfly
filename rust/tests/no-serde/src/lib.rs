@@ -179,7 +179,7 @@ fn an_error_names_the_place() {
     refuse(
         &[1, 0, 0],
         text("image"),
-        ErrorCode::Type,
+        ErrorCode::Unknown,
         "$.blocks[0].kind",
     );
     let label = [&rows[..], &[2, 0]].concat();
