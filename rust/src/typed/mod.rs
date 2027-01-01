@@ -583,5 +583,23 @@ pub trait ReadFields: Fields + Typed {
 /// impl From<Level> for u8 { fn from(level: Level) -> u8 { level.0 } }
 /// impl From<u8> for Level { fn from(level: u8) -> Level { Level(level) } }
 /// ```
+/// The JSON of a struct with a field that hides a required one of a flattened struct, which serde
+/// would miss:
+/// ```compile_fail
+/// use hyperfly_core::typed::{from_value, Typed};
+/// #[derive(Typed)]
+/// struct Place { id: u32 }
+/// #[derive(Typed)]
+/// struct Note { id: u32, #[serde(flatten)] place: Place }
+/// from_value::<Note>(&hyperfly_core::Value::Null);
+/// ```
+/// ```
+/// use hyperfly_core::typed::{from_value, Typed};
+/// #[derive(Typed)]
+/// struct Place { id: Option<u32> }
+/// #[derive(Typed)]
+/// struct Note { id: u32, #[serde(flatten)] place: Place }
+/// from_value::<Note>(&hyperfly_core::Value::Null);
+/// ```
 #[cfg(all(doctest, feature = "derive"))]
 struct CompileFail;

@@ -904,6 +904,26 @@ fn a_field_that_does_not_travel_is_not_looked_at() {
     assert!(from_value::<Partly>(&json!({"a": 1, "c": 2})).is_err());
 }
 
+/// serde does not support `deny_unknown_fields` with a flattened struct that flattens another one: it
+/// takes the fields of both for unknown.
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
+struct Closed {
+    a: u8,
+    #[serde(flatten)]
+    place: Place,
+}
+
+#[test]
+fn the_fields_of_all_flattened_structs_are_known() {
+    let value = json!({"a": 1, "page": 2, "column": 3});
+    assert!(serde_json::from_value::<Closed>(value.clone()).is_err());
+    let closed: Closed = from_value(&value).unwrap();
+    assert_eq!(to_value::<Value>(&closed).unwrap(), value);
+    let error = from_value::<Closed>(&json!({"a": 1, "page": 2, "pages": 3})).unwrap_err();
+    assert_eq!(error.to_string(), "type: $.pages: there is no such field");
+}
+
 /// Maps with integer keys inside what serde reads twice: it looks for an integer there and finds
 /// text, so it refuses what it has written itself.
 #[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]

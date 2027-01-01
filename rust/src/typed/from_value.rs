@@ -26,12 +26,80 @@ static UNBOUNDED: Limits = Limits {
     max_byte_amplification: u64::MAX,
 };
 
-/// Reads a value without a type as a `T`.
+/// Reads a value without a type, a [`hyperfly_core::Value`](crate::Value) or a `serde_json::Value`,
+/// as a `T`.
+///
+/// It gives what `serde_json::from_value` gives for the same type, or an error, from the same
+/// attributes. It needs neither serde nor the schema, and is one function for all types, so a program
+/// with many of them stays small.
+///
+#[cfg_attr(feature = "derive", doc = "```")]
+#[cfg_attr(not(feature = "derive"), doc = "```ignore")]
+/// use hyperfly_core::typed::{from_value, to_value, Typed};
+/// use hyperfly_core::{ErrorCode, Value};
+///
+/// #[derive(Typed, Debug, PartialEq)]
+/// struct Page {
+///     title: String,
+///     #[serde(default)]
+///     widths: Vec<f64>,
+/// }
+///
+/// let object = |widths| {
+///     let title = Value::Str("Notes".into());
+///     Value::Object(vec![("title".into(), title), ("widths".into(), widths)])
+/// };
+/// let value = object(Value::Array(vec![Value::Float(1.0), Value::Float(2.5)]));
+/// let page: Page = from_value(&value)?;
+/// assert_eq!(page, Page { title: "Notes".into(), widths: vec![1.0, 2.5] });
+/// assert_eq!(to_value::<Value>(&page)?, value);
+///
+/// // An error names the place.
+/// let error = from_value::<Page>(&object(Value::Array(vec![Value::Null]))).unwrap_err();
+/// assert_eq!(error.code(), ErrorCode::Type);
+/// assert!(error.message().starts_with("$.widths[0]: "));
+/// # Ok::<(), hyperfly_core::Error>(())
+/// ```
+///
+/// Lists and objects may nest 128 levels deep, which is what `serde_json` reads from text, and is
+/// the error [`ErrorCode::Depth`] beyond that. [`from_value_with_depth`] takes another number.
+///
+/// What is an error here and not with serde:
+///
+/// - An integer beyond 2^53 - 1, also in free JSON, and a number that an `f32` would make infinite.
+/// - A missing `Option` with `#[hyperfly(required)]`.
+/// - A struct from a list, `[1, 2]` for `{"x": 1, "y": 2}`, when the list leaves out fields with a
+///   default or the struct has fields that do not travel. Any other such list is read.
+/// - The number of a variant in place of its name, which serde takes inside of some enums.
+///
+/// What is read differently, always because an attribute says so:
+///
+/// - `#[hyperfly(ignore_serde)]` and `#[hyperfly(via = "Type")]` are taken at their word. Code that
+///   only serde can run is not run: the value is the one of the field's type or of `Type`. Where
+///   the code accepts another form or checks the value, this does not. A second name by `alias` is a
+///   field like any unknown one.
+/// - With `#[hyperfly(keep_null)]` null is `Some(None)`, and with `#[hyperfly(null_if_not_finite)]`
+///   it is NaN, whether or not serde has code for it.
+/// - A field that does not travel, by `skip` or `only`, is not looked at and has the value it has after
+///   decoding. serde puts it in or misses it.
+///
+/// And more is read in two places: integers as the keys of a map inside an enum with a tag, an
+/// untagged enum or a flattened struct, where serde refuses them, and `deny_unknown_fields`
+/// together with `flatten`, which serde does not support: here the fields of all flattened structs
+/// are known.
+///
+/// A [`hyperfly_core::Value`](crate::Value) can hold an object with the same name twice. That is the
+/// error [`ErrorCode::Duplicate`], unless the type has no such field. A type with a hand-written
+/// `Deserialize` is read as its attributes say, which nothing can compare with the code.
 pub fn from_value<T: Typed>(value: &impl Untyped) -> Result<T> {
     from_value_with_depth(value, DEPTH)
 }
 
 /// [`from_value`] for lists and objects that nest up to `depth` levels.
+///
+/// Every level takes stack: allow 2 KB in a release build and 8 KB in a debug build, and more for
+/// types with very large fields. The main thread of a program often has 8 MB, one that the standard
+/// library starts has 2 MB, and WebAssembly has 1 MB unless it is linked with more.
 pub fn from_value_with_depth<T: Typed>(value: &impl Untyped, depth: u32) -> Result<T> {
     let shape = T::hyperfly_shape::<ForValue>();
     let body = write(value, shape, depth, None)?;

@@ -9,12 +9,45 @@ use super::view::{Ref, Struct};
 use super::Encode;
 use crate::wire::{ErrorCode, Result};
 
-/// Makes a value without a type of `value`.
+/// Makes a value without a type, a [`hyperfly_core::Value`](crate::Value) or a `serde_json::Value`,
+/// of `value`.
+///
+/// It gives what `serde_json::to_value` gives for the same type, from the same attributes: a float
+/// field is always a float, and one that is not finite is null. What [`from_value`](super::from_value())
+/// says about attributes holds here as well: code that only serde can run is not run, `None` in a
+/// field with `#[hyperfly(keep_null)]` is left out, and so are fields that do not travel. The
+/// elements of a `HashSet` come in an order that depends on them alone. When a struct has a field of
+/// the same name as one that is flattened into it, only its own is there.
+///
+#[cfg_attr(feature = "derive", doc = "```")]
+#[cfg_attr(not(feature = "derive"), doc = "```ignore")]
+/// use hyperfly_core::typed::{to_value, Encode};
+/// use hyperfly_core::Value;
+///
+/// #[derive(Encode)]
+/// #[serde(tag = "kind", rename_all = "camelCase")]
+/// enum Block<'a> {
+///     Text { text: &'a str },
+///     PageBreak,
+/// }
+///
+/// let Value::Array(blocks) = to_value(&vec![Block::Text { text: "a" }, Block::PageBreak])? else {
+///     panic!("a list is an array")
+/// };
+/// assert_eq!(blocks[0].get("text"), Some(&Value::Str("a".into())));
+/// assert_eq!(blocks[1].get("kind"), Some(&Value::Str("pageBreak".into())));
+/// # Ok::<(), hyperfly_core::Error>(())
+/// ```
+///
+/// Lists and objects may nest 128 levels deep; [`to_value_with_depth`] takes another number. A
+/// variant that serde skips has no value and is the error [`ErrorCode::Type`], and an integer that
+/// [`Value::Int`](crate::Value::Int) has no place for is [`ErrorCode::Range`].
 pub fn to_value<V: Untyped>(value: &impl Encode) -> Result<V> {
     to_value_with_depth(value, DEPTH)
 }
 
-/// [`to_value`] for lists and objects that nest up to `depth` levels.
+/// [`to_value`] for lists and objects that nest up to `depth` levels. What
+/// [`from_value_with_depth`](super::from_value_with_depth) says about the stack holds here as well.
 pub fn to_value_with_depth<V: Untyped>(value: &impl Encode, depth: u32) -> Result<V> {
     fn make<V: Tree>(shape: &'static Shape, value: Ref<'_>, depth: u32) -> Result<V> {
         let mut maker = Maker {

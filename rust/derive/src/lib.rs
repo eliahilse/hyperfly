@@ -76,6 +76,8 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 /// - `#[hyperfly(via = "Type")]` on a field or type: it travels as `Type`, through
 ///   `Clone + Into<Type>` and `TryFrom<Type>`. On an `Option<T>` field it converts the `T`. A
 ///   refused conversion is the error `range`.
+///   [`from_value`](https://docs.rs/hyperfly-core/latest/hyperfly_core/typed/fn.from_value.html)
+///   and `to_value` take the JSON of `Type` for the one of the field.
 /// - `#[hyperfly(required)]` on an `Option` field: it is always there, and may be null. That is
 ///   what a `deserialize_with` does that only calls `Option::deserialize`, because serde then
 ///   reports a missing field.
@@ -84,7 +86,9 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 ///   wraps what it has read in `Some`. A missing field reads as its serde default as always, so
 ///   with such code the field or the struct needs `#[serde(default)]`. For serde to write the same,
 ///   add `skip_serializing_if = "Option::is_none"`.
-/// - `#[hyperfly(ignore_serde)]` on a field: the attribute does not matter here.
+/// - `#[hyperfly(ignore_serde)]` on a field: the attribute does not matter here. `from_value` and
+///   `to_value` do not run its code either, and take the JSON of the field's type. Where the code
+///   drops, checks or rewrites something, they differ from serde without an error.
 /// - `#[hyperfly(null_if_not_finite)]` on an `f64` or `f32` field: NaN and the infinities are
 ///   written as null. Null reads as NaN, or as `None` in an `Option`.
 ///
@@ -103,7 +107,8 @@ use syn::{parse_quote, Data, DeriveInput, Error, GenericParam, Generics, Ident, 
 ///
 /// - A `None` that its predicate would write, in a field that reads as `None` when it is missing,
 ///   is left out instead of being written as null. Both read the same.
-/// - A field whose type is a struct of one unnamed `Option` may be missing, like the `Option`.
+/// - A field whose type is a struct of one unnamed `Option` may be missing, like the `Option`,
+///   except in `from_value`.
 /// - An `f32` is sent as the number it is. JSON text rounds it to fewer digits, so a peer reads
 ///   0.10000000149011612 here where it reads 0.1 there.
 /// - A `HashSet` is written in an order that depends on its elements alone, so that equal sets
