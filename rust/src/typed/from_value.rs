@@ -301,18 +301,22 @@ impl Walker<'_> {
     /// A map, or an object of free JSON.
     fn map<V: Tree>(&mut self, object: &V::Entries, ty: Option<Get>) -> Step {
         self.enter()?;
-        self.out.uvarint(V::entries(object).count() as u64);
-        for (key, value) in V::entries(object) {
-            let step = self.str(key).and_then(|()| self.check());
-            let step = step.and_then(|()| match ty {
-                Some(ty) => self.value(ty(), value),
-                None => self.json(value),
-            });
-            if step.is_err() {
-                at_key(&mut self.path, key);
-                return step;
+        self.out.uvarint(V::count(object) as u64);
+        let mut done = Ok(());
+        V::each(object, &mut |key, value| {
+            done = self.str(key).and_then(|()| self.check());
+            if done.is_ok() {
+                done = match ty {
+                    Some(ty) => self.value(ty(), value),
+                    None => self.json(value),
+                };
             }
-        }
+            if done.is_err() {
+                at_key(&mut self.path, key);
+            }
+            done.is_ok()
+        });
+        done?;
         self.leave()
     }
 
@@ -502,14 +506,15 @@ impl Walker<'_> {
 
     /// Refuses an object with a name that none of `known` holds.
     fn closed<V: Tree>(&mut self, object: &V::Entries, known: &[&[&str]]) -> Step {
-        for (name, _) in V::entries(object) {
+        let mut done = Ok(());
+        V::each(object, &mut |name, _| {
             if !known.iter().any(|names| names.contains(&name)) {
-                let step = Err(self.fail(ErrorCode::Type, "there is no such field"));
+                done = Err(self.fail(ErrorCode::Type, "there is no such field"));
                 at_field(&mut self.path, name);
-                return step;
             }
-        }
-        Ok(())
+            done.is_ok()
+        });
+        done
     }
 
     /// Makes room for the bitmaps of a struct and returns where they start.
@@ -751,6 +756,10 @@ impl Walker<'_> {
 
 /// The only entry of an object.
 fn single<V: Tree>(object: &V::Entries) -> Option<(&str, &V)> {
-    let mut entries = V::entries(object);
-    entries.next().filter(|_| entries.next().is_none())
+    let mut first = None;
+    V::each(object, &mut |name, value| {
+        first = Some((name, value));
+        false
+    });
+    first.filter(|_| V::count(object) == 1)
 }

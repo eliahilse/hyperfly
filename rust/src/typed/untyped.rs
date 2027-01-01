@@ -41,8 +41,10 @@ pub trait Tree: Sized + 'static {
 
     /// What the value is.
     fn look(&self) -> Look<'_, Self>;
-    /// The entries, in their order.
-    fn entries(object: &Self::Entries) -> impl Iterator<Item = (&str, &Self)>;
+    /// The number of entries.
+    fn count(object: &Self::Entries) -> usize;
+    /// Calls `visit` with every entry, in their order, until it returns false.
+    fn each<'a>(object: &'a Self::Entries, visit: &mut dyn FnMut(&'a str, &'a Self) -> bool);
     /// The value under `name`, and whether there is another one.
     fn find<'a>(object: &'a Self::Entries, name: &str) -> (Option<&'a Self>, bool);
 
@@ -89,8 +91,15 @@ impl Tree for Value {
             Value::Object(entries) => Look::Object(entries),
         }
     }
-    fn entries(object: &Self::Entries) -> impl Iterator<Item = (&str, &Self)> {
-        object.iter().map(|(name, value)| (name.as_str(), value))
+    fn count(object: &Self::Entries) -> usize {
+        object.len()
+    }
+    fn each<'a>(object: &'a Self::Entries, visit: &mut dyn FnMut(&'a str, &'a Self) -> bool) {
+        for (name, value) in object {
+            if !visit(name, value) {
+                break;
+            }
+        }
     }
     fn find<'a>(object: &'a Self::Entries, name: &str) -> (Option<&'a Self>, bool) {
         let mut found = object.iter().filter(|(key, _)| key == name);

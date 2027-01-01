@@ -236,8 +236,15 @@ impl Tree for Value {
             Value::Object(entries) => Look::Object(entries),
         }
     }
-    fn entries(object: &Self::Entries) -> impl Iterator<Item = (&str, &Self)> {
-        object.iter().map(|(name, value)| (name.as_str(), value))
+    fn count(object: &Self::Entries) -> usize {
+        object.len()
+    }
+    fn each<'a>(object: &'a Self::Entries, visit: &mut dyn FnMut(&'a str, &'a Self) -> bool) {
+        for (name, value) in object {
+            if !visit(name, value) {
+                break;
+            }
+        }
     }
     fn find<'a>(object: &'a Self::Entries, name: &str) -> (Option<&'a Self>, bool) {
         (object.get(name), false)
