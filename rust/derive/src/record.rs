@@ -433,7 +433,7 @@ impl<'t> Record<'t> {
             }
             Role::Flat => {
                 let ty = &member.ty;
-                Some(quote!(<#ty as #lib::Fields>::TYPES[<__Use as #lib::Use>::AT]))
+                Some(quote!(<#ty as #lib::Fields>::TYPES[<__HyperflyUse as #lib::Use>::AT]))
             }
             Role::Hidden if !member.attrs.flatten => Some(quote!(&[])),
             Role::Hidden | Role::Ignored => None,

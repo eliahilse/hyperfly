@@ -161,7 +161,7 @@ pub trait Encode: Sized {
 
     /// What the type is, as data.
     #[doc(hidden)]
-    fn shape<U: Use>() -> &'static Shape;
+    fn hyperfly_shape<U: Use>() -> &'static Shape;
 
     /// The value, to write it.
     #[doc(hidden)]

@@ -197,10 +197,10 @@ impl Target {
             ),
         };
         quote! {
-            fn shape<__Use: #lib::Use>() -> &'static #lib::Shape {
+            fn hyperfly_shape<__HyperflyUse: #lib::Use>() -> &'static #lib::Shape {
                 const {
                     &#lib::Shape::#kind(
-                        if <__Use as #lib::Use>::NAMES {
+                        if <__HyperflyUse as #lib::Use>::NAMES {
                             ::core::option::Option::Some(const {
                                 &#lib::Name {
                                     text: #text,
@@ -218,10 +218,10 @@ impl Target {
         }
     }
 
-    /// The function that gives the data of `ty`, for the use that `__Use` names.
+    /// The function that gives the data of `ty`, for the use that `__HyperflyUse` names.
     fn get(&self, ty: &impl ToTokens) -> TokenStream {
         let lib = &self.lib;
-        quote!(<#ty as #lib::Encode>::shape::<__Use>)
+        quote!(<#ty as #lib::Encode>::hyperfly_shape::<__HyperflyUse>)
     }
 
     /// The implementation of a trait for reading, if the type is read.

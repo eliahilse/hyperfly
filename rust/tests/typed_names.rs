@@ -293,3 +293,21 @@ fn a_type_inside_a_merged_one_is_counted_once() {
     assert_eq!(definitions::<Notes>(), ["Note"]);
     assert_eq!(TypedCodec::<Notes>::schema(), TypedCodec::<Twice>::schema());
 }
+
+/// A function of the user's own may be called like something the derive has to say about a type.
+#[test]
+fn everyday_names_stay_free() {
+    trait Draw {
+        fn shape() -> &'static str;
+    }
+    #[derive(Encode)]
+    struct Dot {
+        x: u8,
+    }
+    impl Draw for Dot {
+        fn shape() -> &'static str {
+            "round"
+        }
+    }
+    assert_eq!((Dot::shape(), Dot { x: 1 }.x), ("round", 1));
+}
