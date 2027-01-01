@@ -74,7 +74,7 @@ pub const fn holds(names: &[&str], name: &str) -> bool {
 
 /// Whether the struct itself has a field of this name, wherever it stands. serde fills that one
 /// and leaves a flattened field of the same name empty.
-const fn taken(parts: &[Part], name: &str) -> bool {
+pub(super) const fn taken(parts: &[Part], name: &str) -> bool {
     let mut i = 0;
     while i < parts.len() {
         if let Some(own) = parts[i].own() {

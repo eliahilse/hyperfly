@@ -36,9 +36,17 @@ pub fn expand(target: &Target, data: DataStruct) -> Result<TokenStream> {
 
 fn named(target: &Target, record: &Record) -> TokenStream {
     let lib = &target.lib;
-    let node = target.node(
-        "named",
-        quote!(|shapes| #lib::Node::Struct(<Self as #lib::Fields>::fields(shapes))),
+    let shape = target.shape(
+        "Struct",
+        quote! {
+            const {
+                &#lib::Record {
+                    names: <Self as #lib::Fields>::NAMES,
+                    types: <Self as #lib::Fields>::TYPES[<__HyperflyUse as #lib::Use>::AT],
+                    table: <Self as #lib::Fields>::TABLE,
+                }
+            }
+        },
     );
     let base = target
         .attrs
@@ -61,9 +69,7 @@ fn named(target: &Target, record: &Record) -> TokenStream {
             const CLASS: #lib::Class = #lib::Class::Object;
             type Identity = #identity;
 
-            fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
-                #node
-            }
+            #shape
             fn view(&self) -> #lib::Ref<'_> {
                 #lib::Ref::Struct(self)
             }
@@ -86,17 +92,19 @@ fn named(target: &Target, record: &Record) -> TokenStream {
         },
     );
     let (parts, count, table) = (record.parts(), record.count(), record.table());
-    let (schema, read) = (record.schema(), record.read(Access::Own));
+    let (types, read) = (record.types(), record.read(Access::Own));
     let fields = target.implement(
         "Fields",
         quote! {
             const NAMES: &'static [&'static str] = &#lib::names::<#count>(#parts);
             const TABLE: &'static #lib::Table = #table;
+            const TYPES: [&'static [#lib::Get]; 1] = [
+                {
+                    type __HyperflyUse = #lib::ForSchema;
+                    #types
+                },
+            ];
 
-            #[allow(unused_variables)]
-            fn fields(shapes: &mut #lib::Shapes) -> ::std::vec::Vec<#lib::Field> {
-                #schema
-            }
             fn as_struct(&self) -> &dyn #lib::Struct {
                 self
             }
@@ -196,7 +204,11 @@ fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
     let others = !beside.is_empty();
     let clear = others.then(|| quote!(*self = <Self as #lib::Typed>::blank();));
     let encoded = quote!(<#ty as #lib::Encode>);
-    let node = target.node("wrapper", quote!(#encoded::node));
+    let inner = target.get(&ty);
+    let shape = target.shape(
+        "Wrapper",
+        quote!(const { &#lib::Wrapper { inner: #inner, field: true } }),
+    );
     let ty = quote!(<#ty as #lib::Typed>);
     let identity = target.identity();
     let encode = target.implement(
@@ -208,12 +220,7 @@ fn wrapper(target: &Target, fields: &Fields) -> Result<TokenStream> {
             const OWN_NULL: bool = #encoded::OWN_NULL;
             type Identity = #identity;
 
-            fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
-                #node
-            }
-            fn field_node(shapes: &mut #lib::Shapes) -> #lib::Node {
-                #encoded::field_node(shapes)
-            }
+            #shape
             fn view(&self) -> #lib::Ref<'_> {
                 #encoded::view(&self.#member)
             }

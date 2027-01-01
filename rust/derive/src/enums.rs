@@ -273,30 +273,28 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
         Form::Tagged | Form::Adjacent => quote!(Object),
         Form::Untagged => quote!(None),
     };
-    let node = match form {
-        Form::Plain => quote!(#lib::Node::Enum(::std::vec![#(#names.to_owned()),*])),
+    let held = variants.iter().map(|variant| held(target, variant));
+    let shape = match form {
+        Form::Plain => target.shape("Members", quote!(const { &[#(#names),*] })),
         Form::Tagged | Form::Adjacent => {
             let tag = target.attrs.tag();
-            let nodes = variants.iter().map(|variant| match target.attrs.content() {
-                Some(content) => content_node(lib, variant, content),
-                None => node(lib, variant),
-            });
-            quote! {
-                #lib::Node::Union {
-                    tag: #tag.to_owned(),
-                    variants: ::std::vec![
-                        #(#lib::Named { name: #names.to_owned(), ty: #nodes }),*
-                    ],
-                }
-            }
+            let content = target.attrs.content().map_or(String::new(), LitStr::value);
+            target.shape(
+                "Union",
+                quote! {
+                    const {
+                        &#lib::Union {
+                            tag: #tag,
+                            content: #content,
+                            names: &[#(#names),*],
+                            variants: const { &[#(#held),*] },
+                        }
+                    }
+                },
+            )
         }
-        Form::Untagged => {
-            let nodes = variants.iter().map(|variant| node(lib, variant));
-            quote!(#lib::Node::OneOf(::std::vec![#(#nodes),*]))
-        }
+        Form::Untagged => target.shape("OneOf", quote!(const { &[#(#held),*] })),
     };
-
-    let node = target.node("named", quote!(|shapes| #node));
 
     let blank = blank_variant(variants, &target.ident);
     let (blank_value, depths) = {
@@ -377,9 +375,7 @@ fn generate(target: &Target, form: &Form, variants: &[Variant], skipped: &[Ident
             const CLASS: #lib::Class = #lib::Class::#class;
             type Identity = #identity;
 
-            fn node(shapes: &mut #lib::Shapes) -> #lib::Node {
-                #node
-            }
+            #shape
             fn view(&self) -> #lib::Ref<'_> {
                 const { #asserts };
                 match self {
@@ -579,36 +575,22 @@ fn content(target: &Target, variants: &[Variant]) -> (Option<TokenStream>, Vec<T
     (shown, lent)
 }
 
-/// The struct of a variant that stands in the field `content`.
-fn content_node(lib: &TokenStream, variant: &Variant, content: &LitStr) -> TokenStream {
-    let held =
-        |ty: TokenStream| quote!(#lib::Node::Struct(#lib::Held::<#ty>::fields(shapes, #content)));
+/// What a variant holds, as data.
+fn held(target: &Target, variant: &Variant) -> TokenStream {
+    let lib = &target.lib;
     match &variant.content {
-        Content::Unit => node(lib, variant),
-        Content::Newtype(ty) => held(quote!(#ty)),
-        Content::Tuple(types) => held(quote!((#(#types),*))),
-        Content::Record(_) => {
-            let node = node(lib, variant);
-            quote! {
-                #lib::Node::Struct(::std::vec![#lib::Field {
-                    name: #content.to_owned(),
-                    ty: #node,
-                    optional: false,
-                    nullable: false,
-                }])
-            }
+        Content::Unit => quote!(#lib::Variant::Unit),
+        Content::Newtype(ty) => {
+            let get = target.get(ty);
+            quote!(#lib::Variant::One(#get))
         }
-    }
-}
-
-fn node(lib: &TokenStream, variant: &Variant) -> TokenStream {
-    match &variant.content {
-        Content::Unit => quote!(#lib::Node::Struct(::std::vec::Vec::new())),
-        Content::Newtype(ty) => quote!(<#ty as #lib::Encode>::node(shapes)),
-        Content::Tuple(types) => quote!(<(#(#types),*) as #lib::Encode>::node(shapes)),
+        Content::Tuple(types) => {
+            let get = target.get(&quote!((#(#types),*)));
+            quote!(#lib::Variant::One(#get))
+        }
         Content::Record(record) => {
-            let schema = record.schema();
-            quote!(#lib::Node::Struct(#schema))
+            let data = record.data();
+            quote!(#lib::Variant::Record(#data))
         }
     }
 }

@@ -2,13 +2,15 @@
 
 pub use super::read::Reader;
 pub use super::read::{FieldWalk, DONE};
-pub use super::schema::Shapes;
+pub use super::schema::Said;
+pub use super::shape::{
+    identity, types, ForSchema, Get, Name, Record, Shape, Union, Use, Variant, Wrapper,
+};
 pub use super::table::{
     count, entries, holds, names, Part, Table, INDEX, NEEDED, NULLABLE, ON_NULL, OPTIONAL,
 };
 pub use super::view::{Entries, Items, Ref, Struct, Via};
 pub use super::{Class, Encode, Fields, ReadFields, Typed};
-pub use crate::ir::{Field, Named, Node};
 use crate::wire::ErrorCode;
 use std::marker::PhantomData;
 
@@ -268,21 +270,10 @@ impl Struct for Unit {
 pub struct Held<T>(PhantomData<T>);
 
 impl<T: Encode> Held<T> {
-    const PARTS: &'static [Part] = &Self::parts("");
+    const PARTS: &'static [Part] = &[Part::Field("", flags::<T>(Missing::Never, true, false))];
     /// The table of the struct.
     pub const TABLE: &'static Table =
         &Table::new(const { &entries::<1>(Self::PARTS) }, Self::PARTS);
-
-    const fn parts(name: &'static str) -> [Part; 1] {
-        [Part::Field(name, flags::<T>(Missing::Never, true, false))]
-    }
-
-    /// The schema of the field, which is called `name`.
-    pub fn fields(shapes: &mut Shapes, name: &'static str) -> Vec<Field> {
-        let mut fields = Vec::new();
-        shapes.field::<T>(&mut fields, &Self::parts(name), 0);
-        fields
-    }
 }
 
 impl<T: Typed> Held<T> {
@@ -360,37 +351,5 @@ pub trait PickBlank<T> {
 impl<T: Typed> PickBlank<T> for Pick<T> {
     fn pick(&self) -> T {
         T::blank()
-    }
-}
-
-impl Shapes {
-    /// Appends the travelling field number `at` of `parts`, unless a struct this one is flattened
-    /// into has a field of that name. The type of such a field is not looked at either: it would
-    /// count as used, and a schema may not define what nothing reaches.
-    pub fn field<T: Encode>(&mut self, fields: &mut Vec<Field>, parts: &[Part], at: usize) {
-        let Part::Field(name, flags) = &parts[at] else {
-            return;
-        };
-        if self.taken.contains(name) {
-            return;
-        }
-        // The names are taken in this struct only, not in the types of its fields.
-        let taken = std::mem::take(&mut self.taken);
-        let ty = T::field_node(self);
-        self.taken = taken;
-        fields.push(Field {
-            name: (*name).to_owned(),
-            ty,
-            optional: flags & OPTIONAL != 0,
-            nullable: flags & NULLABLE != 0,
-        });
-    }
-
-    /// Appends the fields of a struct flattened into the one of `parts`.
-    pub fn flat<T: Fields>(&mut self, fields: &mut Vec<Field>, parts: &[Part]) {
-        let before = self.taken.len();
-        self.taken.extend(parts.iter().filter_map(Part::own));
-        fields.extend(T::fields(self));
-        self.taken.truncate(before);
     }
 }

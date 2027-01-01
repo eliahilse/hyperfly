@@ -2,12 +2,12 @@
 
 use super::derive::{entries, flags, Missing, Part, DONE};
 use super::schema::Of;
+use super::shape::{ForSchema, Record};
 use super::view::Via;
 use super::{
-    hash, Class, Encode, Entries, Fields, Items, ReadFields, Reader, Ref, Shapes, Struct, Table,
-    Typed,
+    hash, Class, Encode, Entries, Fields, Get, Items, ReadFields, Reader, Ref, Shape, Struct,
+    Table, Typed, Use,
 };
-use crate::ir::{Field, Node};
 use crate::wire::ErrorCode;
 #[cfg(feature = "indexmap")]
 use indexmap::{map as index_map, IndexMap};
@@ -22,8 +22,8 @@ impl Encode for bool {
     const CLASS: Class = Class::Boolean;
     type Identity = Self;
 
-    fn node(_: &mut Shapes) -> Node {
-        Node::Bool
+    fn hyperfly_shape<U: Use>() -> &'static Shape {
+        &Shape::Bool
     }
     fn view(&self) -> Ref<'_> {
         Ref::Bool(*self)
@@ -41,13 +41,13 @@ impl Typed for bool {
 }
 
 macro_rules! integers {
-    ($($type:ty: $read:ident($($bound:expr),*) -> $view:ident as $wide:ty, $node:expr;)*) => { $(
+    ($($type:ty: $read:ident($($bound:expr),*) -> $view:ident as $wide:ty, $shape:expr;)*) => { $(
         impl Encode for $type {
             const CLASS: Class = Class::Number;
             type Identity = Self;
 
-            fn node(_: &mut Shapes) -> Node {
-                $node
+            fn hyperfly_shape<U: Use>() -> &'static Shape {
+                &$shape
             }
             fn view(&self) -> Ref<'_> {
                 Ref::$view(*self as $wide)
@@ -66,32 +66,26 @@ macro_rules! integers {
     )* };
 }
 
-/// An `int`. A signed type declares no bounds: a `min` would make every small number long on the
-/// wire, and the reader checks the range of the type anyway. The same goes for the width of
-/// `usize`, which must not change the schema.
-fn int(min: Option<i64>, max: Option<i64>) -> Node {
-    Node::Int { min, max }
-}
-
+// The width of `usize` must not change the schema, which has no maximum for it.
 integers! {
-    u8: unsigned(u8::MAX as u64) -> Unsigned as u64, int(Some(0), Some(i64::from(u8::MAX)));
-    u16: unsigned(u16::MAX as u64) -> Unsigned as u64, int(Some(0), Some(i64::from(u16::MAX)));
-    u32: unsigned(u32::MAX as u64) -> Unsigned as u64, int(Some(0), Some(i64::from(u32::MAX)));
-    u64: unsigned(u64::MAX) -> Unsigned as u64, int(Some(0), None);
-    usize: unsigned(usize::MAX as u64) -> Unsigned as u64, int(Some(0), None);
-    i8: signed(i8::MIN as i64, i8::MAX as i64) -> Signed as i64, int(None, None);
-    i16: signed(i16::MIN as i64, i16::MAX as i64) -> Signed as i64, int(None, None);
-    i32: signed(i32::MIN as i64, i32::MAX as i64) -> Signed as i64, int(None, None);
-    i64: signed(i64::MIN, i64::MAX) -> Signed as i64, int(None, None);
-    isize: signed(isize::MIN as i64, isize::MAX as i64) -> Signed as i64, int(None, None);
+    u8: unsigned(u8::MAX as u64) -> Unsigned as u64, Shape::Unsigned(u8::BITS, true);
+    u16: unsigned(u16::MAX as u64) -> Unsigned as u64, Shape::Unsigned(u16::BITS, true);
+    u32: unsigned(u32::MAX as u64) -> Unsigned as u64, Shape::Unsigned(u32::BITS, true);
+    u64: unsigned(u64::MAX) -> Unsigned as u64, Shape::Unsigned(u64::BITS, false);
+    usize: unsigned(usize::MAX as u64) -> Unsigned as u64, Shape::Unsigned(usize::BITS, false);
+    i8: signed(i8::MIN as i64, i8::MAX as i64) -> Signed as i64, Shape::Signed(i8::BITS);
+    i16: signed(i16::MIN as i64, i16::MAX as i64) -> Signed as i64, Shape::Signed(i16::BITS);
+    i32: signed(i32::MIN as i64, i32::MAX as i64) -> Signed as i64, Shape::Signed(i32::BITS);
+    i64: signed(i64::MIN, i64::MAX) -> Signed as i64, Shape::Signed(i64::BITS);
+    isize: signed(isize::MIN as i64, isize::MAX as i64) -> Signed as i64, Shape::Signed(isize::BITS);
 }
 
 impl Encode for f64 {
     const CLASS: Class = Class::Number;
     type Identity = Self;
 
-    fn node(_: &mut Shapes) -> Node {
-        Node::Float64
+    fn hyperfly_shape<U: Use>() -> &'static Shape {
+        &Shape::Float
     }
     fn view(&self) -> Ref<'_> {
         Ref::Float(*self)
@@ -112,8 +106,8 @@ impl Encode for f32 {
     const CLASS: Class = Class::Number;
     type Identity = Self;
 
-    fn node(_: &mut Shapes) -> Node {
-        Node::Float64
+    fn hyperfly_shape<U: Use>() -> &'static Shape {
+        &Shape::Float
     }
     fn view(&self) -> Ref<'_> {
         Ref::Float(f64::from(*self))
@@ -140,8 +134,8 @@ macro_rules! texts {
             const CLASS: Class = Class::String;
             type Identity = String;
 
-            fn node(_: &mut Shapes) -> Node {
-                Node::Str
+            fn hyperfly_shape<U: Use>() -> &'static Shape {
+                &Shape::Str
             }
             fn view(&self) -> Ref<'_> {
                 Ref::Str(self)
@@ -199,11 +193,8 @@ macro_rules! pointers {
             const OWN_NULL: bool = T::OWN_NULL;
             type Identity = T::Identity;
 
-            fn node(shapes: &mut Shapes) -> Node {
-                T::node(shapes)
-            }
-            fn field_node(shapes: &mut Shapes) -> Node {
-                T::field_node(shapes)
+            fn hyperfly_shape<U: Use>() -> &'static Shape {
+                T::hyperfly_shape::<U>()
             }
             fn view(&self) -> Ref<'_> {
                 T::view(self)
@@ -219,10 +210,8 @@ macro_rules! pointers {
         impl<$($life,)? T: Fields $(+ $clone)?> Fields for $type {
             const NAMES: &'static [&'static str] = T::NAMES;
             const TABLE: &'static Table = T::TABLE;
+            const TYPES: [&'static [Get]; 1] = T::TYPES;
 
-            fn fields(shapes: &mut Shapes) -> Vec<Field> {
-                T::fields(shapes)
-            }
             fn as_struct(&self) -> &dyn Struct {
                 T::as_struct(self)
             }
@@ -321,15 +310,9 @@ impl<T: Encode> Encode for Option<T> {
     const OWN_NULL: bool = T::OWN_NULL;
     type Identity = Of<Option<()>, T::Identity>;
 
-    fn node(shapes: &mut Shapes) -> Node {
+    fn hyperfly_shape<U: Use>() -> &'static Shape {
         const { assert!(Self::MAY_MISS) };
-        match T::OWN_NULL {
-            true => T::node(shapes),
-            false => Node::Nullable(Box::new(T::node(shapes))),
-        }
-    }
-    fn field_node(shapes: &mut Shapes) -> Node {
-        T::node(shapes)
+        const { &Shape::Option(T::hyperfly_shape::<U>, T::OWN_NULL) }
     }
     fn view(&self) -> Ref<'_> {
         const { assert!(Self::MAY_MISS) };
@@ -395,11 +378,8 @@ macro_rules! lists {
             const CLASS: Class = Class::Array;
             type Identity = Of<Vec<()>, T::Identity>;
 
-            fn node(shapes: &mut Shapes) -> Node {
-                Node::Array {
-                    element: Box::new(T::node(shapes)),
-                    length: None,
-                }
+            fn hyperfly_shape<U: Use>() -> &'static Shape {
+                const { &Shape::List(T::hyperfly_shape::<U>) }
             }
             fn view(&self) -> Ref<'_> {
                 Ref::List(self)
@@ -491,8 +471,8 @@ impl<T: Encode> Encode for BTreeSet<T> {
     const CLASS: Class = Class::Array;
     type Identity = Of<Vec<()>, T::Identity>;
 
-    fn node(shapes: &mut Shapes) -> Node {
-        Vec::<T>::node(shapes)
+    fn hyperfly_shape<U: Use>() -> &'static Shape {
+        Vec::<T>::hyperfly_shape::<U>()
     }
     fn view(&self) -> Ref<'_> {
         Ref::Via(self, 0)
@@ -523,8 +503,8 @@ impl<T: Encode, S> Encode for HashSet<T, S> {
     const CLASS: Class = Class::Array;
     type Identity = Of<Vec<()>, T::Identity>;
 
-    fn node(shapes: &mut Shapes) -> Node {
-        Vec::<T>::node(shapes)
+    fn hyperfly_shape<U: Use>() -> &'static Shape {
+        Vec::<T>::hyperfly_shape::<U>()
     }
     fn view(&self) -> Ref<'_> {
         Ref::Via(self, 0)
@@ -570,8 +550,8 @@ macro_rules! tuple {
             const CLASS: Class = Class::Array;
             type Identity = Of<[(); [$($at),*].len()], T::Identity>;
 
-            fn node(shapes: &mut Shapes) -> Node {
-                <[T; [$($at),*].len()]>::node(shapes)
+            fn hyperfly_shape<U: Use>() -> &'static Shape {
+                <[T; [$($at),*].len()]>::hyperfly_shape::<U>()
             }
             fn view(&self) -> Ref<'_> {
                 Ref::Fixed(self)
@@ -632,11 +612,8 @@ impl<T: Encode, const N: usize> Encode for [T; N] {
     const CLASS: Class = Class::Array;
     type Identity = Of<[(); N], T::Identity>;
 
-    fn node(shapes: &mut Shapes) -> Node {
-        Node::Array {
-            element: Box::new(T::node(shapes)),
-            length: Some(N as u64),
-        }
+    fn hyperfly_shape<U: Use>() -> &'static Shape {
+        const { &Shape::Fixed(T::hyperfly_shape::<U>, N) }
     }
     fn view(&self) -> Ref<'_> {
         Ref::Fixed(self)
@@ -805,8 +782,8 @@ impl<K: Key + Ord, V: Encode> Encode for BTreeMap<K, V> {
     const CLASS: Class = Class::Object;
     type Identity = Of<BTreeMap<(), ()>, V::Identity>;
 
-    fn node(shapes: &mut Shapes) -> Node {
-        Node::Map(Box::new(V::node(shapes)))
+    fn hyperfly_shape<U: Use>() -> &'static Shape {
+        const { &Shape::Map(V::hyperfly_shape::<U>) }
     }
     fn view(&self) -> Ref<'_> {
         Ref::Map(self)
@@ -845,8 +822,8 @@ macro_rules! hash_maps {
             const CLASS: Class = Class::Object;
             type Identity = Of<BTreeMap<(), ()>, V::Identity>;
 
-            fn node(shapes: &mut Shapes) -> Node {
-                Node::Map(Box::new(V::node(shapes)))
+            fn hyperfly_shape<U: Use>() -> &'static Shape {
+                const { &Shape::Map(V::hyperfly_shape::<U>) }
             }
             fn view(&self) -> Ref<'_> {
                 Ref::Map(self)
@@ -918,8 +895,8 @@ impl Encode for Bytes {
     const CLASS: Class = Class::Bytes;
     type Identity = Self;
 
-    fn node(_: &mut Shapes) -> Node {
-        Node::Bytes
+    fn hyperfly_shape<U: Use>() -> &'static Shape {
+        &Shape::Bytes
     }
     fn view(&self) -> Ref<'_> {
         Ref::Bytes(&self.0)
@@ -937,8 +914,19 @@ impl<T: Encode> Encode for Range<T> {
     const CLASS: Class = Class::Object;
     type Identity = Of<Range<()>, T::Identity>;
 
-    fn node(shapes: &mut Shapes) -> Node {
-        Node::Struct(Self::fields(shapes))
+    fn hyperfly_shape<U: Use>() -> &'static Shape {
+        const {
+            &Shape::Struct(
+                None,
+                const {
+                    &Record {
+                        names: Self::NAMES,
+                        types: Self::TYPES[U::AT],
+                        table: Self::TABLE,
+                    }
+                },
+            )
+        }
     }
     fn view(&self) -> Ref<'_> {
         Ref::Struct(self)
@@ -967,14 +955,11 @@ impl<T: Encode> Fields for Range<T> {
     const NAMES: &'static [&'static str] = &["start", "end"];
     const TABLE: &'static Table =
         &Table::new(&entries::<2>(&range_parts::<T>()), &range_parts::<T>());
+    const TYPES: [&'static [Get]; 1] = [&[
+        T::hyperfly_shape::<ForSchema>,
+        T::hyperfly_shape::<ForSchema>,
+    ]];
 
-    fn fields(shapes: &mut Shapes) -> Vec<Field> {
-        let mut fields = Vec::new();
-        for at in 0..2 {
-            shapes.field::<T>(&mut fields, &range_parts::<T>(), at);
-        }
-        fields
-    }
     fn as_struct(&self) -> &dyn Struct {
         self
     }

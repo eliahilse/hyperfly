@@ -64,6 +64,7 @@ pub mod derive;
 mod json;
 mod read;
 mod schema;
+mod shape;
 mod table;
 mod types;
 mod view;
@@ -77,9 +78,8 @@ pub use walk::{hash, same, walk, Event};
 #[cfg(feature = "derive")]
 pub use hyperfly_derive::{Encode, Typed};
 
-use crate::ir::{Field, Node};
 use read::Reader;
-use schema::Shapes;
+use shape::{Get, Shape, Use};
 use table::Table;
 use view::{Entries, Items, Ref, Struct};
 
@@ -159,15 +159,9 @@ pub trait Encode: Sized {
     #[doc(hidden)]
     type Identity: 'static;
 
-    /// The schema of the type.
+    /// What the type is, as data.
     #[doc(hidden)]
-    fn node(shapes: &mut Shapes) -> Node;
-
-    /// The schema of a struct field of this type, whose flags say what an `Option` would.
-    #[doc(hidden)]
-    fn field_node(shapes: &mut Shapes) -> Node {
-        Self::node(shapes)
-    }
+    fn hyperfly_shape<U: Use>() -> &'static Shape;
 
     /// The value, to write it.
     #[doc(hidden)]
@@ -253,9 +247,9 @@ pub trait Fields: Encode {
     /// The travelling fields.
     #[doc(hidden)]
     const TABLE: &'static Table;
-    /// The schema of the travelling fields.
+    /// The types of the travelling fields, in wire order, for each [`Use`].
     #[doc(hidden)]
-    fn fields(shapes: &mut Shapes) -> Vec<Field>;
+    const TYPES: [&'static [Get]; 1];
     /// The value as a struct.
     #[doc(hidden)]
     fn as_struct(&self) -> &dyn Struct;

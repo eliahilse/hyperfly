@@ -1,13 +1,16 @@
-//! The schema of a type. Names live here and in the code the derive writes for it, so a program
-//! that takes its fingerprint as a constant carries none of them.
+//! The schema of a type, built from its [`Shape`]. Names of fields and types live only in that data, so
+//! a program that takes its fingerprint as a constant carries none of them.
 
+use super::shape::{ForSchema, Get, Name, Record, Shape, Union, Variant, Wrapper};
+use super::table::{NULLABLE, OPTIONAL};
 use super::Encode;
 use crate::ir::{Field, Named, Node};
 use crate::wire::{Error, ErrorCode, Result};
 use std::any::TypeId;
 use std::marker::PhantomData;
 
-struct Shape {
+/// A named type that has been met.
+struct Met {
     id: TypeId,
     name: &'static str,
     node: Node,
@@ -17,95 +20,221 @@ struct Shape {
 /// The [`Encode::Identity`] of a type like `Kind` that holds a type with the identity `T`.
 pub struct Of<Kind, T>(PhantomData<(Kind, T)>);
 
+/// What comes with a type that says its own name.
+pub struct Said {
+    /// What Rust calls it.
+    rust: fn() -> &'static str,
+    /// Makes one definition of the types that say the same name. It is reached only through a type
+    /// that says one, so that no other program carries it.
+    merge: fn(&mut Shapes, &Node) -> Result<()>,
+}
+
+impl Said {
+    /// What comes with `T`.
+    pub const fn of<T>() -> Said {
+        Said {
+            rust: std::any::type_name::<T>,
+            merge: Shapes::merge,
+        }
+    }
+}
+
 /// The structs and enums met while a schema is built.
 ///
 /// A type met more than once becomes a definition. That is what a type that contains itself
 /// needs, and it keeps a schema from repeating a type at every place that uses it.
 #[derive(Default)]
-pub struct Shapes {
-    list: Vec<Shape>,
+struct Shapes {
+    list: Vec<Met>,
     /// The wrappers that are being built, by type.
     open: Vec<TypeId>,
-    /// The names that the structs around a flattened one keep for themselves.
-    pub(super) taken: Vec<&'static str>,
     /// The types that say their own name: their number and what Rust calls them.
     said: Vec<(usize, &'static str)>,
-    /// Makes one definition of those that say the same name. It is only there when a type says
-    /// one, so that no other program carries it.
+    /// [`Said::merge`], once a type has said its name.
     merge: Option<fn(&mut Shapes, &Node) -> Result<()>>,
 }
 
 impl Shapes {
-    /// The schema of `T`, built on the first call and referred to by number for now.
-    #[doc(hidden)]
-    pub fn named<T: Encode>(
-        &mut self,
-        name: &'static str,
-        build: impl FnOnce(&mut Shapes) -> Node,
-    ) -> Node {
-        let id = TypeId::of::<T::Identity>();
-        let number = match self.list.iter().position(|shape| shape.id == id) {
+    /// The schema of a type.
+    fn node(&mut self, shape: &'static Shape) -> Node {
+        match shape {
+            Shape::Bool => Node::Bool,
+            Shape::Float => Node::Float64,
+            Shape::Str => Node::Str,
+            Shape::Bytes => Node::Bytes,
+            Shape::Json => Node::Json,
+            Shape::Unsigned(bits, bounded) => Node::Int {
+                min: Some(0),
+                max: bounded.then(|| (1 << bits) - 1),
+            },
+            // No bounds: a `min` would make every small number long on the wire, and the reader
+            // checks the range of the type anyway.
+            Shape::Signed(_) => Node::Int {
+                min: None,
+                max: None,
+            },
+            Shape::Option(inner, true) => self.node(inner()),
+            Shape::Option(inner, false) => Node::Nullable(Box::new(self.node(inner()))),
+            Shape::List(element) => Node::Array {
+                element: Box::new(self.node(element())),
+                length: None,
+            },
+            Shape::Fixed(element, length) => Node::Array {
+                element: Box::new(self.node(element())),
+                length: Some(*length as u64),
+            },
+            Shape::Map(value) => Node::Map(Box::new(self.node(value()))),
+            Shape::Wrapper(Some(name), wrapper) => self.wrapper(name, wrapper),
+            Shape::Struct(Some(name), _)
+            | Shape::Members(Some(name), _)
+            | Shape::Union(Some(name), _)
+            | Shape::OneOf(Some(name), _) => self.named(name, shape),
+            shape => self.body(shape),
+        }
+    }
+
+    /// The schema of a struct field, whose flags say what an `Option` would.
+    fn field(&mut self, ty: Get) -> Node {
+        let mut shape = ty();
+        loop {
+            match shape {
+                Shape::Wrapper(_, wrapper) if wrapper.field => shape = (wrapper.inner)(),
+                Shape::Option(inner, _) => return self.node(inner()),
+                _ => return self.node(shape),
+            }
+        }
+    }
+
+    /// The schema of a named type, without its name.
+    fn body(&mut self, shape: &'static Shape) -> Node {
+        match shape {
+            Shape::Wrapper(_, wrapper) => self.node((wrapper.inner)()),
+            Shape::Struct(_, record) => self.record(record),
+            Shape::Members(_, names) => {
+                Node::Enum(names.iter().map(|name| (*name).to_owned()).collect())
+            }
+            Shape::Union(_, union) => self.union(union),
+            Shape::OneOf(_, variants) => {
+                Node::OneOf(variants.iter().map(|it| self.variant(it)).collect())
+            }
+            _ => Node::Bool,
+        }
+    }
+
+    fn record(&mut self, record: &'static Record) -> Node {
+        let fields = record.names.iter().zip(record.types);
+        let fields = fields.zip(record.table.entries);
+        Node::Struct(
+            fields
+                .map(|((name, ty), flags)| Field {
+                    name: (*name).to_owned(),
+                    ty: self.field(*ty),
+                    optional: flags & OPTIONAL != 0,
+                    nullable: flags & NULLABLE != 0,
+                })
+                .collect(),
+        )
+    }
+
+    fn variant(&mut self, variant: &'static Variant) -> Node {
+        match variant {
+            Variant::Unit => Node::Struct(Vec::new()),
+            Variant::One(ty) => self.node(ty()),
+            Variant::Record(record) => self.record(record),
+        }
+    }
+
+    fn union(&mut self, union: &'static Union) -> Node {
+        let variants = union.names.iter().zip(union.variants);
+        Node::Union {
+            tag: union.tag.to_owned(),
+            variants: variants
+                .map(|(name, variant)| Named {
+                    name: (*name).to_owned(),
+                    ty: match variant {
+                        Variant::Unit => self.variant(variant),
+                        _ if union.content.is_empty() => self.variant(variant),
+                        _ => self.held(union.content, variant),
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    /// The struct of a variant that stands in the field `content`. It may be missing or null when
+    /// the variant holds an `Option`.
+    fn held(&mut self, content: &str, variant: &'static Variant) -> Node {
+        let (ty, null) = match variant {
+            Variant::One(ty) => (self.field(*ty), ty().null()),
+            _ => (self.variant(variant), None),
+        };
+        Node::Struct(vec![Field {
+            name: content.to_owned(),
+            ty,
+            optional: null.is_some(),
+            nullable: null == Some(false),
+        }])
+    }
+
+    /// The number of a named type, if it has been met.
+    fn number(&self, id: TypeId) -> Option<usize> {
+        self.list.iter().position(|met| met.id == id)
+    }
+
+    fn meet(&mut self, id: TypeId, name: &'static Name) -> usize {
+        self.list.push(Met {
+            id,
+            name: name.text,
+            node: Node::Bool,
+            uses: 0,
+        });
+        self.list.len() - 1
+    }
+
+    /// Counts a use of the type `number`, which is referred to by that number for now.
+    fn refer(&mut self, number: usize, name: &'static Name) -> Node {
+        self.list[number].uses += 1;
+        if let Some(said) = name.said {
+            if !self.said.iter().any(|(said, _)| *said == number) {
+                self.said.push((number, (said.rust)()));
+                self.merge = Some(said.merge);
+            }
+        }
+        Node::Ref(number.to_string())
+    }
+
+    /// The schema of a struct or enum, built on the first call.
+    fn named(&mut self, name: &'static Name, shape: &'static Shape) -> Node {
+        let id = (name.id)();
+        let number = match self.number(id) {
             Some(number) => number,
             None => {
-                let number = self.list.len();
-                self.list.push(Shape {
-                    id,
-                    name,
-                    node: Node::Bool,
-                    uses: 0,
-                });
-                self.list[number].node = build(self);
+                let number = self.meet(id, name);
+                self.list[number].node = self.body(shape);
                 number
             }
         };
-        self.list[number].uses += 1;
-        Node::Ref(number.to_string())
+        self.refer(number, name)
     }
 
     /// The schema of a type that is written as another one: a newtype, or a type with a
     /// conversion. It needs no definition of its own unless it contains itself.
-    #[doc(hidden)]
-    pub fn wrapper<T: Encode>(
-        &mut self,
-        name: &'static str,
-        build: impl FnOnce(&mut Shapes) -> Node,
-    ) -> Node {
-        let id = TypeId::of::<T::Identity>();
-        let known = |shapes: &Shapes| shapes.list.iter().position(|shape| shape.id == id);
-        if known(self).is_none() && self.open.contains(&id) {
-            self.list.push(Shape {
-                id,
-                name,
-                node: Node::Bool,
-                uses: 0,
-            });
+    fn wrapper(&mut self, name: &'static Name, wrapper: &'static Wrapper) -> Node {
+        let id = (name.id)();
+        if self.number(id).is_none() && self.open.contains(&id) {
+            self.meet(id, name);
         }
-        if let Some(number) = known(self) {
-            self.list[number].uses += 1;
-            return Node::Ref(number.to_string());
+        if let Some(number) = self.number(id) {
+            return self.refer(number, name);
         }
         self.open.push(id);
-        let node = build(self);
+        let node = self.node((wrapper.inner)());
         self.open.pop();
-        match known(self) {
+        match self.number(id) {
             None => node,
             Some(number) => {
                 self.list[number].node = node;
-                self.list[number].uses += 1;
-                Node::Ref(number.to_string())
-            }
-        }
-    }
-
-    /// Notes that `T` has said its name itself, after its schema was asked for.
-    #[doc(hidden)]
-    pub fn say<T: Encode>(&mut self) {
-        let id = TypeId::of::<T::Identity>();
-        let number = self.list.iter().position(|shape| shape.id == id);
-        if let Some(number) = number {
-            if !self.said.iter().any(|(said, _)| *said == number) {
-                self.said.push((number, std::any::type_name::<T>()));
-                self.merge = Some(Shapes::merge);
+                self.refer(number, name)
             }
         }
     }
@@ -346,7 +475,7 @@ impl Shapes {
 /// The schema of `T`, and why it is not a valid one if types in it cannot agree on a name.
 pub(super) fn schema<T: Encode>() -> (Node, Result<()>) {
     let mut shapes = Shapes::default();
-    let root = T::node(&mut shapes);
+    let root = shapes.node(T::hyperfly_shape::<ForSchema>());
     let result = match shapes.merge {
         Some(merge) => merge(&mut shapes, &root),
         None => Ok(()),
