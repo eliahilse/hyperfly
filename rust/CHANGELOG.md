@@ -1,5 +1,11 @@
 # @hyperfly/rust
 
+## 1.2.1
+
+### Patch Changes
+
+- f9a2d3e: Fix `typed::from_value` never returning for some values, when an untagged enum tries one variant after another in a document with nine or more strings. Messages are not affected.
+
 ## 1.2.0
 
 ### Minor Changes
