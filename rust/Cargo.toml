@@ -1,5 +1,5 @@
 [workspace]
-members = ["derive"]
+members = ["derive", "tests/no-serde"]
 
 [package]
 name = "hyperfly-core"

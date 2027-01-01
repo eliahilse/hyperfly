@@ -5,7 +5,9 @@
 
 mod typed;
 
-use hyperfly_core::typed::{from_value, to_value, Typed};
+use hyperfly_core::typed::{
+    from_value, from_value_with_depth, to_value, to_value_with_depth, Bytes, Typed,
+};
 use hyperfly_core::{ErrorCode, Value as Plain};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Number, Value};
@@ -620,4 +622,324 @@ fn converted_types() {
         &[json!({"level": 1, "list": [2, 3], "option": 4, "by_name": {"a": 5}})],
         &[],
     );
+}
+
+/// Nests in every way that lists and objects can.
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(tag = "kind")]
+enum Tree {
+    Leaf,
+    Table {
+        rows: Vec<Row>,
+        caption: Option<Box<Row>>,
+    },
+    Group(Group),
+}
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
+#[serde(default)]
+struct Row {
+    cells: Vec<Option<Tree>>,
+    height: f64,
+    style: BTreeMap<String, Value>,
+    names: [Option<String>; 4],
+}
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+struct Group {
+    label: Adjacent,
+    #[serde(flatten)]
+    size: Point,
+}
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(tag = "t", content = "c")]
+enum Adjacent {
+    Tree(Box<Tree>),
+    Other(Plainly),
+}
+
+/// A value whose lists and objects nest `levels` deep.
+fn nested(levels: usize) -> Value {
+    let (mut value, mut depth) = match levels % 2 {
+        1 => (json!({"kind": "Leaf"}), 1),
+        _ => (json!({"kind": "Table", "rows": []}), 2),
+    };
+    while depth < levels {
+        (value, depth) = match (levels - depth) % 4 {
+            // The object, its list of rows, a row and its list of cells.
+            0 if depth % 8 < 4 || levels - depth < 4 => {
+                let row = json!({"cells": [value]});
+                (json!({"kind": "Table", "rows": [row]}), depth + 4)
+            }
+            // The object and the one of its label.
+            _ => {
+                let label = json!({"t": "Tree", "c": value});
+                let group = json!({"kind": "Group", "label": label, "x": 1});
+                (group, depth + 2)
+            }
+        };
+    }
+    value
+}
+
+fn levels(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => 1 + items.iter().map(levels).max().unwrap_or(0),
+        Value::Object(entries) => 1 + entries.values().map(levels).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Runs `test` on a thread with a stack of this many megabytes.
+fn with_stack(megabytes: usize, test: fn()) {
+    let thread = std::thread::Builder::new().stack_size(megabytes << 20);
+    thread.spawn(test).unwrap().join().unwrap();
+}
+
+#[test]
+fn values_nest_as_deep_as_json_text_does() {
+    with_stack(2, || {
+        let value = nested(127);
+        assert_eq!(levels(&value), 127);
+        let whole = json!([value]);
+        let read: Vec<Tree> = from_value(&whole).unwrap();
+        let back: Value = to_value(&read).unwrap();
+        assert!(read == from_value::<Vec<Tree>>(&back).unwrap());
+
+        let deeper = json!([whole]);
+        let error = from_value::<Vec<Vec<Tree>>>(&deeper).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Depth);
+        assert!(error.message().starts_with("$[0][0]."), "{error}");
+        let error = to_value::<Value>(&vec![read]).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Depth);
+        assert!(error.message().starts_with("$[0][0]."), "{error}");
+
+        // Free JSON, as `serde_json` reads it from text.
+        let text = "[".repeat(127) + &"]".repeat(127);
+        let free: Value = serde_json::from_str(&text).unwrap();
+        assert!(from_value::<Value>(&free).unwrap() == free);
+        assert!(to_value::<Value>(&free).unwrap() == free);
+    });
+}
+
+#[test]
+fn the_caller_says_how_deep_a_value_may_be() {
+    with_stack(16, || {
+        let value = nested(1000);
+        assert_eq!(levels(&value), 1000);
+        let read: Tree = from_value_with_depth(&value, 1000).unwrap();
+        let error = from_value_with_depth::<Tree>(&value, 999).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Depth);
+        let back: Value = to_value_with_depth(&read, 1000).unwrap();
+        assert!(read == from_value_with_depth(&back, 1000).unwrap());
+        let error = to_value_with_depth::<Value>(&read, 999).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Depth);
+    });
+}
+
+#[test]
+fn a_value_that_is_much_too_deep_is_an_error() {
+    let mut value = Value::Null;
+    for _ in 0..200_000 {
+        value = Value::Array(vec![value]);
+    }
+    let error = from_value::<Value>(&value).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Depth);
+    assert!(error.message().starts_with("$[0][0]"), "{error}");
+    // Nobody looks into a field that the type does not have.
+    let mut object = json!({"x": 1});
+    object.as_object_mut().unwrap().insert("deep".into(), value);
+    assert_eq!(from_value::<Point>(&object).unwrap().x, 1.0);
+    // Dropping a value this deep takes more stack than a thread has.
+    std::mem::forget(object);
+}
+
+#[test]
+fn an_error_names_the_place() {
+    let message = |value: Value| from_value::<Everywhere>(&value).unwrap_err().to_string();
+    assert_eq!(
+        message(json!({"blocks": [{"levels": [1]}, {"levels": [3, 12]}]})),
+        "range: $.blocks[1].levels[1]: the type refuses the value"
+    );
+    assert_eq!(
+        message(json!({"blocks": [], "by_number": {"1": "a", "x\"y": "b"}})),
+        r#"range: $.by_number["x\"y"]: the type refuses the value"#
+    );
+    assert_eq!(
+        message(json!({"blocks": [{"levels": null}]})),
+        "type: $.blocks[0].levels: the value does not fit the type"
+    );
+    assert_eq!(
+        message(json!({"blocks": [{}]})),
+        "required: $.blocks[0].levels: the field is missing"
+    );
+    assert_eq!(
+        message(json!([])),
+        "required: $.blocks: the field is missing"
+    );
+    assert_eq!(
+        message(json!(3)),
+        "type: $: the value does not fit the type"
+    );
+    assert_eq!(
+        message(json!({"blocks": [{"levels": []}, 7]})),
+        "type: $.blocks[1]: the value does not fit the type"
+    );
+    let wrong = to_value::<Value>(&vec![Skipped::Here, Skipped::Gone]).unwrap_err();
+    assert_eq!(wrong.to_string(), "type: $[1]: the value cannot be written");
+    let large = BTreeMap::from([("a".to_owned(), u64::MAX)]);
+    assert_eq!(
+        to_value::<Plain>(&large).unwrap_err().to_string(),
+        r#"range: $["a"]: the integer has no place in the value"#
+    );
+    assert_eq!(to_value::<Value>(&large).unwrap(), json!({"a": u64::MAX}));
+}
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+struct Everywhere {
+    blocks: Vec<Leveled>,
+    #[serde(default)]
+    by_number: BTreeMap<i32, String>,
+}
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+struct Leveled {
+    levels: Vec<Level>,
+}
+
+#[derive(Typed)]
+enum Skipped {
+    Here,
+    #[serde(skip)]
+    Gone,
+}
+
+/// The attributes that say something in place of serde are taken at their word.
+#[derive(Typed, Deserialize, Serialize, Debug, PartialEq, Clone)]
+struct Declared {
+    #[serde(deserialize_with = "required")]
+    #[hyperfly(required)]
+    required: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "kept",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[hyperfly(keep_null)]
+    kept: Option<Option<u8>>,
+    #[serde(deserialize_with = "nan", default)]
+    #[hyperfly(null_if_not_finite, ignore_serde)]
+    ratio: f64,
+    #[serde(with = "seconds")]
+    #[hyperfly(via = "Seconds")]
+    time: std::time::Duration,
+}
+
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+struct Seconds(u32);
+
+impl From<std::time::Duration> for Seconds {
+    fn from(time: std::time::Duration) -> Self {
+        Seconds(time.as_secs() as u32)
+    }
+}
+
+impl From<Seconds> for std::time::Duration {
+    fn from(seconds: Seconds) -> Self {
+        std::time::Duration::from_secs(seconds.0.into())
+    }
+}
+
+mod seconds {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::time::Duration;
+
+    pub fn serialize<S: Serializer>(time: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(time.as_secs() as u32)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(reader: D) -> Result<Duration, D::Error> {
+        u32::deserialize(reader).map(|seconds| Duration::from_secs(seconds.into()))
+    }
+}
+
+fn required<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<u8>, D::Error> {
+    Option::deserialize(reader)
+}
+
+fn kept<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<Option<u8>>, D::Error> {
+    Option::deserialize(reader).map(Some)
+}
+
+fn nan<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<f64, D::Error> {
+    Ok(Option::deserialize(reader)?.unwrap_or(f64::NAN))
+}
+
+#[test]
+fn what_stands_in_place_of_serde_is_taken_at_its_word() {
+    explore::<Declared>(
+        &[
+            json!({"required": 1, "kept": 2, "ratio": 1.5, "time": 3}),
+            json!({"required": null, "kept": null, "ratio": null, "time": 0}),
+        ],
+        &[],
+    );
+}
+
+/// What stays at home.
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
+struct Partly {
+    a: u8,
+    #[hyperfly(skip = "seven")]
+    b: i32,
+}
+
+#[test]
+fn a_field_that_does_not_travel_is_not_looked_at() {
+    let with = |b: Value| from_value::<Partly>(&json!({"a": 1, "b": b})).unwrap();
+    assert_eq!(with(json!(2)), Partly { a: 1, b: 7 });
+    assert_eq!(with(json!("no number")), Partly { a: 1, b: 7 });
+    assert_eq!(to_value::<Value>(&with(json!(2))).unwrap(), json!({"a": 1}));
+    assert!(from_value::<Partly>(&json!({"a": 1, "c": 2})).is_err());
+}
+
+/// Maps with integer keys inside what serde reads twice: it looks for an integer there and finds
+/// text, so it refuses what it has written itself.
+#[derive(Typed, Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(tag = "kind")]
+enum Counts {
+    Of { by_number: BTreeMap<i32, u8> },
+}
+
+#[test]
+fn integer_keys_work_in_every_place() {
+    let counts = Counts::Of {
+        by_number: BTreeMap::from([(-3, 1)]),
+    };
+    let value: Value = to_value(&counts).unwrap();
+    assert_eq!(value, serde_json::to_value(&counts).unwrap());
+    assert_eq!(from_value::<Counts>(&value).unwrap(), counts);
+    assert!(serde_json::from_value::<Counts>(value).is_err());
+}
+
+#[test]
+fn bytes_are_what_serde_json_makes_of_them() {
+    let bytes = Bytes(vec![0, 255]);
+    assert_eq!(to_value::<Value>(&bytes).unwrap(), json!([0, 255]));
+    assert_eq!(from_value::<Bytes>(&json!([0, 255])).unwrap(), bytes);
+    assert_eq!(
+        to_value::<Plain>(&bytes).unwrap(),
+        Plain::Bytes(vec![0, 255])
+    );
+    assert_eq!(
+        from_value::<Bytes>(&Plain::Bytes(vec![0, 255])).unwrap(),
+        bytes
+    );
+    for wrong in [json!([256]), json!("AP8="), json!([1.0])] {
+        assert_eq!(
+            from_value::<Bytes>(&wrong).unwrap_err().code(),
+            ErrorCode::Type
+        );
+    }
 }

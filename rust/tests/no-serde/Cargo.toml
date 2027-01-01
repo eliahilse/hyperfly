@@ -1,0 +1,10 @@
+[package]
+name = "hyperfly-no-serde"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.82"
+publish = false
+description = "Proves that typed values need neither serde nor serde_json"
+
+[dependencies]
+hyperfly-core = { path = "../..", default-features = false, features = ["derive"] }
