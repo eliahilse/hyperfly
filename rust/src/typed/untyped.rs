@@ -14,7 +14,7 @@ pub(super) fn whole(value: f64) -> Option<i64> {
 /// A value that says itself what it is: [`hyperfly_core::Value`](crate::Value), or
 /// `serde_json::Value` with the feature `serde_json`.
 ///
-/// It is there to be named in bounds and cannot be implemented.
+/// It is there to be named in bounds, and only this crate implements it.
 pub trait Untyped: Tree {}
 
 /// One value, as [`Tree::look`] shows it.

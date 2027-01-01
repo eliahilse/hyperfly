@@ -458,7 +458,9 @@ impl<'t> Record<'t> {
 
     /// The fields that serde knows and that do not travel: their names, each with the number of
     /// travelling ones before it.
-    pub fn hidden(&self) -> Vec<TokenStream> {
+    /// A schema does without them.
+    pub fn hidden(&self) -> TokenStream {
+        let lib = &self.target.lib;
         let (mut before, mut hidden) = (0, Vec::new());
         for Member {
             name, attrs, role, ..
@@ -473,7 +475,10 @@ impl<'t> Record<'t> {
                 _ => {}
             }
         }
-        hidden
+        if hidden.is_empty() {
+            return quote!(&[]);
+        }
+        quote!(if <__HyperflyUse as #lib::Use>::SCHEMA { &[] } else { &[#(#hidden),*] })
     }
 
     /// How serde reads the fields: whether it refuses others, which `closed` says, and whether it
@@ -511,7 +516,7 @@ impl<'t> Record<'t> {
                     names: const { &#lib::names::<#count>(#parts) },
                     types: #types,
                     table: #table,
-                    hidden: &[#(#hidden),*],
+                    hidden: #hidden,
                     rules: #rules,
                     least: #least,
                 }

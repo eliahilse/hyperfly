@@ -46,7 +46,7 @@ fn named(target: &Target, record: &Record) -> TokenStream {
                     names: <Self as #lib::Fields>::NAMES,
                     types: <Self as #lib::Fields>::TYPES[<__HyperflyUse as #lib::Use>::AT],
                     table: <Self as #lib::Fields>::TABLE,
-                    hidden: &[#(#hidden),*],
+                    hidden: #hidden,
                     rules: #rules,
                     least: #least,
                 }
