@@ -35,10 +35,6 @@ pub(crate) fn utf16_len(text: &str) -> usize {
         units += words(bytes);
         rest = after;
     }
-    while let Some((bytes, after)) = rest.split_first_chunk::<8>() {
-        units += words(bytes);
-        rest = after;
-    }
     units + rest.iter().map(|next| byte(*next)).sum::<usize>()
 }
 
@@ -47,12 +43,6 @@ pub(crate) fn utf16_len(text: &str) -> usize {
 pub(crate) fn utf16_end(text: &str, units: usize) -> Option<usize> {
     let (mut left, mut rest) = (units, text.as_bytes());
     while let Some((bytes, after)) = rest.split_first_chunk::<32>() {
-        let Some(behind) = left.checked_sub(words(bytes)) else {
-            break;
-        };
-        (left, rest) = (behind, after);
-    }
-    while let Some((bytes, after)) = rest.split_first_chunk::<8>() {
         let Some(behind) = left.checked_sub(words(bytes)) else {
             break;
         };
