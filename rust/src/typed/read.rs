@@ -69,6 +69,15 @@ fn bit(bitmap: &[u8], at: usize) -> bool {
         .is_some_and(|byte| byte >> (at & 7) & 1 != 0)
 }
 
+/// The number in these eight bytes, and whether no message may hold it or its type has no place
+/// for it.
+#[inline]
+fn float<T: Into<f64> + Copy>(bytes: &[u8], narrow: impl Fn(f64) -> T) -> (T, bool) {
+    let bits = u64::from_le_bytes(bytes.try_into().unwrap_or_default());
+    let value = narrow(f64::from_bits(bits));
+    (value, !value.into().is_finite() | (bits == 1 << 63))
+}
+
 impl<'a> Reader<'a> {
     /// Finds the block and converts it; the value follows.
     pub(crate) fn new(body: &'a [u8], limits: &'a Limits) -> Reader<'a> {
@@ -241,36 +250,61 @@ impl<'a> Reader<'a> {
         value
     }
 
+    /// The bytes of `count` numbers in a list that is not too deep, if they are there, and what
+    /// follows them.
+    #[inline]
+    fn floats(&self, count: usize) -> Option<(&'a [u8], &'a [u8])> {
+        let parts = self.rest.split_at_checked(count.saturating_mul(8));
+        parts.filter(|_| self.depth <= self.limits.max_depth)
+    }
+
     /// Reads `count` numbers onto the end of a list and says whether all of them are there and
     /// allowed. If not, it reads nothing: one by one the first bad one is found.
     #[inline]
-    pub(super) fn floats<T: Copy + Into<f64>>(
+    pub(super) fn float_list<T: Into<f64> + Copy>(
         &mut self,
         list: &mut Vec<T>,
         count: usize,
         narrow: impl Fn(f64) -> T,
     ) -> bool {
-        let Some((bytes, rest)) = self.rest.split_at_checked(count.saturating_mul(8)) else {
+        let Some((bytes, rest)) = self.floats(count) else {
             return false;
         };
-        if self.depth > self.limits.max_depth {
-            return false;
-        }
-        let start = list.len();
-        let mut wrong = false;
+        let (start, mut wrong) = (list.len(), false);
         // Nothing in the loop depends on a number, so that the compiler can take several at a time.
         list.extend(bytes.chunks_exact(8).map(|bytes| {
-            let bits = u64::from_le_bytes(bytes.try_into().unwrap_or_default());
-            let value = narrow(f64::from_bits(bits));
-            wrong |= !value.into().is_finite() | (bits == 1 << 63);
+            let (value, bad) = float(bytes, &narrow);
+            wrong |= bad;
             value
         }));
         if wrong {
             list.truncate(start);
-            return false;
+        } else {
+            self.rest = rest;
         }
-        self.rest = rest;
-        true
+        !wrong
+    }
+
+    /// The same for an array, which then may hold some of the numbers.
+    #[inline]
+    pub(super) fn float_array<T: Into<f64> + Copy>(
+        &mut self,
+        array: &mut [T],
+        narrow: impl Fn(f64) -> T,
+    ) -> bool {
+        let Some((bytes, rest)) = self.floats(array.len()) else {
+            return false;
+        };
+        let mut wrong = false;
+        for (bytes, place) in bytes.chunks_exact(8).zip(array) {
+            let (value, bad) = float(bytes, &narrow);
+            wrong |= bad;
+            *place = value;
+        }
+        if !wrong {
+            self.rest = rest;
+        }
+        !wrong
     }
 
     /// The text of a string, charged.

@@ -263,6 +263,14 @@ pub trait Typed: Encode + 'static {
         types::read_each(list, count, reader);
     }
 
+    /// Reads all values of an array at once. If it cannot, it has read nothing, and they are read
+    /// one by one.
+    #[doc(hidden)]
+    #[inline]
+    fn read_array(_: &mut [Self], _: &mut Reader<'_>) -> bool {
+        false
+    }
+
     /// Reads the value of a struct field that is there and not null.
     #[doc(hidden)]
     #[inline]

@@ -105,8 +105,12 @@ impl Typed for f64 {
         *self = reader.float();
     }
     #[inline]
+    fn read_array(array: &mut [Self], reader: &mut Reader<'_>) -> bool {
+        reader.float_array(array, |value| value)
+    }
+    #[inline]
     fn read_list(list: &mut Vec<Self>, count: usize, reader: &mut Reader<'_>) {
-        if !reader.floats(list, count, |value| value) {
+        if !reader.float_list(list, count, |value| value) {
             read_each(list, count, reader);
         }
     }
@@ -140,8 +144,12 @@ impl Typed for f32 {
         }
     }
     #[inline]
+    fn read_array(array: &mut [Self], reader: &mut Reader<'_>) -> bool {
+        reader.float_array(array, |value| value as f32)
+    }
+    #[inline]
     fn read_list(list: &mut Vec<Self>, count: usize, reader: &mut Reader<'_>) {
-        if !reader.floats(list, count, |value| value as f32) {
+        if !reader.float_list(list, count, |value| value as f32) {
             read_each(list, count, reader);
         }
     }
@@ -672,6 +680,9 @@ impl<T: Typed, const N: usize> Typed for [T; N] {
     }
     fn read(&mut self, reader: &mut Reader<'_>) {
         let count = reader.fixed(N as u64);
+        if count == N && T::read_array(self, reader) {
+            return reader.leave();
+        }
         for value in self.iter_mut().take(count) {
             if !reader.child() {
                 break;

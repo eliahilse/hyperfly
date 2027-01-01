@@ -131,6 +131,56 @@ fn a_bad_number_is_found_wherever_it_is() {
     }
 }
 
+/// Reads the same numbers as arrays of `N`.
+fn check_array<const N: usize>(bits: &[u64]) {
+    let body = body(0, bits);
+    let narrow = |value: f64| (value as f32).is_finite().then_some(value as f32);
+    let read = codec::<[f64; N]>().decode_body(&body[1..]);
+    let single = codec::<[f32; N]>().decode_body(&body[1..]);
+    // A list has its count in front, so its errors are one byte further on.
+    let same = |error: &hyperfly_core::Error, (code, at): (ErrorCode, usize)| {
+        let at = if code == ErrorCode::Limit { 0 } else { at - 1 };
+        assert_eq!(error.code(), code, "{N} of {bits:x?}");
+        assert_eq!(error.message(), format!("body byte {at}"), "{bits:x?}");
+    };
+    match (read, expected(N, bits, Some)) {
+        (Ok(read), Ok(expected)) => assert_eq!(read[..], expected),
+        (Err(error), Err(expected)) => same(&error, expected),
+        (read, expected) => panic!("{read:?} and not {expected:?}"),
+    }
+    match (single, expected(N, bits, narrow)) {
+        (Ok(read), Ok(expected)) => assert_eq!(read[..], expected),
+        (Err(error), Err(expected)) => same(&error, expected),
+        (read, expected) => panic!("{read:?} and not {expected:?}"),
+    }
+}
+
+fn check_arrays<const N: usize>() {
+    let mut random = Random(3);
+    for left in 0..=N {
+        check_array::<N>(&vec![1.5f64.to_bits(); left]);
+        check_array::<N>(&(0..left).map(|_| random.next()).collect::<Vec<_>>());
+    }
+    for at in 0..N {
+        for odd in ODD {
+            let mut bits = vec![1.5f64.to_bits(); N];
+            bits[at] = odd;
+            check_array::<N>(&bits);
+        }
+    }
+}
+
+#[test]
+fn arrays_read_what_one_by_one_gives() {
+    check_arrays::<1>();
+    check_arrays::<2>();
+    check_arrays::<3>();
+    check_arrays::<4>();
+    check_arrays::<7>();
+    check_arrays::<16>();
+    check_arrays::<33>();
+}
+
 #[test]
 fn numbers_are_written_as_one_by_one() {
     let mut random = Random(2);
