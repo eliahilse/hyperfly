@@ -493,12 +493,6 @@ impl<'r, 'a> Fields<'r, 'a> {
             self.r.back(mark);
             (self.place, self.first, self.tagged) = (place, first, tagged);
         }
-        if let Place::Kept(all, _) = self.place {
-            let same = |kept: &&Kept<'_>| !kept.taken.get() && kept.name == tag;
-            if let Some(again) = all.iter().filter(same).nth(1) {
-                return Err(self.r.fail(ErrorCode::Duplicate, TWICE, again.at));
-            }
-        }
         self.tagged = Some(Box::new(Tagged {
             tag,
             seen: early,
