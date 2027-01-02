@@ -1,5 +1,11 @@
 # @hyperfly/python
 
+## 1.1.1
+
+### Patch Changes
+
+- 34b4c8f: The format of messages may now change in a minor release, and a message of another format is refused with `fingerprint`. `STABILITY.md` lists which releases understand each other.
+
 ## 1.1.0
 
 ### Minor Changes
