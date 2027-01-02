@@ -6,7 +6,7 @@ Your schema already fixes every field name, type, and bound. Your traffic alread
 reveals what the values usually look like. Hyperfly compiles both into a binary
 protocol for one exact route — and speaks JSON to anything that hasn't been told.
 
-The public API and wire format are stable for 1.x per [STABILITY.md](https://github.com/eliahilse/hyperfly/blob/main/STABILITY.md).
+The public API is stable for 1.x. The format of messages may change in a minor release, see [STABILITY.md](https://github.com/eliahilse/hyperfly/blob/main/STABILITY.md).
 
 ```bash
 npm install hyperfly zod
@@ -613,8 +613,9 @@ against this code.
 
 ## Stability
 
-From 1.0.0 this package follows semver. The wire format, IR, fingerprints, error
-codes, limits and negotiation are frozen for 1.x
+From 1.0.0 the public API of this package follows semver. The format of messages
+may change in a minor release: both ends need releases that share the plan
+version, and a message of another one is refused, never misread
 ([wire v0, Stability](https://github.com/eliahilse/hyperfly/blob/main/spec/wire-v0.md#stability)).
 [STABILITY.md](https://github.com/eliahilse/hyperfly/blob/main/STABILITY.md) covers
 what counts as breaking, and

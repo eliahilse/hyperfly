@@ -1,7 +1,6 @@
 # Hyperfly plan `pooled` — v1
 
-Status: stable. The contract is frozen for hyperfly 1.x; see
-[Stability](#9-stability). Extends
+Status: stable; see [Stability](#9-stability). Extends
 `spec/wire-v0.md`; everything there (envelope, varints, bitmaps, scalar
 encodings, canonical serialization, limits, errors) applies unless this
 document says otherwise. The artifact is
@@ -328,7 +327,8 @@ Both take effect before the presence and null checks of the struct.
 
 ## 9. Stability
 
-Pooled@1 is frozen for hyperfly 1.x under wire-v0
-[Stability](wire-v0.md#stability), including the set of valid IR documents of
-§4 and §5: a further node kind or member is a new version of this
-plan. Vectors: `spec/vectors/pooled.json`.
+What this document says about pooled@1 does not change, the set of valid IR
+documents of §4 and §5 included: other bytes, or a further node kind or
+member, are a new version of this plan. A minor release of hyperfly may
+replace pooled@1 with such a version (wire-v0
+[Stability](wire-v0.md#stability)). Vectors: `spec/vectors/pooled.json`.

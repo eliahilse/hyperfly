@@ -7,7 +7,7 @@ already reveals what the values usually look like. Hyperfly compiles both into a
 binary protocol for one exact route — and speaks JSON to anything that hasn't been
 told.
 
-The public API and wire format are stable for 1.x per [STABILITY.md](https://github.com/eliahilse/hyperfly/blob/main/STABILITY.md).
+The public API is stable for 1.x. The format of messages may change in a minor release, see [STABILITY.md](https://github.com/eliahilse/hyperfly/blob/main/STABILITY.md).
 
 ```bash
 pip install "hyperfly[pydantic]"
@@ -412,9 +412,9 @@ error for an unreadable body. A 413 or 415 has no `__cause__`.
 ## Compatibility
 
 The package supports Python 3.10 to 3.14, ships `py.typed` and type-checks under
-`mypy --strict`. The public names in `__all__` and the
-[wire format](https://github.com/eliahilse/hyperfly/blob/main/spec/wire-v0.md) follow
-semantic versioning.
+`mypy --strict`. The public names in `__all__` follow semantic versioning.
+Both ends need releases that share the plan version of a message, as
+[STABILITY.md](https://github.com/eliahilse/hyperfly/blob/main/STABILITY.md) lists them.
 
 ## Differences from the TypeScript package
 

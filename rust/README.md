@@ -391,8 +391,9 @@ fn main() -> Result<(), hyperfly_core::Error> {
 
 ## Stability
 
-hyperfly-core follows semantic versioning from 1.0. Within 1.x the wire format
-and the public API are stable; the minimum supported Rust version is covered by
+The public API of hyperfly-core follows semantic versioning from 1.0. The format
+of messages may change in a minor release, and a message of another version is
+refused, never misread. The minimum supported Rust version is covered by
 its own policy below. Enums and option structs marked
 `#[non_exhaustive]` may gain variants or fields in minor releases, so match
 them with a wildcard arm and build options from `Default` or `new()`. The only
