@@ -36,11 +36,32 @@ HTTP error message text is not part of the contract.
 
 ## Wire compatibility
 
-The wire format, canonical artifact serialization and fingerprint, and
-negotiation headers are frozen for all of 1.x as described in
-[the spec's stability section](spec/wire-v0.md#stability).
-Any 1.x encoder's bytes decode with any 1.x decoder of the same artifact,
-across TypeScript, Python and Rust, subject to the receiver's decode limits.
+The format of messages may change in a minor release. Patch releases never
+change it. Two releases understand each other when both implement the plan
+version of the message:
+
+| plan | npm | PyPI | crates.io |
+| --- | --- | --- | --- |
+| `row@1`, `columnar@5` | since 1.0.0 | since 1.0.0 | since 1.0.0 |
+| `pooled@1` | since 1.1.0 | since 1.1.0 | since 1.1.0 |
+
+A release never misreads a message of another version. The fingerprint covers
+the plan and its version, so a decoder refuses the message with `fingerprint`,
+and HTTP peers fall back to JSON. Deploy both ends together, or keep JSON as
+the fallback, and do not store messages for a later release to read.
+[The spec's stability section](spec/wire-v0.md#stability) has the rules.
+
+Two things are up to you, because they go around that check:
+
+- A body without its envelope (`encodeBody`, `encode_body`) has no
+  fingerprint. Both ends need releases that share the plan version.
+- A fingerprint you keep as a constant, or a schema kept as a file, belongs to
+  the release that made it. Make it again with every upgrade, or let a test
+  compare it with the compiled codec.
+
+Between releases that share a plan version, any encoder's bytes decode with
+any decoder of the same artifact, across TypeScript, Python and Rust, subject
+to the receiver's decode limits.
 TypeScript and Python decode packed columns by default; a Rust codec decodes
 them when it is compiled with packing enabled. A decoder without packing
 support (for example `pack: false` in TypeScript) rejects packed columns.

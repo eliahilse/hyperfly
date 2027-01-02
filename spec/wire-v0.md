@@ -478,16 +478,23 @@ above for a failure this document defines.
 
 ## Stability
 
+What an artifact text stands for never changes: its bytes, its valid
+documents and its fingerprint. Which plan versions a release implements may
+change: a minor release of hyperfly may replace a plan version with a newer
+one and drop the old one. A peer that does not implement the version of a
+message refuses it or falls back to JSON, and never reads it as another
+version.
+
 ### Frozen
 
-Every hyperfly 1.x release preserves:
+Every hyperfly 1.x release preserves, for the plan versions it implements:
 
 - The magic `0x68 0x66`, wire major `0x01` and envelope (§2).
 - The primitives (§3), row@1 node encodings (§4), and columnar@5 layout and
   column payloads (plan-columnar-v5).
 - Canonical serialization and fingerprinting (§5, plan-columnar-v5 §6.5):
   an IR, plan and profile yield the same artifact text and fingerprint in
-  every 1.x release.
+  every release that implements the plan version.
 - The set of valid IR and profile documents, as this document (§4,
   plan-columnar-v5 §6.2) and the vectors define it. It is never narrowed,
   and widens only by the additions below.
@@ -574,5 +581,6 @@ provide HTTP negotiation. A row whose input the implementation's value model
 cannot represent (a lone surrogate in a language whose strings are Unicode
 scalar values) does not apply to it. A row that decodes a deflate-packed
 column needs the inflate capability; an implementation without it reports
-`unsupported` for that row after the §6 checks that precede it. Within 1.x,
-rows may be added, never changed or removed.
+`unsupported` for that row after the §6 checks that precede it. Rows may be
+added, and are never changed. Those of a plan version go when the version
+does.

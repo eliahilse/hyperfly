@@ -7,7 +7,8 @@ the data usually contains. Hyperfly uses both to compile a binary protocol for o
 exact route, instead of shipping generic JSON through a generic compressor.
 
 The wire format is specified and the three implementations agree on it byte for byte;
-the public APIs and wire format are stable for 1.x per [STABILITY.md](STABILITY.md).
+the public APIs are stable for 1.x, and releases say which formats they share, per
+[STABILITY.md](STABILITY.md).
 The benchmarks below are reproducible.
 
 | Package | Install | Docs |
