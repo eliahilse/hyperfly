@@ -1,5 +1,12 @@
 # hyperfly
 
+## 1.1.3
+
+### Patch Changes
+
+- 34b4c8f: The format of messages may now change in a minor release, and a message of another format is refused with `fingerprint`. `STABILITY.md` lists which releases understand each other.
+- 9ff2620: A string you keep from a message read with the `pooled` plan no longer keeps the text of the whole message in memory, only the 32 KB around it.
+
 ## 1.1.2
 
 ### Patch Changes
