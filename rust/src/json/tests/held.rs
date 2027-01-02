@@ -353,6 +353,8 @@ fn checks<T: ReadJson>(text: &str) -> (usize, bool) {
 }
 
 /// Where a choice names itself behind what it holds, text of twice the depth costs twice as much.
+// WebAssembly has no threads.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn late_tags_are_looked_at_once() {
     fn grows<T: ReadJson>(before: &str, inner: &str, after: &str, taken: bool) {
@@ -396,6 +398,8 @@ enum Outside {
 }
 
 /// A value with one name is looked at for another one behind it, at every level.
+// WebAssembly has no threads.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn names_outside_are_looked_at_once() {
     let of = |depth: usize| {
@@ -416,6 +420,8 @@ fn names_outside_are_looked_at_once() {
 }
 
 /// Deep text through everything that holds it before it is read.
+// WebAssembly has no threads.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn deep_text_goes_through_what_is_held() {
     #[derive(Debug, PartialEq, Deserialize, ReadJson)]
@@ -549,6 +555,8 @@ fn records_and_lists_of_their_values() {
 }
 
 /// Where the text itself is wrong under many late or early tags, the innermost look says so for all.
+// WebAssembly has no threads.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn a_wrong_text_is_looked_at_once() {
     fn grows<T: ReadJson + DeserializeOwned + fmt::Debug>(before: &str, inner: &str, after: &str) {
@@ -707,6 +715,8 @@ fn converted_and_tagged_types_inside_others() {
     everywhere::<Spot>();
 }
 
+// WebAssembly cannot catch a panic.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn types_that_lend_their_fields() {
     fn lends<T: ReadJson>() -> bool {
