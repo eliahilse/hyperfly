@@ -488,15 +488,18 @@ describe("pooled buffers", () => {
       decode.mockRestore();
     }
     // wherever the text is broken, a string asks for too much, or too little is asked for
-    const message = write(["é".repeat(PIECE), "é".repeat(PIECE)]);
+    const message = write(["é".repeat(PIECE), "ü".repeat(PIECE)]);
     const text = message.length - 4 - PIECE * 4;
     for (const at of [0, 1, PIECE - 1, PIECE, PIECE * 2, PIECE * 3 + 1, PIECE * 4 - 1]) {
       const broken = message.slice();
       broken[text + at] = 0xff;
       expect(() => read(broken)).toThrow(failure("utf8"));
     }
-    expect(() => read(concat(message.subarray(0, 20), [2, 128, 128, 4, 130, 128, 4], message.subarray(text)))).toThrow(failure("range"));
-    expect(() => read(concat(message.subarray(0, 20), [1, 128, 128, 4], message.subarray(text)))).toThrow(failure("trailing"));
+    // two new strings of these sizes in place of PIECE and PIECE, as uvarints of twice the size
+    const asking = (...sizes: number[][]) => concat(message.subarray(0, 19), [2], ...sizes, message.subarray(text));
+    expect(read(asking([128, 128, 4], [128, 128, 4]))).toEqual(["é".repeat(PIECE), "ü".repeat(PIECE)]);
+    expect(() => read(asking([130, 128, 4], [128, 128, 4]))).toThrow(failure("range"));
+    expect(() => read(asking([128, 128, 4], [254, 255, 3]))).toThrow(failure("trailing"));
   });
 
   test("a definition is built when its first value comes, and once", () => {
