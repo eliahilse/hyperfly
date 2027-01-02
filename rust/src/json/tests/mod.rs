@@ -4,6 +4,7 @@
 mod cross;
 mod derive;
 mod held;
+mod words;
 
 use std::collections::BTreeMap;
 
@@ -270,6 +271,12 @@ fn strings_and_the_last_entry_of_a_name() {
         r#""\ud83d""#,
         r#""\ud83d\ud83d""#,
         r#""\ud83d\n\ude00""#,
+        r#""\ud800\udc00""#,
+        r#""\udbff\udfff""#,
+        r#""\ud800\udbff""#,
+        r#""\ud800\ue000""#,
+        r#""\udbff\uffff""#,
+        r#""\ue000\ud7ff""#,
         r#""\ud83d\u""#,
         r#""\ud83d\udzzz""#,
         r#""\udc00""#,
@@ -291,6 +298,12 @@ fn strings_and_the_last_entry_of_a_name() {
         r#"{"x":0,}"#,
         r#"{"x" 2}"#,
         r#"{"x":1e309,"x":2}"#,
+        r#"{xa":1}"#,
+        r#"{1a":1}"#,
+        r#"{'a":1}"#,
+        r#"{"a":1,xb":2}"#,
+        r#"{"a":1,,"b":2}"#,
+        r#"{"a":,"b":2}"#,
         "[,]",
         "[1,]",
         "false!",
@@ -417,8 +430,17 @@ fn a_field_nobody_knows_is_skipped_however_deep_it_is() {
         &deep,
         "nul",
         "01",
+        "-",
+        "1.",
+        "1.e1",
+        "1e",
+        "1e+",
+        "-0E-",
+        "[1e]",
         "[0,]",
         "[1,2}",
+        r#"{x":1}"#,
+        r#"{"x":1,y":1}"#,
         r#"{"x":0,}"#,
         r#"{"x" 0}"#,
         r#"{1:0}"#,
@@ -675,6 +697,30 @@ fn one_place_holds_one_value() {
             "{error}"
         );
     }
+    let leaves_a = |text| {
+        read_whole(text, |r| {
+            r.object(|r, name| match name {
+                "a" => Ok(()),
+                _ => r.skip(),
+            })
+        })
+    };
+    assert!(leaves_a(r#"{"b":1}"#).is_ok());
+    for text in [r#"{"a":,"b":1}"#, r#"{"b":1,"a":}"#, r#"{"a":1,"b":1}"#] {
+        assert!(leaves_a(text).is_err(), "{text}");
+    }
+    let mut count = 0;
+    let all_but_the_first = read_whole("[,1]", |r| {
+        r.list(|r| {
+            count += 1;
+            if count == 1 {
+                Ok(())
+            } else {
+                r.skip()
+            }
+        })
+    });
+    assert!(all_but_the_first.is_err());
     struct Looks;
     impl ReadJson for Looks {
         fn read_json(r: &mut TextReader<'_>) -> std::result::Result<Self, Refused> {
@@ -751,6 +797,19 @@ fn a_refusal_stays_until_an_attempt_takes_it_back() {
         });
         assert!(passed.unwrap());
     }
+    #[derive(Debug, PartialEq, ReadJson)]
+    struct Inner {
+        #[json(deserialize_with = "or_zero")]
+        a: u8,
+    }
+    #[derive(Debug, PartialEq, ReadJson)]
+    struct Outer {
+        #[serde(flatten)]
+        inner: Option<Inner>,
+    }
+    let read = |text| from_str::<Outer>(text).unwrap().inner;
+    assert_eq!(read(r#"{"a":1}"#), Some(Inner { a: 1 }));
+    assert_eq!(read(r#"{"a":256}"#), None);
     // an attempt inside of what was refused is none, and takes nothing back
     let inside = |r: &mut TextReader<'_>| {
         let _ = u8::read_json(r);

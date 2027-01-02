@@ -493,12 +493,6 @@ impl<'r, 'a> Fields<'r, 'a> {
             self.r.back(mark);
             (self.place, self.first, self.tagged) = (place, first, tagged);
         }
-        if let Place::Kept(all, _) = self.place {
-            let same = |kept: &&Kept<'_>| !kept.taken.get() && kept.name == tag;
-            if let Some(again) = all.iter().filter(same).nth(1) {
-                return Err(self.r.fail(ErrorCode::Duplicate, TWICE, again.at));
-            }
-        }
         self.tagged = Some(Box::new(Tagged {
             tag,
             seen: early,
@@ -524,6 +518,26 @@ impl<'r, 'a> Fields<'r, 'a> {
         }
         *slot = Some(read(self.value()?)?);
         Ok(())
+    }
+
+    /// As [`Fields::take_with`], for a field that counts as not there where its value does not fit:
+    /// `slot` then says only that there was one. `by_position` is for a type that is an object and
+    /// would take a list.
+    #[doc(hidden)]
+    pub fn take_fitting<T>(
+        &mut self,
+        slot: &mut Option<Option<T>>,
+        by_position: bool,
+        read: impl FnOnce(&mut TextReader<'a>) -> Result<T, Refused>,
+    ) -> Result<(), Refused> {
+        self.take_with(slot, |r| {
+            if !by_position || r.peek() != Some(b'[') {
+                if let Some(value) = r.attempt(read) {
+                    return Ok(Some(value));
+                }
+            }
+            r.skip().map(|()| None)
+        })
     }
 
     #[cold]

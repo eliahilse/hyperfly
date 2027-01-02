@@ -315,6 +315,15 @@ fn under(dice: &mut Dice, text: &str) -> String {
 
 /// How many of the bent texts were taken, and how many there were.
 pub fn bend_and_judge<T: Judged>(texts: &[&str], rounds: usize) -> (usize, usize) {
+    bend_and_judge_but::<T>(texts, rounds, |_, _| false)
+}
+
+/// As [`bend_and_judge`], without the texts that are `other` by intent, by themselves or behind a tag.
+pub fn bend_and_judge_but<T: Judged>(
+    texts: &[&str],
+    rounds: usize,
+    other: fn(&str, bool) -> bool,
+) -> (usize, usize) {
     let rounds = rounds * times();
     let seed = std::env::var("JSON_SEED").map_or(0, |seed| seed.parse::<u64>().unwrap());
     let mut dice = Dice(0x9e37_79b9_7f4a_7c15 ^ seed);
@@ -343,8 +352,11 @@ pub fn bend_and_judge<T: Judged>(texts: &[&str], rounds: usize) -> (usize, usize
         }
         let mut text = String::new();
         node.write(&mut dice, &mut text);
+        if other(&text, false) {
+            continue;
+        }
         taken += usize::from(beside::<T>(&text));
-        if dice.one_in(8) {
+        if dice.one_in(8) && !other(&text, true) {
             beside::<Under<T>>(&under(&mut dice, &text));
         }
     }

@@ -875,6 +875,11 @@ fn refusals_say_where() {
         Type,
         r#"$["é"]: expected u8, found true at line 1 column 16"#,
     );
+    says::<Flat<u8>>(
+        r#"{"1":null,"a":1}"#,
+        Type,
+        r#"$["1"]: expected u8, found null at line 1 column 6"#,
+    );
     says::<(u8, [u8; 2])>(
         "[1,[1,2,3]]",
         Type,
