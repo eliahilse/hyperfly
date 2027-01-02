@@ -100,7 +100,7 @@ pub struct TextReader<'a> {
 enum Note {
     /// Ends there.
     Right(usize),
-    Wrong(Failure),
+    Wrong(Box<Failure>),
 }
 
 /// A place to go back to.
@@ -555,14 +555,14 @@ impl<'a> TextReader<'a> {
                 return Ok(());
             }
             Some(Note::Wrong(failure)) => {
-                self.failure = Some(failure.clone());
+                self.failure = Some((**failure).clone());
                 return Err(Refused(()));
             }
             None => {}
         }
         let checked = self.check_all();
         let note = match (&checked, &self.failure) {
-            (Err(_), Some(failure)) => Note::Wrong(failure.clone()),
+            (Err(_), Some(failure)) => Note::Wrong(Box::new(failure.clone())),
             _ => Note::Right(self.at),
         };
         self.notes.insert(start, note);
