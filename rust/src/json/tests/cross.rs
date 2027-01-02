@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::derive::*;
-use super::{ReadJson, Value, WriteFields, WriteJson};
+use super::{both, to_string, ReadJson, WriteFields, WriteJson};
 
 #[derive(Debug, PartialEq, Serialize, Deserialize, WriteJson, ReadJson)]
 struct Record<T> {
@@ -165,7 +165,7 @@ struct NamedLikeTheTag {
 }
 
 /// Read only: serde refuses to write an option there.
-#[derive(Debug, Deserialize, ReadJson)]
+#[derive(Debug, PartialEq, Deserialize, ReadJson)]
 #[serde(tag = "t")]
 enum MayBeIn<T> {
     O(Option<T>),
@@ -358,23 +358,6 @@ crossed! {
 }
 
 #[test]
-fn free_values() {
-    // serde_json has its own, so only ours reads it: the text has to stay the same
-    for text in [
-        "null",
-        "[1,-0.5,\"x\",{\"b\":true,\"a\":{}}]",
-        "18446744073709551615",
-    ] {
-        let value = super::sorted(serde_json::from_str(text).unwrap());
-        for place in [r#"{"x":$}"#, r#"{"x":$,"more":null}"#] {
-            let text = place.replace('$', text);
-            let ours = super::from_text::<Record<Value>>(&text).unwrap();
-            assert_eq!(super::to_text(&ours.x), value.to_string());
-        }
-    }
-}
-
-#[test]
 fn fields_of_others() {
     cross_fields::<One>(&[r#"{"a":1}"#]);
     cross_fields::<NamedLikeTheTag>(&[r#"{"a":1}"#]);
@@ -513,10 +496,8 @@ fn functions_in_every_place() {
 
 #[test]
 fn options_in_a_tagged_variant_hide_nothing() {
-    fn both<T: serde::de::DeserializeOwned + ReadJson + std::fmt::Debug>(text: &str) {
-        let old = serde_json::from_str::<MayBeIn<T>>(text).map_err(|wrong| wrong.to_string());
-        let new = super::from_text::<MayBeIn<T>>(text);
-        assert_eq!(format!("{new:?}"), format!("{old:?}"), "{text}");
+    fn both<T: serde::de::DeserializeOwned + ReadJson + PartialEq + std::fmt::Debug>(text: &str) {
+        super::both::<MayBeIn<T>>(text);
     }
     for text in [
         r#"{"t":"O"}"#,
@@ -669,11 +650,8 @@ fn types_made_by_macros() {
         r#"{"whole":{"a":1}}"#,
     ]);
     let copied = ByTokens::SetCopied { at_row: 3 };
-    assert_eq!(super::to_text(&copied), r#"{"op":"setCells","atRow":3}"#);
-    assert_eq!(
-        super::to_text(&copied),
-        serde_json::to_string(&copied).unwrap()
-    );
+    assert_eq!(to_string(&copied), r#"{"op":"setCells","atRow":3}"#);
+    assert_eq!(to_string(&copied), serde_json::to_string(&copied).unwrap());
 }
 
 fn judge_read<T: Judged>(texts: &[&str]) {
@@ -762,14 +740,9 @@ fn names_alone() {
         "",
     ] {
         for around in [r#"{"t":"V","c":$}"#, r#"{"c":$,"t":"V"}"#] {
-            let text = around.replace('$', text);
-            let old = serde_json::from_str::<ReadBeside<Name>>(&text);
-            let new = super::from_text::<ReadBeside<Name>>(&text);
-            assert_eq!(new, old.map_err(|wrong| wrong.to_string()), "{text}");
+            both::<ReadBeside<Name>>(&around.replace('$', text));
         }
-        let old = serde_json::from_str::<Vec<Name>>(&format!("[{text}]"));
-        let new = super::from_text::<Vec<Name>>(&format!("[{text}]"));
-        assert_eq!(new, old.map_err(|wrong| wrong.to_string()), "{text}");
+        both::<Vec<Name>>(&format!("[{text}]"));
     }
 }
 
@@ -787,10 +760,6 @@ enum PassesOverInside {
 
 #[test]
 fn values_that_are_passed_over() {
-    fn both<T: serde::de::DeserializeOwned + ReadJson + PartialEq + std::fmt::Debug>(text: &str) {
-        let old = serde_json::from_str::<T>(text).map_err(|wrong| wrong.to_string());
-        assert_eq!(super::from_text::<T>(text), old, "{text}");
-    }
     let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
     for value in [
         "1",

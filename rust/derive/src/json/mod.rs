@@ -37,7 +37,7 @@ fn derive(
     };
     Ok(quote! {
         const _: () = {
-            use #krate::json as __json;
+            use #krate::json::derive as __json;
             #code
         };
     })

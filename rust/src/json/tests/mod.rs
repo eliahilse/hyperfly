@@ -1,55 +1,114 @@
-//! Against serde_json on the same types and texts.
+//! Against serde_json on the same types and texts: what is read, what is refused, what is written,
+//! and where a refusal says that something is wrong.
 
 mod cross;
 mod derive;
 mod held;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Serialize};
+
+use super::reader::{read_whole, NOTE_EVERY};
+use super::record::WriteFields;
 use super::*;
-
-impl ReadJson for serde::de::IgnoredAny {
-    fn read(r: &mut TextReader<'_>) -> Result<Self, String> {
-        r.skip_field("").map(|()| Self)
-    }
-}
-
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use crate::{Error, ErrorCode, Value};
 
 thread_local! {
     /// How often a value was looked at without being read.
-    pub(super) static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CHECKS: Cell<usize> = const { Cell::new(0) };
     /// How many of them were kept in mind at most.
-    pub(super) static NOTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How often lines were counted to say where something is.
-    pub(super) static PLACES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static NOTES: Cell<usize> = const { Cell::new(0) };
+    /// How often the name of a field was read letter by letter.
+    pub(super) static NAMES: Cell<usize> = const { Cell::new(0) };
 }
 
+impl ReadJson for IgnoredAny {
+    fn read_json(r: &mut TextReader<'_>) -> std::result::Result<Self, Refused> {
+        r.skip_field().map(|()| Self)
+    }
+}
+
+/// What an error says: the path of the value, what is wrong, and the line and column.
+fn said(error: &Error) -> (&str, &str, [usize; 2]) {
+    let message = error.message();
+    let (message, place) = message.rsplit_once(" at line ").expect("a place");
+    let (line, column) = place.split_once(" column ").expect("a column");
+    let place = [line, column].map(|number| number.parse().expect("a number"));
+    assert!(message.starts_with('$'), "{message}");
+    // a name may have such a sign in it
+    let mut quoted = false;
+    let mut end = 0;
+    for (at, letter) in message.char_indices() {
+        match letter {
+            '"' if !message[..at].ends_with('\\') => quoted = !quoted,
+            ':' if !quoted => {
+                end = at;
+                break;
+            }
+            _ => {}
+        }
+    }
+    (&message[..end], &message[end + 2..], place)
+}
+
+/// Both refuse `text`. The words are our own, so this looks at what they have to be true to.
+fn both_refuse(old: &serde_json::Error, new: &Error, text: &str) {
+    let (_, why, [line, column]) = said(new);
+    assert!(!why.is_empty(), "{text}");
+    let lines: Vec<_> = text.split('\n').collect();
+    let length = lines[line - 1].chars().count();
+    assert!((1..=length + 1).contains(&column), "{text}: {new}");
+    if new.code() == ErrorCode::Syntax {
+        let broken = serde_json::from_str::<serde_json::Value>(text).is_err();
+        assert!(broken, "{text} is JSON: {new}, serde {old}");
+    }
+}
+
+/// Whether both read `text`, and the same.
+fn both<T: DeserializeOwned + ReadJson + PartialEq + std::fmt::Debug>(text: &str) -> bool {
+    match (serde_json::from_str::<T>(text), from_str::<T>(text)) {
+        (Ok(old), Ok(new)) => {
+            assert_eq!(new, old, "{text}");
+            true
+        }
+        (Err(old), Err(new)) => {
+            both_refuse(&old, &new, text);
+            false
+        }
+        (old, new) => panic!("{text}\n ours  {new:?}\n serde {old:?}"),
+    }
+}
+
+/// As [`both`], for what can be written and may not be compared.
 fn beside<T: ReadJson + WriteJson + DeserializeOwned + Serialize>(text: &str) {
-    let old = serde_json::from_str::<T>(text).map(|value| serde_json::to_string(&value).unwrap());
-    let new = from_text::<T>(text).map(|value| to_text(&value));
-    assert_eq!(new.ok(), old.ok(), "{text}");
+    match (serde_json::from_str::<T>(text), from_str::<T>(text)) {
+        (Ok(old), Ok(new)) => {
+            assert_eq!(
+                to_string(&new),
+                serde_json::to_string(&old).unwrap(),
+                "{text}"
+            );
+        }
+        (Err(old), Err(new)) => both_refuse(&old, &new, text),
+        (old, new) => panic!("{text}: {} {}", new.is_ok(), old.is_ok()),
+    }
 }
 
-/// With the names in order, as our free value has them.
-fn sorted(mut value: serde_json::Value) -> serde_json::Value {
-    value.sort_all_objects();
-    value
-}
-
+/// The values of serde_json and our own one.
 fn value_beside(text: &str) {
-    let old = serde_json::from_str::<serde_json::Value>(text).map(sorted);
-    let new = from_text::<Value>(text);
-    assert_eq!(new.is_ok(), old.is_ok(), "{text}");
-    if let (Ok(old), Ok(new)) = (old, new) {
-        assert_eq!(to_text(&new), old.to_string(), "{text}");
-        assert_eq!(new.as_u64(), old.as_u64(), "{text}");
-        assert_eq!(new.as_i64(), old.as_i64(), "{text}");
-        assert_eq!(
-            new.as_f64().map(f64::to_bits),
-            old.as_f64().map(f64::to_bits),
-            "{text}"
-        );
+    beside::<serde_json::Value>(text);
+    let old = serde_json::from_str::<serde_json::Value>(text);
+    match (from_str::<Value>(text), old) {
+        (Ok(new), Ok(old)) => assert_eq!(to_string(&new), old.to_string(), "{text}"),
+        (Err(new), Ok(_)) => {
+            let ours = [ErrorCode::Duplicate, ErrorCode::Range];
+            assert!(ours.contains(&new.code()), "{text}: {new}");
+        }
+        (Err(_), Err(_)) => {}
+        (Ok(new), Err(old)) => panic!("{text}: {new:?} {old}"),
     }
 }
 
@@ -107,11 +166,51 @@ fn numbers_keep_their_kind_and_sign() {
     }
 }
 
+#[test]
+fn our_value_holds_what_it_can() {
+    for (text, value) in [
+        ("1", Value::Int(1)),
+        ("-9223372036854775808", Value::Int(i64::MIN)),
+        ("1.0", Value::Float(1.0)),
+        ("1e0", Value::Float(1.0)),
+        ("\"\\u00e9\"", Value::Str("é".into())),
+        (
+            r#"{"b":null,"a":[true]}"#,
+            Value::Object(vec![
+                ("b".into(), Value::Null),
+                ("a".into(), Value::Array(vec![Value::Bool(true)])),
+            ]),
+        ),
+    ] {
+        assert_eq!(from_str::<Value>(text).unwrap(), value, "{text}");
+    }
+    let zero = from_str::<Value>("-0").unwrap();
+    assert!(matches!(zero, Value::Float(zero) if zero.to_bits() == (-0.0_f64).to_bits()));
+    for number in ["9223372036854775808", "-9223372036854775809", "1e999"] {
+        let error = from_str::<Value>(number).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Range, "{error}");
+    }
+    let error = from_str::<Value>(r#"[{"a":1,"b":2,"a":3}]"#).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Duplicate);
+    let words = "$[0]: the name `a` is there twice at line 1 column 2";
+    assert_eq!(error.message(), words);
+    for (bytes, text) in [
+        (&b""[..], r#""""#),
+        (b"f", r#""Zg==""#),
+        (b"fo", r#""Zm8=""#),
+        (b"foo", r#""Zm9v""#),
+        (b"foob\xff\xfe", r#""Zm9vYv/+""#),
+    ] {
+        assert_eq!(to_string(&Value::Bytes(bytes.to_vec())), text);
+    }
+    assert_eq!(to_string(&Value::Float(f64::NAN)), "null");
+}
+
 fn float_beside<T: WriteJson + Serialize + ReadJson + Copy + std::fmt::Debug>(number: T) {
     let text = serde_json::to_string(&number).unwrap();
-    assert_eq!(to_text(&number), text, "{number:?}");
+    assert_eq!(to_string(&number), text, "{number:?}");
     if text != "null" {
-        assert_eq!(to_text(&from_text::<T>(&text).unwrap()), text);
+        assert_eq!(to_string(&from_str::<T>(&text).unwrap()), text);
     }
 }
 
@@ -129,10 +228,6 @@ fn float_digits_match_at_boundaries_subnormals_and_ties() {
         f32::NEG_INFINITY,
     ] {
         float_beside(number);
-        assert_eq!(
-            to_text(&Value::from(number)),
-            serde_json::to_value(number).unwrap().to_string()
-        );
     }
     for number in [
         0.0_f64,
@@ -176,21 +271,30 @@ fn float_digits_match_at_boundaries_subnormals_and_ties() {
 }
 
 #[test]
-fn values_sort_keys_and_keep_the_last_entry() {
+fn strings_and_the_last_entry_of_a_name() {
     for text in [
         r#" { "b": [], "a": 3, "\u0062": [{"x": -0, "x": true}, null]} "#,
         r#""\u0000\b\f\r\t\n\\\"\/\u007f""#,
         r#""\ud83d\ude00""#,
         r#""\ud83d""#,
         r#""\ud83d\ud83d""#,
+        r#""\ud83d\n\ude00""#,
+        r#""\ud83d\u""#,
+        r#""\ud83d\udzzz""#,
         r#""\udc00""#,
         r#""\ude00\ud83d""#,
         r#""\ud800\u0061""#,
         r#""\u123""#,
         r#""\uZZZZ""#,
+        r#""\u+123""#,
+        r#""\u12é""#,
         r#""\é""#,
         r#""\"#,
+        r#""\u"#,
+        r#""\u12"#,
         "\"\n\"",
+        "\"\u{1f}\"",
+        "\"\u{7f}\u{80}\u{2028}\"",
         "\"abc",
         "[] []",
         r#"{"x":0,}"#,
@@ -202,6 +306,14 @@ fn values_sort_keys_and_keep_the_last_entry() {
         r#"{"a":[true,"أهلاً",0.125,null],"🌱":{}}"#,
     ] {
         value_beside(text);
+        beside::<String>(text);
+        beside::<Known>(&format!(r#"{{"id":1,"later":{text}}}"#));
+    }
+    for letter in (0..=0x3000).filter_map(char::from_u32) {
+        let text = format!("12345678{letter}\u{1}{letter}1234567{letter}");
+        assert_eq!(to_string(&text), serde_json::to_string(&text).unwrap());
+        beside::<String>(&to_string(&text));
+        beside::<String>(&format!("\"1234567{letter}8\""));
     }
     let text = r#"{"z":[0,255],"a":[1],"z":[2],"\"\\":[]}"#;
     beside::<BTreeMap<String, Box<Vec<u8>>>>(text);
@@ -209,210 +321,7 @@ fn values_sort_keys_and_keep_the_last_entry() {
 }
 
 #[test]
-fn a_value_is_built_as_serde_builds_it() {
-    const NAME: &str = "named";
-    let (text, none, list) = ("שלום \"1\"".to_owned(), None::<u32>, vec![0.5_f32, 0.1]);
-    macro_rules! both {
-        ($($json:tt)+) => {
-            assert_eq!(
-                json!($($json)+).to_string(),
-                sorted(serde_json::json!($($json)+)).to_string()
-            )
-        };
-    }
-    both!(null);
-    both!([]);
-    both!({});
-    both!(text.as_str());
-    both!([
-        1,
-        -1,
-        1.0,
-        -0.0,
-        f64::NAN,
-        u64::MAX,
-        i64::MIN,
-        true,
-        null,
-        [],
-        {},
-        [[null],],
-    ]);
-    both!({
-        "z": null,
-        "a": { "list": list.clone(), "none": none, "some": Some(3_u8) },
-        "a": [1, { "b": text.len() + 1 }, list.len()],
-        (NAME): if text.is_empty() { "" } else { text.as_str() },
-        NAME: text.chars().rev().collect::<String>(),
-    });
-}
-
-#[test]
-fn a_value_changes_in_place_as_serde_changes_it() {
-    macro_rules! changed {
-        ($($json:tt)+) => {{
-            let mut value = $($json)+!({ "a": [1, { "b": "c" }], "n": null, "~/": { "0": 1 } });
-            value["a"][1]["b"] = $($json)+!([true]);
-            value["n"]["new"]["deep"] = $($json)+!(2);
-            value["a"][0] = $($json)+!("first");
-            *value.pointer_mut("/~0~1/0").unwrap() = $($json)+!(3);
-            assert!(value.pointer_mut("/a/00").is_none() && value.pointer_mut("a").is_none());
-            assert!(value.get_mut("a").unwrap().get_mut(2).is_none());
-            let taken = value["a"][1].take();
-            value.as_object_mut().unwrap().insert("taken".to_owned(), taken);
-            value["a"].as_array_mut().unwrap().push($($json)+!(-4));
-            let text = value.to_string();
-            assert!(value["missing"]["deeper"][7].is_null());
-            assert_eq!(value.to_string(), text);
-            text
-        }};
-    }
-    let serdes = sorted(serde_value(&changed!(serde_json::json)));
-    assert_eq!(changed!(json), serdes.to_string());
-}
-
-#[test]
-fn a_value_equals_what_serde_says_it_equals() {
-    let texts = [
-        "1",
-        "1.0",
-        "-1",
-        "-1.0",
-        "0",
-        "0.0",
-        "-0.0",
-        "0.5",
-        "9223372036854775807",
-        "9223372036854775808",
-        "9223372036854775808.0",
-        "18446744073709551615",
-        "1.8446744073709552e19",
-        "-9223372036854775808",
-        "-9223372036854775808.0",
-        r#""1""#,
-        "true",
-        "null",
-        "[1]",
-        "[1.0]",
-        r#"{"a":1}"#,
-        r#"{"a":1.0}"#,
-        r#"{"a":2,"a":1}"#,
-        "{}",
-    ];
-    for left in texts {
-        let (ours, serdes) = (from_text::<Value>(left).unwrap(), serde_value(left));
-        for right in texts {
-            let same = ours == from_text::<Value>(right).unwrap();
-            assert_eq!(same, serdes == serde_value(right), "{left} {right}");
-        }
-        macro_rules! same {
-            ($($other:expr),*) => {$(assert_eq!(ours == $other, serdes == $other, "{left}");)*};
-        }
-        same!(
-            "1",
-            *"1",
-            "1".to_owned(),
-            true,
-            1,
-            -1_i64,
-            i64::MIN,
-            1_u32,
-            i64::MAX as u64 + 1,
-            u64::MAX
-        );
-        for number in [0.5, 1.0, 0.0, -0.0, i64::MAX as f64, f64::NAN] {
-            same!(number);
-        }
-    }
-}
-
-fn serde_value(text: &str) -> serde_json::Value {
-    serde_json::from_str(text).unwrap()
-}
-
-#[test]
-fn only_a_record_or_null_takes_a_name_and_only_a_list_a_place() {
-    for text in [
-        "null",
-        "{}",
-        r#"{"a":1}"#,
-        "[]",
-        "[1]",
-        "true",
-        "0",
-        r#""a""#,
-    ] {
-        macro_rules! written {
-            (mut $value:expr, $place:expr) => {{
-                let mut value = $value;
-                let write = std::panic::AssertUnwindSafe(|| {
-                    let place = &mut value[$place];
-                    std::mem::take(place).to_string()
-                });
-                let was = std::panic::catch_unwind(write).ok();
-                (was, value.to_string())
-            }};
-            ($value:expr, $place:expr) => {{
-                let value = $value;
-                let write = std::panic::AssertUnwindSafe(|| {
-                    assert!(value["missing"].is_null());
-                    value[$place].is_null()
-                });
-                let was_null = std::panic::catch_unwind(write).ok();
-                (was_null, value.to_string())
-            }};
-        }
-        let (ours, serdes) = (from_text::<Value>(text).unwrap(), serde_value(text));
-        assert_eq!(
-            written!(ours.clone(), "b"),
-            written!(serdes.clone(), "b"),
-            "{text}"
-        );
-        assert_eq!(
-            written!(ours.clone(), 0),
-            written!(serdes.clone(), 0),
-            "{text}"
-        );
-        assert_eq!(
-            written!(mut ours.clone(), "b"),
-            written!(mut serdes.clone(), "b"),
-            "{text}"
-        );
-        assert_eq!(
-            written!(mut ours.clone(), "a"),
-            written!(mut serdes.clone(), "a"),
-            "{text}"
-        );
-        assert_eq!(
-            written!(mut ours.clone(), 0),
-            written!(mut serdes.clone(), 0),
-            "{text}"
-        );
-    }
-}
-
-#[test]
-fn a_record_keeps_its_names_sorted_and_the_last_of_two() {
-    macro_rules! built {
-        ($map:ty, $($json:tt)+) => {{
-            let mut record = <$map>::new();
-            for (name, value) in [("b", 1), ("a", 2), ("ä", 3), ("B", 4), ("b", 5), ("", 6)] {
-                record.insert(name.to_owned(), $($json)+!(value));
-            }
-            record.extend([("a".to_owned(), $($json)+!(7))]);
-            let names: Vec<_> = record.keys().cloned().collect();
-            (names, $($json)+!(record).to_string(), $($json)+!({ "z": 1, "y": 2, "z": 3 }).to_string())
-        }};
-    }
-    let (names, text, twice) = built!(Map, json);
-    assert_eq!(names, ["", "B", "a", "b", "ä"]);
-    let serdes = built!(serde_json::Map<String, serde_json::Value>, serde_json::json);
-    let serdes = [serdes.1, serdes.2].map(|text| sorted(serde_value(&text)).to_string());
-    assert_eq!([text, twice], serdes);
-}
-
-#[test]
-fn depth_limit_counts_objects_and_arrays_together() {
+fn depth_limit_counts_objects_and_lists_together() {
     for depth in [1, 126, 127, 128, 129] {
         let mut text = String::from("0");
         for i in 0..depth {
@@ -423,46 +332,16 @@ fn depth_limit_counts_objects_and_arrays_together() {
             };
         }
         value_beside(&text);
-        assert_eq!(read_whole(&text, |r| r.skip()).is_ok(), depth < 128);
+        let skipped = read_whole(&text, |r| r.skip());
+        assert_eq!(skipped.is_ok(), depth < 128);
+        if let Err(error) = skipped {
+            assert_eq!(error.code(), ErrorCode::Depth);
+        }
     }
 }
 
-#[test]
-fn pointers_and_paging_use_the_escaped_text() {
-    let key = format!("~/~1🦀{}", "ح".repeat(75));
-    let old = serde_json::json!({ &key: [{ "": "🍋" }, null] });
-    let text = old.to_string();
-    let value = from_text::<Value>(&text).unwrap();
-    let child = pointer_child("", &key);
-    for tail in ["", "/0", "/0/", "/1", "/2", "/+1", "/00", "/0/no"] {
-        let path = format!("{child}{tail}");
-        assert_eq!(
-            value.pointer(&path).map(to_text),
-            old.pointer(&path).map(ToString::to_string)
-        );
-    }
-    assert_eq!(value.pointer(""), Some(&value));
-    assert_eq!(value.pointer("missing slash"), None);
-    assert_eq!(value.get(&key).unwrap().as_array().unwrap().len(), 2);
-    assert_eq!(
-        value.pointer(&format!("{child}/0/")).unwrap().as_str(),
-        Some("🍋")
-    );
-    assert_eq!(
-        unknown_full("field", &key),
-        format!("unknown field `{key}`")
-    );
-    let items = vec!["a\n\"😀\u{1}مرحبا"; 1000];
-    assert_eq!(
-        utf16_len(&items),
-        serde_json::to_string(&items)
-            .unwrap()
-            .encode_utf16()
-            .count()
-    );
-}
-
-#[derive(Serialize, Deserialize)]
+/// Reads its fields by hand.
+#[derive(Serialize, Deserialize, WriteJson)]
 #[serde(deny_unknown_fields)]
 struct Request {
     id: u32,
@@ -471,27 +350,26 @@ struct Request {
     flag: bool,
 }
 
-impl WriteJson for Request {
-    fn write_text(&self, out: &mut String) {
-        let mut record = Record::new(out);
-        record.field("id", &self.id);
-        record.field("text", &self.text);
-        record.field("flag", &self.flag);
-        record.end();
-    }
-}
-
 impl ReadJson for Request {
-    fn read(r: &mut TextReader<'_>) -> Result<Self, String> {
+    fn read_json(r: &mut TextReader<'_>) -> std::result::Result<Self, Refused> {
+        fn put<T: ReadJson>(
+            slot: &mut Option<T>,
+            r: &mut TextReader<'_>,
+        ) -> std::result::Result<(), Refused> {
+            match slot.replace(T::read_json(r)?) {
+                Some(_) => Err(r.refuse("a name that is there twice")),
+                None => Ok(()),
+            }
+        }
         let (mut id, mut text, mut flag) = (None, None, None);
-        r.fields(&["id", "text", "flag"], 2, |r, name| match name {
-            "id" => r.field(name, &mut id),
-            "text" => r.field(name, &mut text),
-            "flag" => r.field(name, &mut flag),
-            _ => Err(unknown_full("field", name)),
+        r.object(|r, name| match name {
+            "id" => put(&mut id, r),
+            "text" => put(&mut text, r),
+            "flag" => put(&mut flag, r),
+            _ => Err(r.refuse("a name nobody knows")),
         })?;
         Ok(Self {
-            id: id.ok_or("missing id")?,
+            id: id.ok_or_else(|| r.refuse("no id"))?,
             text: text.flatten(),
             flag: flag.unwrap_or_default(),
         })
@@ -499,7 +377,7 @@ impl ReadJson for Request {
 }
 
 #[test]
-fn direct_fields_detect_duplicates_even_after_null() {
+fn readers_by_hand_say_what_they_refuse() {
     for text in [
         r#"{"id":1}"#,
         r#"{"text":null,"id":2}"#,
@@ -508,44 +386,32 @@ fn direct_fields_detect_duplicates_even_after_null() {
         r#"{"extra":true,"id":0}"#,
         r#"{"flag":null,"id":1}"#,
         r#"{"text":"x"}"#,
-        r#"[7,"א",true]"#,
-        "[7,null]",
-        "[7]",
-        "[]",
-        "[7,null,true,0]",
     ] {
         beside::<Request>(text);
     }
-    let raw = r#"{"id":1,"id":2}"#;
-    let value = from_text::<Value>(raw).unwrap();
-    assert_eq!(from_text::<Request>(&to_text(&value)).unwrap().id, 2);
-    assert!(from_text::<Request>(raw).is_err());
+    for (text, words) in [
+        (
+            r#"[{"id":1,"id":22}]"#,
+            "$[0].id: a name that is there twice at line 1 column 15",
+        ),
+        (
+            "[{\n \"extra\" :  true}]",
+            "$[0].extra: a name nobody knows at line 2 column 13",
+        ),
+        (r#"[ { } ]"#, "$[0]: no id at line 1 column 3"),
+        (
+            r#"[{"id":"é"}]"#,
+            "$[0].id: expected u32, found \"é\" at line 1 column 8",
+        ),
+    ] {
+        let error = from_str::<Vec<Request>>(text).err().unwrap();
+        assert_eq!(error.message(), words, "{text}");
+    }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, WriteJson, ReadJson)]
 struct Known {
     id: u32,
-}
-
-impl WriteJson for Known {
-    fn write_text(&self, out: &mut String) {
-        let mut record = Record::new(out);
-        record.field("id", &self.id);
-        record.end();
-    }
-}
-
-impl ReadJson for Known {
-    fn read(r: &mut TextReader<'_>) -> Result<Self, String> {
-        let mut id = None;
-        r.fields(&["id"], 1, |r, name| match name {
-            "id" => r.field(name, &mut id),
-            _ => r.skip_field(name),
-        })?;
-        Ok(Self {
-            id: id.ok_or("missing id")?,
-        })
-    }
 }
 
 #[test]
@@ -576,125 +442,21 @@ fn a_field_nobody_knows_is_skipped_however_deep_it_is() {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+/// Tries one type and then another, by hand.
+#[derive(Serialize, Deserialize, WriteJson)]
 #[serde(untagged)]
 enum Media {
     Bytes(Vec<u8>),
     Names(Vec<String>),
 }
 
-impl WriteJson for Media {
-    fn write_text(&self, out: &mut String) {
-        match self {
-            Self::Bytes(values) => values.write_text(out),
-            Self::Names(values) => values.write_text(out),
-        }
-    }
-}
-
 impl ReadJson for Media {
-    fn read(r: &mut TextReader<'_>) -> Result<Self, String> {
-        r.try_read()
-            .map(Self::Bytes)
-            .or_else(|_| Vec::read(r).map(Self::Names))
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct Base {
-    id: u32,
-    #[serde(skip)]
-    cached: bool,
-}
-
-impl Base {
-    fn write_fields(&self, record: &mut Record<'_>) {
-        record.field("id", &self.id);
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "type")]
-enum Node {
-    Shape {
-        #[serde(flatten)]
-        base: Base,
-        data: Box<Media>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        paths: Vec<f32>,
-    },
-    Empty,
-}
-
-impl WriteJson for Node {
-    fn write_text(&self, out: &mut String) {
-        let mut record = Record::new(out);
-        match self {
-            Self::Shape { base, data, paths } => {
-                record.field("type", "Shape");
-                base.write_fields(&mut record);
-                record.field("data", data);
-                record.field_unless("paths", paths, Vec::is_empty);
-            }
-            Self::Empty => record.field("type", "Empty"),
-        }
-        record.end();
-    }
-}
-
-impl ReadJson for Node {
-    fn read(r: &mut TextReader<'_>) -> Result<Self, String> {
-        match r.tag("type")?.as_str() {
-            "Empty" => {
-                r.skip()?;
-                Ok(Self::Empty)
-            }
-            "Shape" => {
-                let (mut id, mut data, mut paths) = (None, None, None);
-                r.record(|r, name| match name {
-                    "id" => r.field(name, &mut id),
-                    "data" => r.field(name, &mut data),
-                    "paths" => r.field(name, &mut paths),
-                    _ => r.skip(),
-                })?;
-                Ok(Self::Shape {
-                    base: Base {
-                        id: id.ok_or("missing id")?,
-                        cached: false,
-                    },
-                    data: data.ok_or("missing data")?,
-                    paths: paths.unwrap_or_default(),
-                })
-            }
-            other => Err(unknown_full("variant", other)),
+    fn read_json(r: &mut TextReader<'_>) -> std::result::Result<Self, Refused> {
+        match r.attempt(Vec::read_json) {
+            Some(bytes) => Ok(Self::Bytes(bytes)),
+            None => Vec::read_json(r).map(Self::Names),
         }
     }
-}
-
-#[test]
-fn tagged_flattened_and_untagged_fields_preserve_wire_order() {
-    for text in [
-        r#"{"type":"Empty"}"#,
-        r#"{"type":"Shape","id":9,"data":[0,255],"cached":true,"paths":[]}"#,
-        r#"{"data":["text"],"paths":[0.1,-0],"id":1,"type":"Shape"}"#,
-        r#"{"type":"Shape","id":0,"data":[],"type":"Empty"}"#,
-        r#"{"type":"Shape","id":1,"data":[256]}"#,
-        r#"{"type":"Shape","id":1,"data":[1,"two"]}"#,
-        r#"{"type":"Unknown"}"#,
-        r#"{"id":1}"#,
-    ] {
-        beside::<Node>(text);
-    }
-    let text = r#"{"type":"Shape","id":1,"data":[1]}"#;
-    let Node::Shape { base, .. } = from_text::<Node>(text).unwrap() else {
-        panic!()
-    };
-    assert!(!base.cached);
-    assert_eq!(to_text(&from_text::<Node>(text).unwrap()), text);
-    assert_eq!(
-        to_text(&from_text::<Value>(text).unwrap()),
-        r#"{"data":[1],"id":1,"type":"Shape"}"#
-    );
 }
 
 /// A tenth of a second where each of them is looked at once.
@@ -705,20 +467,31 @@ fn a_long_list_of_failed_attempts_reads_in_one_go() {
 }
 
 #[test]
-fn odd_numbers_and_names_of_numbers() {
-    let text = r#"{"kind":"Base","id":1,"extra":1e400}"#;
-    assert_eq!(TextReader::new(text).kind().unwrap(), "Base");
-    assert!(read_whole(text, |r| r.skip()).is_ok());
-    for text in [r#"{"\u0031":2}"#, r#"{"1\u0031":5}"#, r#"{"1":5}"#] {
-        let old =
-            serde_json::from_str::<BTreeMap<u32, u8>>(text).map_err(|wrong| wrong.to_string());
-        assert_eq!(from_text::<BTreeMap<u32, u8>>(text), old, "{text}");
+fn numbers_as_names_and_what_is_passed_over() {
+    assert!(read_whole(r#"{"id":1,"extra":1e400}"#, |r| r.skip_field()).is_ok());
+    assert!(read_whole(r#"{"id":1,"extra":1e400}"#, |r| r.skip()).is_err());
+    for text in [
+        r#"{"\u0031":2}"#,
+        r#"{"1\u0031":5}"#,
+        r#"{"1":5}"#,
+        r#"{" 1":5}"#,
+        r#"{"1 ":5}"#,
+        r#"{"01":5}"#,
+        r#"{"":5}"#,
+        r#"{"-":5}"#,
+        r#"{"-0":5}"#,
+        r#"{"1.0":5}"#,
+        r#"{"1e0":5}"#,
+        r#"{"4294967296":5}"#,
+    ] {
+        both::<BTreeMap<u32, u8>>(text);
+        both::<BTreeMap<i8, u8>>(text);
     }
     // serde_json rounds it twice
     let number = "-9223372586610589697";
     let old = serde_json::from_str::<f32>(number).unwrap();
     assert_ne!(number.parse(), Ok(old));
-    assert_eq!(from_text::<f32>(number), Ok(old));
+    assert_eq!(from_str::<f32>(number).unwrap(), old);
 }
 
 /// Literal digits: the writer that serde_json has is the one that is used here, so the two of them
@@ -742,7 +515,7 @@ fn digits_of_floats_are_these() {
         (f32::from_bits(1), "1e-45"),
         (f32::NAN, "null"),
     ] {
-        assert_eq!(to_text(&number), text);
+        assert_eq!(to_string(&number), text);
     }
     for (number, text) in [
         (0.1_f64, "0.1"),
@@ -758,7 +531,7 @@ fn digits_of_floats_are_these() {
         (f64::MAX, "1.7976931348623157e+308"),
         (f64::INFINITY, "null"),
     ] {
-        assert_eq!(to_text(&number), text);
+        assert_eq!(to_string(&number), text);
     }
 }
 
@@ -775,20 +548,60 @@ fn deep_text_opens_as_deep_as_the_caller_says() {
             "]}".repeat(depth)
         )
     };
-    // each level is a record and a list
-    assert!(from_text::<Deep>(&nested(62)).is_ok());
-    assert!(from_text::<Deep>(&nested(63)).is_err());
-    let deep = from_deep_text::<Deep>(&nested(300), 602).unwrap();
-    assert_eq!(to_text(&deep), nested(300));
-    let wrong = from_deep_text::<Deep>(&nested(300), 601).unwrap_err();
-    assert!(
-        wrong.starts_with("recursion limit exceeded at line 1"),
-        "{wrong}"
-    );
+    // each level is an object and a list
+    assert!(from_str::<Deep>(&nested(62)).is_ok());
+    assert!(from_str::<Deep>(&nested(63)).is_err());
+    let deep = from_str_with_depth::<Deep>(&nested(300), 602).unwrap();
+    assert_eq!(to_string(&deep), nested(300));
+    let error = from_str_with_depth::<Deep>(&nested(300), 601).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Depth, "{error}");
+    assert_eq!(from_str_with_depth::<u8>("1", 0).unwrap(), 1);
+    assert!(from_str_with_depth::<Vec<u8>>("[]", 0).is_err());
+    assert!(from_str_with_depth::<Vec<u8>>("[]", 1).is_ok());
+    assert!(from_str_with_depth::<Vec<u8>>("[]", u32::MAX).is_ok());
 }
 
+/// A reader by hand that goes on behind a refusal finds the reader in one piece.
 #[test]
-fn placeless_refusals_say_only_what_is_wrong() {
-    let wrong = from_placeless_text::<Vec<u8>>("[1,\"x\"]").unwrap_err();
-    assert_eq!(wrong, "invalid type: string \"x\", expected u8");
+fn a_reader_goes_on_behind_any_refusal() {
+    for text in [
+        r#""\u12é456789""#,
+        "\"é\\é\"",
+        "\"\\ud800é\"",
+        "[[[[",
+        "-é",
+        "1.é",
+        "{\"é",
+        "\"\\",
+        "\"\\u",
+        "é",
+        "nulé",
+        "",
+    ] {
+        for depth in [0, 1, 127] {
+            let mut r = TextReader::new(text, depth);
+            for _ in 0..3 {
+                let _ = r.list(|r| r.skip());
+                let _ = r.object(|r, _| r.skip());
+                let _ = (r.text(), r.number(), r.kind(), r.skip(), r.skip_field());
+                let _ = (
+                    bool::read_json(&mut r),
+                    f32::read_json(&mut r),
+                    u8::read_json(&mut r),
+                );
+                let _ = (
+                    r.attempt(Vec::<Known>::read_json),
+                    BTreeMap::<u8, u8>::read_json(&mut r),
+                );
+                let _ = r.list(|_| Ok(()));
+            }
+            r.refuse("done").into_error_of(r);
+        }
+    }
+}
+
+impl Refused {
+    fn into_error_of(self, r: TextReader<'_>) {
+        assert!(!r.into_error().message().is_empty());
+    }
 }

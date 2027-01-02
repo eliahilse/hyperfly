@@ -10,36 +10,28 @@ use std::ops::Range;
 use indexmap::IndexMap;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-use super::{from_text, from_value, to_text, ReadJson, TextReader, Value, WriteJson};
+use super::{both_refuse, from_str, to_string, ReadJson, Refused, TextReader, WriteJson};
 
 pub trait Judged: Serialize + DeserializeOwned + WriteJson + ReadJson + PartialEq + Debug {}
 impl<T: Serialize + DeserializeOwned + WriteJson + ReadJson + PartialEq + Debug> Judged for T {}
 
+/// Whether both read `text`, and write it the same.
 pub fn beside<T: Judged>(text: &str) -> bool {
-    let old = serde_json::from_str::<T>(text);
-    let new = from_text::<T>(text);
-    same_answer(&old, &new, text);
-    if let Ok(mut tree) = serde_json::from_str::<serde_json::Value>(text) {
-        // ours has its names in order
-        tree.sort_all_objects();
-        let ours = from_text::<Value>(&tree.to_string()).unwrap();
-        same_answer(
-            &serde_json::from_value::<T>(tree),
-            &from_value::<T>(&ours),
-            text,
-        );
-    }
-    old.is_ok()
-}
-
-fn same_answer<T: Judged>(old: &serde_json::Result<T>, new: &Result<T, String>, text: &str) {
-    match (old, new) {
+    match (serde_json::from_str::<T>(text), from_str::<T>(text)) {
         (Ok(old), Ok(new)) => {
             assert_eq!(new, old, "{text}");
-            assert_eq!(to_text(new), serde_json::to_string(old).unwrap(), "{text}");
+            assert_eq!(
+                to_string(&new),
+                serde_json::to_string(&old).unwrap(),
+                "{text}"
+            );
+            true
         }
-        (Err(old), Err(new)) => assert_eq!(*new, old.to_string(), "{text}"),
-        _ => panic!("{text}\n ours  {new:?}\n serde {old:?}"),
+        (Err(old), Err(new)) => {
+            both_refuse(&old, &new, text);
+            false
+        }
+        (old, new) => panic!("{text}\n ours  {new:?}\n serde {old:?}"),
     }
 }
 
@@ -488,7 +480,7 @@ fn defaults_of_the_record() {
         "[1]",
         r#"{"lineName":"a","none":1,"width":1e300,"seven":1}"#,
     ]);
-    assert_eq!(from_text::<Own>("{}").unwrap().cached, 9);
+    assert_eq!(from_str::<Own>("{}").unwrap().cached, 9);
     assert_eq!(serde_json::from_str::<Own>("{}").unwrap().cached, 9);
 }
 
@@ -813,14 +805,13 @@ pub mod doubled {
     }
 
     pub fn write_json(value: &u32, out: &mut String) {
-        (value * 2).write_text(out);
+        (value * 2).write_json(out);
     }
 
-    pub fn read_json(r: &mut TextReader<'_>) -> Result<u32, String> {
-        let value = u32::read(r)?;
-        (value % 2 == 0)
-            .then_some(value / 2)
-            .ok_or_else(|| "an odd number".to_owned())
+    pub fn read_json(r: &mut TextReader<'_>) -> Result<u32, Refused> {
+        let value = u32::read_json(r)?;
+        let half = (value % 2 == 0).then_some(value / 2);
+        half.ok_or_else(|| r.refuse("an odd number"))
     }
 }
 
@@ -830,8 +821,8 @@ pub fn given<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     T::deserialize(from).map(Some)
 }
 
-pub fn read_given<T: ReadJson>(r: &mut TextReader<'_>) -> Result<Option<T>, String> {
-    T::read(r).map(Some)
+pub fn read_given<T: ReadJson>(r: &mut TextReader<'_>) -> Result<Option<T>, Refused> {
+    T::read_json(r).map(Some)
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize, WriteJson, ReadJson)]
@@ -1031,7 +1022,7 @@ enum Tagged<'a, T> {
 }
 
 fn same<T: Serialize + WriteJson>(value: &T) {
-    assert_eq!(to_text(value), serde_json::to_string(value).unwrap());
+    assert_eq!(to_string(value), serde_json::to_string(value).unwrap());
 }
 
 #[test]

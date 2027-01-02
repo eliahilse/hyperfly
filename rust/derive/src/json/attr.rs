@@ -277,6 +277,14 @@ impl Variant {
 }
 
 impl Field {
+    /// The function that reads or writes the field in place of its type.
+    pub fn function(&self, way: Way) -> Option<&ExprPath> {
+        match way {
+            Way::Write => self.write.as_ref(),
+            Way::Read => self.read.as_ref(),
+        }
+    }
+
     pub fn read(attrs: &[Attribute], way: Way) -> Result<Self> {
         let mut all = Self::default();
         words(attrs, way, |word| {

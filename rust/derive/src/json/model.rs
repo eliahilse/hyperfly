@@ -54,7 +54,7 @@ pub struct Field {
 }
 
 /// How a choice says which variant it is.
-pub enum Tagging<'a> {
+pub enum Tagging {
     /// `{"name": value}`, or the name alone.
     Outside,
     /// A field of the variant's own record.
@@ -62,7 +62,7 @@ pub enum Tagging<'a> {
     /// A field beside the one with the value.
     Beside(String, String),
     /// Not at all: the first variant that fits.
-    Nowhere(&'a Ident),
+    Nowhere,
 }
 
 impl Model {
@@ -137,7 +137,7 @@ impl Model {
         })
     }
 
-    pub fn tagging(&self) -> Result<Tagging<'_>> {
+    pub fn tagging(&self) -> Result<Tagging> {
         let attrs = &self.attrs;
         Ok(match (&attrs.tag, &attrs.content, attrs.untagged) {
             (None, None, false) => Tagging::Outside,
@@ -146,7 +146,7 @@ impl Model {
                 return refuse(content.span(), "the tag has this name already");
             }
             (Some(tag), Some(content), false) => Tagging::Beside(tag.value(), content.value()),
-            (None, None, true) => Tagging::Nowhere(self.name()),
+            (None, None, true) => Tagging::Nowhere,
             _ => {
                 return refuse(
                     self.ident.span(),
@@ -289,6 +289,9 @@ impl Fields {
             if attrs.flatten && (!attrs.aliases.is_empty() || attrs.omit.is_some()) {
                 return refuse(span, "a flattened field has no name and is never left out");
             }
+            if attrs.flatten && attrs.function(way).is_some() {
+                return refuse(span, FLAT_FUNCTION);
+            }
             Ok(Field {
                 name: match &field.ident {
                     Some(own) => attr::name(attrs.rename.as_ref(), own, |own| {
@@ -399,6 +402,10 @@ impl Field {
         }
     }
 }
+
+/// Why a field whose own fields stand in the object around it cannot name a function.
+pub const FLAT_FUNCTION: &str =
+    "a function reads and writes whole values, and these fields stand in the object of another type";
 
 /// serde refuses a field that is named like the tag beside it. Two variants that read under one
 /// name would leave the second one out of reach.

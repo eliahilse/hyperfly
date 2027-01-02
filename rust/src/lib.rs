@@ -9,7 +9,6 @@ extern crate self as hyperfly_core;
 mod codec;
 mod ir;
 #[cfg(feature = "json")]
-#[doc(hidden)]
 pub mod json;
 #[allow(unsafe_code)]
 mod simd;

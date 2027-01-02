@@ -108,6 +108,18 @@ fn forms_that_are_not_known_stop_the_build() {
             "a flattened field has no name",
         ),
         (
+            "struct S { #[json(with = \"m\")] #[serde(flatten)] x: T }",
+            "a function reads and writes whole values",
+        ),
+        (
+            "#[serde(tag = \"t\")] enum E { A(#[json(deserialize_with = \"f\")] T) }",
+            "a function reads and writes whole values",
+        ),
+        (
+            "#[serde(tag = \"t\")] enum E { A(#[json(serialize_with = \"f\")] T) }",
+            "a function reads and writes whole values",
+        ),
+        (
             "enum E { #[serde(skip_serializing)] A }",
             "leaves out a variant",
         ),

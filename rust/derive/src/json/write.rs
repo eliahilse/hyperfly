@@ -5,7 +5,9 @@ use quote::{quote, quote_spanned};
 use syn::Result;
 
 use super::attr::{refuse, Way};
-use super::model::{written_name, Body, Field, Fields, Kind, Model, Tagging, Variant};
+use super::model::{
+    written_name, Body, Field, Fields, Kind, Model, Tagging, Variant, FLAT_FUNCTION,
+};
 
 pub fn derive(model: &Model) -> Result<TokenStream> {
     if let Some(ty) = &model.attrs.into {
@@ -13,7 +15,7 @@ pub fn derive(model: &Model) -> Result<TokenStream> {
             model,
             quote! {
                 let __value: #ty = ::core::convert::Into::into(::core::clone::Clone::clone(__self));
-                __json::WriteJson::write_text(&__value, __out);
+                __json::WriteJson::write_json(&__value, __out);
             },
         ));
     }
@@ -41,7 +43,7 @@ fn whole(model: &Model, body: TokenStream) -> TokenStream {
     quote! {
         #[automatically_derived]
         #header {
-            fn write_text(&self, __out: &mut ::std::string::String) {
+            fn write_json(&self, __out: &mut ::std::string::String) {
                 let __self = self;
                 #body
             }
@@ -128,7 +130,7 @@ fn of_enum(model: &Model, variants: &[Variant]) -> Result<TokenStream> {
             Tagging::Outside => outside(variant),
             Tagging::Inside(tag) => inside(variant, tag)?,
             Tagging::Beside(tag, content) => beside(variant, tag, content),
-            Tagging::Nowhere(_) => content(&variant.fields),
+            Tagging::Nowhere => content(&variant.fields),
         };
         Ok(quote!(#this::#ident #pattern => { #body }))
     });
@@ -161,13 +163,11 @@ fn inside(variant: &Variant, tag: &str) -> Result<TokenStream> {
         Kind::Named => parts(&variant.fields),
         Kind::Single => {
             let only = &variant.fields.all[0];
+            if only.attrs.write.is_some() {
+                return refuse(only.span, FLAT_FUNCTION);
+            }
             let (ty, fields) = (&only.ty, flat(only));
-            let check = only
-                .attrs
-                .write
-                .is_none()
-                .then(|| quote_spanned!(only.span=> const { __json::must_be_there::<#ty>() };));
-            quote!(#check #fields)
+            quote_spanned!(only.span=> const { __json::must_be_there::<#ty>() }; #fields)
         }
         Kind::Tuple => {
             let why = "a list has no place for the tag";
@@ -207,19 +207,14 @@ fn value(field: &Field, out: TokenStream) -> TokenStream {
     let (local, ty) = (&field.local, &field.ty);
     match &field.attrs.write {
         Some(path) => quote!(#path(#local, #out);),
-        None => quote_spanned!(field.span=> <#ty as __json::WriteJson>::write_text(#local, #out);),
+        None => quote_spanned!(field.span=> <#ty as __json::WriteJson>::write_json(#local, #out);),
     }
 }
 
 /// The fields of the value behind `field.local` go into the record.
 fn flat(field: &Field) -> TokenStream {
     let (local, ty) = (&field.local, &field.ty);
-    match &field.attrs.write {
-        Some(path) => quote!(#path(#local, __record);),
-        None => {
-            quote_spanned!(field.span=> <#ty as __json::WriteFields>::write_fields(#local, __record);)
-        }
-    }
+    quote_spanned!(field.span=> <#ty as __json::WriteFields>::write_fields(#local, __record);)
 }
 
 fn parts(fields: &Fields) -> TokenStream {

@@ -171,7 +171,11 @@ pub fn derive_encode(input: proc_macro::TokenStream) -> proc_macro::TokenStream 
         .into()
 }
 
-/// Derives `WriteJson` of `hyperfly_core::json`.
+/// Derives [`WriteJson`](https://docs.rs/hyperfly-core/latest/hyperfly_core/json/trait.WriteJson.html)
+/// from the serde attributes of a struct or enum: the text is the one that `serde_json` writes for it.
+///
+/// The [module](https://docs.rs/hyperfly-core/latest/hyperfly_core/json/index.html) lists the
+/// attributes. One that is not there does not compile.
 #[cfg(feature = "json")]
 #[proc_macro_derive(WriteJson, attributes(json, serde))]
 pub fn derive_write_json(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
@@ -181,7 +185,11 @@ pub fn derive_write_json(input: proc_macro::TokenStream) -> proc_macro::TokenStr
         .into()
 }
 
-/// Derives `ReadJson` of `hyperfly_core::json`.
+/// Derives [`ReadJson`](https://docs.rs/hyperfly-core/latest/hyperfly_core/json/trait.ReadJson.html)
+/// from the serde attributes of a struct or enum: it takes the texts that `serde_json` takes for it.
+///
+/// The [module](https://docs.rs/hyperfly-core/latest/hyperfly_core/json/index.html) lists the
+/// attributes. One that is not there does not compile.
 #[cfg(feature = "json")]
 #[proc_macro_derive(ReadJson, attributes(json, serde))]
 pub fn derive_read_json(input: proc_macro::TokenStream) -> proc_macro::TokenStream {

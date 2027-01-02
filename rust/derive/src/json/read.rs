@@ -5,7 +5,9 @@ use quote::{quote, quote_spanned};
 use syn::{Ident, Result, Type};
 
 use super::attr::{refuse, Container, Source, Way};
-use super::model::{names, written_name, Body, Field, Fields, Kind, Model, Tagging, Variant};
+use super::model::{
+    names, written_name, Body, Field, Fields, Kind, Model, Tagging, Variant, FLAT_FUNCTION,
+};
 
 pub fn derive(model: &Model) -> Result<TokenStream> {
     let attrs = &model.attrs;
@@ -14,29 +16,27 @@ pub fn derive(model: &Model) -> Result<TokenStream> {
         return Ok(through(model, ty, None, make));
     }
     if let Some(ty) = &attrs.try_from {
-        let words = quote!(|__wrong| ::std::string::ToString::to_string(&__wrong));
         let shape = quote!(<#ty as __json::ReadJson>::SHAPE);
         return Ok(whole(
             model,
             quote! {
-                let __value = <#ty as __json::ReadJson>::read(__r)?;
-                ::core::convert::TryFrom::try_from(__value).map_err(#words)
+                let __value = <#ty as __json::ReadJson>::read_json(__r)?;
+                ::core::convert::TryFrom::try_from(__value).map_err(|__why| __r.refuse(__why))
             },
             quote! {
                 const SHAPE: &'static __json::Shape = #shape;
 
-                fn missing(
-                    __name: &str,
-                ) -> ::core::result::Result<Self, ::std::string::String> {
-                    let __value = <#ty as __json::ReadJson>::missing(__name)?;
-                    ::core::convert::TryFrom::try_from(__value).map_err(#words)
+                fn absent() -> ::core::option::Option<Self> {
+                    let __value = <#ty as __json::ReadJson>::absent()?;
+                    ::core::result::Result::ok(::core::convert::TryFrom::try_from(__value))
                 }
 
                 fn read_fields(
                     __fields: &mut __json::Fields<'_, '_>,
-                ) -> ::core::result::Result<Self, ::std::string::String> {
+                ) -> ::core::result::Result<Self, __json::Refused> {
                     let __value = <#ty as __json::ReadJson>::read_fields(__fields)?;
-                    ::core::convert::TryFrom::try_from(__value).map_err(#words)
+                    ::core::convert::TryFrom::try_from(__value)
+                        .map_err(|__why| __fields.refuse(__why))
                 }
             },
         ));
@@ -56,7 +56,7 @@ fn whole(model: &Model, body: TokenStream, more: TokenStream) -> TokenStream {
             impl #ident {
                 #vis fn read_json(
                     __r: &mut __json::TextReader<'_>,
-                ) -> ::core::result::Result<#this, ::std::string::String> {
+                ) -> ::core::result::Result<#this, __json::Refused> {
                     #body
                 }
             }
@@ -67,9 +67,9 @@ fn whole(model: &Model, body: TokenStream, more: TokenStream) -> TokenStream {
     quote! {
         #[automatically_derived]
         #header {
-            fn read(
+            fn read_json(
                 __r: &mut __json::TextReader<'_>,
-            ) -> ::core::result::Result<Self, ::std::string::String> {
+            ) -> ::core::result::Result<Self, __json::Refused> {
                 #body
             }
 
@@ -95,7 +95,7 @@ fn record(model: &Model, shape: TokenStream, body: TokenStream) -> TokenStream {
 
             fn read_fields(
                 __fields: &mut __json::Fields<'_, '_>,
-            ) -> ::core::result::Result<Self, ::std::string::String> {
+            ) -> ::core::result::Result<Self, __json::Refused> {
                 #body
             }
         },
@@ -110,7 +110,7 @@ fn through(model: &Model, ty: &Type, with: Option<TokenStream>, make: TokenStrea
     }
     whole(
         model,
-        quote!(#of::read(__r).map(#make)),
+        quote!(#of::read_json(__r).map(#make)),
         quote! {
             const SHAPE: &'static __json::Shape = #of::SHAPE;
 
@@ -118,13 +118,9 @@ fn through(model: &Model, ty: &Type, with: Option<TokenStream>, make: TokenStrea
                 #of::absent().map(#make)
             }
 
-            fn missing(__name: &str) -> ::core::result::Result<Self, ::std::string::String> {
-                #of::missing(__name).map(#make)
-            }
-
             fn read_fields(
                 __fields: &mut __json::Fields<'_, '_>,
-            ) -> ::core::result::Result<Self, ::std::string::String> {
+            ) -> ::core::result::Result<Self, __json::Refused> {
                 #of::read_fields(__fields).map(#make)
             }
         },
@@ -157,8 +153,7 @@ fn of_struct(model: &Model, fields: &Fields) -> TokenStream {
             record(model, shape, named(fields, &model.attrs, known, this))
         }
         Kind::Unit => {
-            let what = format!("unit struct {ident}");
-            let read = quote!(__r.unit(#what, true)?; ::core::result::Result::Ok(#this));
+            let read = quote!(__r.unit(true)?; ::core::result::Result::Ok(#this));
             whole(model, read, quote!())
         }
         Kind::Single => {
@@ -167,7 +162,7 @@ fn of_struct(model: &Model, fields: &Fields) -> TokenStream {
             whole(model, read, quote!())
         }
         Kind::Tuple => {
-            let what = format!("tuple struct {ident}");
+            let what = format!("struct {ident}");
             whole(model, tuple(fields, &model.attrs, what, this), quote!())
         }
     }
@@ -178,7 +173,7 @@ fn single(field: &Field) -> TokenStream {
     let ty = &field.ty;
     match &field.attrs.read {
         Some(path) => quote!(#path(__r)?),
-        None => quote_spanned!(field.span=> <#ty as __json::ReadJson>::read(__r)?),
+        None => quote_spanned!(field.span=> <#ty as __json::ReadJson>::read_json(__r)?),
     }
 }
 
@@ -261,7 +256,7 @@ fn named(
         ),
     };
     let end = match container.closed && !flattened.is_empty() {
-        true => quote!(__rest.end()?;),
+        true => quote!(__fields.end(&__rest)?;),
         false => quote!(),
     };
     let base = base(fields, container, &make_type(&make, container));
@@ -271,7 +266,7 @@ fn named(
         #(#slots)*
         #rest
         while let ::core::option::Option::Some(__at) = __fields.#next? {
-            let __taken: ::core::result::Result<(), ::std::string::String> = match __at {
+            let __taken: ::core::result::Result<(), __json::Refused> = match __at {
                 #(#arms)*
                 _ => ::core::result::Result::Ok(()),
             };
@@ -295,14 +290,8 @@ fn make_type(make: &TokenStream, container: &Container) -> TokenStream {
 
 /// A field that is read from what the other ones have left.
 fn flattened(field: &Field) -> TokenStream {
-    let (local, ty) = (&field.local, &field.ty);
-    match &field.attrs.read {
-        Some(path) => quote!(let #local: #ty = __fields.kept_with(&__rest, #path)?;),
-        None => {
-            let check = has_fields(field);
-            quote_spanned!(field.span=> #check let #local: #ty = __fields.kept(&__rest)?;)
-        }
-    }
+    let (local, ty, check) = (&field.local, &field.ty, has_fields(field));
+    quote_spanned!(field.span=> #check let #local: #ty = __fields.kept(&__rest)?;)
 }
 
 /// Stops the build where a type without fields stands for some.
@@ -397,7 +386,7 @@ fn of_enum(model: &Model, variants: &[Variant]) -> Result<TokenStream> {
         Tagging::Inside(tag) => {
             let arms = read.iter().map(|variant| of.inside(variant));
             let arms = numbered(arms.collect::<Result<Vec<_>>>()?);
-            let what = format!("internally tagged enum {}", of.ident);
+            let what = format!("enum {}", of.ident);
             let shape = quote! {
                 __json::Shape {
                     what: #what,
@@ -412,7 +401,7 @@ fn of_enum(model: &Model, variants: &[Variant]) -> Result<TokenStream> {
         }
         Tagging::Beside(tag, content) => {
             let arms = numbered(read.iter().map(|variant| of.beside(variant, &content)));
-            let what = format!("adjacently tagged enum {}", of.ident);
+            let what = format!("enum {}", of.ident);
             let closed = of.container.closed;
             let read = quote! {
                 __r.adjacent(
@@ -423,14 +412,13 @@ fn of_enum(model: &Model, variants: &[Variant]) -> Result<TokenStream> {
                         choice: #choice,
                         closed: #closed,
                     },
-                    |__at, __content| match __at { #arms },
+                    |__r, __at, __lacks| match __at { #arms },
                 )
             };
             whole(model, read, quote!())
         }
-        Tagging::Nowhere(ident) => {
+        Tagging::Nowhere => {
             let attempts = read.iter().map(|variant| of.content(variant));
-            let name = ident.to_string();
             let read = quote! {
                 #(
                     if let ::core::option::Option::Some(__value) =
@@ -439,7 +427,7 @@ fn of_enum(model: &Model, variants: &[Variant]) -> Result<TokenStream> {
                         return ::core::result::Result::Ok(__value);
                     }
                 )*
-                ::core::result::Result::Err(__r.no_match(#name))
+                ::core::result::Result::Err(__r.no_match())
             };
             whole(model, read, quote!())
         }
@@ -492,8 +480,8 @@ struct Of<'a> {
 }
 
 impl Of<'_> {
-    fn what(&self, kind: &str, variant: &Variant) -> String {
-        format!("{kind} {}::{}", self.ident, variant.ident)
+    fn what(&self, variant: &Variant) -> String {
+        format!("{}::{}", self.ident, variant.ident)
     }
 
     fn make(&self, variant: &Variant) -> TokenStream {
@@ -513,14 +501,11 @@ impl Of<'_> {
             }
             Kind::Single => {
                 let value = single(&fields.all[0]);
-                return quote!(__json::needs_value(__keyed, "newtype variant")?; #make(#value));
+                return quote!(__r.needs_value(__keyed)?; #make(#value));
             }
-            Kind::Tuple => (
-                true,
-                list_shape(fields, self.what("tuple variant", variant)),
-            ),
+            Kind::Tuple => (true, list_shape(fields, self.what(variant))),
             Kind::Named => {
-                let what = self.what("struct variant", variant);
+                let what = self.what(variant);
                 let shape = shape(fields, self.container, what);
                 (false, quote!(&#shape))
             }
@@ -549,7 +534,7 @@ impl Of<'_> {
                 }
             }
             Kind::Named => {
-                let shape = shape(fields, self.container, self.what("struct variant", variant));
+                let shape = shape(fields, self.container, self.what(variant));
                 let read = named(fields, self.container, quote!(__SHAPE), make);
                 quote! {
                     const __SHAPE: &__json::Shape = &#shape;
@@ -558,16 +543,13 @@ impl Of<'_> {
             }
             Kind::Single => {
                 let only = &fields.all[0];
-                let ty = &only.ty;
-                match &only.attrs.read {
-                    Some(path) => quote!(#path(__fields).map(#make)),
-                    None => {
-                        let check = has_fields(only);
-                        quote_spanned! {only.span=>
-                            #check
-                            <#ty as __json::ReadJson>::read_fields(__fields).map(#make)
-                        }
-                    }
+                if only.attrs.read.is_some() {
+                    return refuse(only.span, FLAT_FUNCTION);
+                }
+                let (ty, check) = (&only.ty, has_fields(only));
+                quote_spanned! {only.span=>
+                    #check
+                    <#ty as __json::ReadJson>::read_fields(__fields).map(#make)
                 }
             }
             Kind::Tuple => {
@@ -576,22 +558,29 @@ impl Of<'_> {
         })
     }
 
-    /// The value of the variant in `__content`, which may be missing.
+    /// The value of the variant, which stands next unless the object that begins at `__lacks` has none.
     fn beside(&self, variant: &Variant, name: &str) -> TokenStream {
         let make = self.make(variant);
+        let missing = quote!(__r.missing(__begin, #name));
         let missing = match (variant.fields.kind, variant.fields.all.first()) {
             (Kind::Unit, _) => quote!(::core::result::Result::Ok(#make)),
             (Kind::Single, Some(only)) => {
                 let ty = &only.ty;
-                quote!(<#ty as __json::ReadJson>::missing(#name).map(#make))
+                quote! {
+                    <#ty as __json::ReadJson>::absent().map(#make).ok_or_else(|| #missing)
+                }
             }
-            _ => quote!(::core::result::Result::Err(__json::missing(#name))),
+            _ => quote!(::core::result::Result::Err(#missing)),
+        };
+        let begin = match variant.fields.kind {
+            Kind::Unit => quote!(_),
+            _ => quote!(__begin),
         };
         let content = self.content(variant);
         quote! {
-            match __content {
-                ::core::option::Option::Some(__r) => { #content }
-                ::core::option::Option::None => #missing,
+            match __lacks {
+                ::core::option::Option::None => { #content }
+                ::core::option::Option::Some(#begin) => #missing,
             }
         }
     }
@@ -602,24 +591,22 @@ impl Of<'_> {
         let fields = &variant.fields;
         match fields.kind {
             Kind::Single if fields.kind_read() == Kind::Unit => {
-                let what = self.what("unit variant", variant);
                 let value = skipped(&fields.all[0], self.container);
-                quote!(__r.bare_variant(#what)?; ::core::result::Result::Ok(#make(#value)))
+                quote!(__r.bare_variant()?; ::core::result::Result::Ok(#make(#value)))
             }
             Kind::Unit => {
-                let what = self.what("unit variant", variant);
-                quote!(__r.bare_variant(#what)?; ::core::result::Result::Ok(#make))
+                quote!(__r.bare_variant()?; ::core::result::Result::Ok(#make))
             }
             Kind::Single => {
                 let value = single(&fields.all[0]);
                 quote!(::core::result::Result::Ok(#make(#value)))
             }
             Kind::Tuple => {
-                let what = self.what("tuple variant", variant);
+                let what = self.what(variant);
                 tuple(fields, self.container, what, make)
             }
             Kind::Named => {
-                let shape = shape(fields, self.container, self.what("struct variant", variant));
+                let shape = shape(fields, self.container, self.what(variant));
                 let read = named(fields, self.container, quote!(__SHAPE), make);
                 quote! {
                     const __SHAPE: &__json::Shape = &#shape;

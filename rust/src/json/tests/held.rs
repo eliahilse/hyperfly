@@ -10,9 +10,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::derive::*;
 use super::{
-    from_deep_text, from_placeless_text, from_text, from_value, missing, to_text, ReadJson,
-    TextReader, WriteJson, CHECKS, NOTES, PLACES,
+    both, both_refuse, from_str, from_str_with_depth, said, to_string, ReadJson, Refused,
+    TextReader, WriteJson, CHECKS, NAMES, NOTES, NOTE_EVERY,
 };
+use crate::ErrorCode;
 
 /// Both sides read it by hand: the last value of a name counts, and other names are passed over.
 #[derive(Debug, PartialEq, Serialize, WriteJson)]
@@ -22,17 +23,17 @@ pub struct ByHand {
 }
 
 impl ReadJson for ByHand {
-    fn read(r: &mut TextReader<'_>) -> Result<Self, String> {
+    fn read_json(r: &mut TextReader<'_>) -> Result<Self, Refused> {
         let (mut id, mut more) = (None, None);
-        r.record(|r, name| {
+        r.object(|r, name| {
             match name {
-                "id" => id = Some(String::read(r)?),
-                "more" => more = Some(Vec::read(r)?),
-                _ => r.skip_field(name)?,
+                "id" => id = Some(String::read_json(r)?),
+                "more" => more = Some(Vec::read_json(r)?),
+                _ => r.skip_field()?,
             }
             Ok(())
         })?;
-        let id = id.ok_or_else(|| missing("id"))?;
+        let id = id.ok_or_else(|| r.refuse("no id"))?;
         Ok(Self { id, more })
     }
 }
@@ -70,8 +71,8 @@ impl<'de> Deserialize<'de> for ByHand {
 struct PassesBy;
 
 impl ReadJson for PassesBy {
-    fn read(r: &mut TextReader<'_>) -> Result<Self, String> {
-        r.record(|r, _| r.skip())?;
+    fn read_json(r: &mut TextReader<'_>) -> Result<Self, Refused> {
+        r.object(|r, _| r.skip_field())?;
         Ok(Self)
     }
 }
@@ -120,11 +121,6 @@ struct Free {
 #[serde(tag = "t")]
 enum OneValue<T> {
     V(T),
-}
-
-fn both<T: DeserializeOwned + ReadJson + PartialEq + fmt::Debug>(text: &str) {
-    let old = serde_json::from_str::<T>(text).map_err(|wrong| wrong.to_string());
-    assert_eq!(from_text::<T>(text), old, "{text}");
 }
 
 #[test]
@@ -319,11 +315,6 @@ fn free_values_beside_a_tag() {
         both::<OneValue<BTreeMap<String, serde_json::Value>>>(text);
         both::<OneValue<Box<serde_json::Value>>>(text);
         both::<Free>(text);
-        let old = serde_json::from_str::<OneValue<serde_json::Value>>(text);
-        let new = from_text::<OneValue<super::Value>>(text);
-        let old = old.map_err(|wrong| wrong.to_string());
-        let old = old.map(|OneValue::V(value)| value.to_string());
-        assert_eq!(new.map(|OneValue::V(value)| super::to_text(&value)), old);
     }
 }
 
@@ -357,7 +348,7 @@ fn numbers_just_below_what_an_integer_holds() {
 /// How often a value inside `text` is looked at, and what comes of it.
 fn checks<T: ReadJson>(text: &str) -> (usize, bool) {
     CHECKS.set(0);
-    let taken = from_deep_text::<T>(text, usize::MAX - 1).is_ok();
+    let taken = from_str_with_depth::<T>(text, u32::MAX).is_ok();
     (CHECKS.get(), taken)
 }
 
@@ -367,18 +358,12 @@ fn late_tags_are_looked_at_once() {
     fn grows<T: ReadJson>(before: &str, inner: &str, after: &str, taken: bool) {
         let of = |depth| {
             let text = format!("{}{inner}{}", before.repeat(depth), after.repeat(depth));
-            // a free value has its names in order, so the tag stands behind what it holds
-            let value = from_deep_text::<super::Value>(&text, usize::MAX - 1).unwrap();
-            CHECKS.set(0);
-            let same = from_value::<T>(&value).is_ok();
-            let (by_value, (checks, taken)) = (CHECKS.get(), checks::<T>(&text));
-            assert_eq!(same, taken, "{text}");
-            (checks.max(by_value), taken)
+            checks::<T>(&text)
         };
         let ((small, first), (large, last)) = (of(400), of(1_600));
         assert_eq!((first, last), (taken, taken), "{before}{inner}{after}");
         let each = small / 400;
-        assert!(each <= 2 * super::NOTE_EVERY + 4, "{before}: {each}");
+        assert!(each <= 2 * NOTE_EVERY + 4, "{before}: {each}");
         assert!(large <= 5 * small, "{before}: {small} and {large}");
     }
     let all = || {
@@ -441,12 +426,18 @@ fn deep_text_goes_through_what_is_held() {
     fn deep<T: DeserializeOwned + ReadJson + PartialEq + fmt::Debug>(text: &str) {
         let mut from = serde_json::Deserializer::from_str(text);
         from.disable_recursion_limit();
-        let old = T::deserialize(&mut from).map_err(|wrong| wrong.to_string());
-        assert_eq!(from_deep_text::<T>(text, 1_000), old);
-        assert!(from_text::<T>(text)
-            .unwrap_err()
-            .starts_with("recursion limit exceeded"));
-        assert!(from_deep_text::<T>(text, 299).is_err());
+        match (
+            T::deserialize(&mut from),
+            from_str_with_depth::<T>(text, 1_000),
+        ) {
+            (Ok(old), Ok(new)) => assert_eq!(new, old),
+            (Err(_), Err(_)) => {}
+            (old, new) => panic!("{text}: {new:?} {old:?}"),
+        }
+        for depth in [127, 299] {
+            let error = from_str_with_depth::<T>(text, depth).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::Depth, "{error}");
+        }
     }
     let all = || {
         let of = |before: &str, inner: &str, after: &str| {
@@ -466,27 +457,6 @@ fn deep_text_goes_through_what_is_held() {
     };
     let big = std::thread::Builder::new().stack_size(1 << 29);
     big.spawn(all).unwrap().join().unwrap();
-}
-
-#[test]
-fn refusals_without_a_place() {
-    for (text, words) in [
-        (r#"{"t":"R"}"#, "missing field `x`"),
-        (
-            r#"{"x":300,"t":"R"}"#,
-            "invalid value: integer `300`, expected u8",
-        ),
-        (r#"{"t":"R","x":1} 2"#, "trailing characters"),
-        (r#"{"t":"R","x":1e400}"#, "number out of range"),
-        (r#"{"t":"R","x":"#, "EOF while parsing a value"),
-    ] {
-        let wrong = from_placeless_text::<Inside<u8>>(text).unwrap_err();
-        assert_eq!(wrong, words, "{text}");
-        let old = serde_json::from_str::<Inside<u8>>(text)
-            .unwrap_err()
-            .to_string();
-        assert!(old.starts_with(words), "{old}");
-    }
 }
 
 #[test]
@@ -593,15 +563,18 @@ fn a_wrong_text_is_looked_at_once() {
         // not once for every level: the notes stand 16 levels apart
         let values = 1_600 + inner.matches(',').count();
         assert!(counts[1] <= 24 * values, "{before}: {counts:?}");
-        let text = of(40);
-        let old = serde_json::from_str::<T>(&text).unwrap_err().to_string();
-        let words = old.split(" at line ").next().unwrap();
-        assert_eq!(from_placeless_text::<T>(&text).unwrap_err(), words);
-        for text in [&small, &large, &of(3)] {
+        for text in [&small, &large, &of(3), &of(40)] {
             let mut from = serde_json::Deserializer::from_str(text);
             from.disable_recursion_limit();
-            let old = T::deserialize(&mut from).unwrap_err().to_string();
-            assert_eq!(from_deep_text::<T>(text, usize::MAX - 1).err(), Some(old));
+            let old = T::deserialize(&mut from).unwrap_err();
+            let new = from_str_with_depth::<T>(text, u32::MAX).err().unwrap();
+            both_refuse(&old, &new, text);
+            // the one thing that is wrong is found wherever it is
+            let wrong = ["1e400", "\"\\ud800"]
+                .iter()
+                .find_map(|wrong| text.find(wrong));
+            let escape = usize::from(text.contains("\\ud800"));
+            assert_eq!(said(&new).2, [1, wrong.unwrap() + escape + 1], "{new}");
         }
     }
     let all = || {
@@ -633,27 +606,20 @@ fn notes_go_with_their_record() {
     for (one, read) in [
         (
             format!(r#"{{"t":"R","x":1,"y":{deep}}}"#),
-            (|text| from_text::<Vec<Inside<u8>>>(text).is_ok()) as fn(&str) -> bool,
+            (|text| from_str::<Vec<Inside<u8>>>(text).is_ok()) as fn(&str) -> bool,
         ),
         (format!(r#"{{"y":{deep},"x":1,"t":"R"}}"#), |text| {
-            from_text::<Vec<Inside<u8>>>(text).is_ok()
+            from_str::<Vec<Inside<u8>>>(text).is_ok()
         }),
         (format!(r#"{{"c":{{"x":1,"y":{deep}}},"t":"V"}}"#), |text| {
-            from_text::<Vec<Beside<PassesBy>>>(text).is_ok()
+            from_str::<Vec<Beside<PassesBy>>>(text).is_ok()
         }),
         (format!(r#"{{"x":1,"y":{deep}}}"#), |text| {
-            from_text::<Vec<Nowhere<u8>>>(text).is_ok()
+            from_str::<Vec<Nowhere<u8>>>(text).is_ok()
         }),
         (format!(r#"{{"b":{deep}}}"#), |text| {
-            from_text::<Vec<Flat<serde_json::Value>>>(text).is_ok()
+            from_str::<Vec<Flat<serde_json::Value>>>(text).is_ok()
         }),
-        (format!(r#"{{"y":{deep},"x":1,"t":"R"}}"#), |text| {
-            from_value::<Vec<Inside<u8>>>(&from_text(text).unwrap()).is_ok()
-        }),
-        (
-            format!("{}\"U\"{}", r#"{"N":"#.repeat(40), "}".repeat(40)),
-            |text| from_value::<Vec<Outside>>(&from_text(text).unwrap()).is_ok(),
-        ),
     ] {
         let list = |count: usize| format!("[{}{one}]", format!("{one},").repeat(count));
         let (few, many) = (most(&list(3), read), most(&list(300), read));
@@ -711,7 +677,7 @@ fn converted_and_tagged_types_inside_others() {
     fn beside<T: DeserializeOwned + ReadJson + PartialEq + fmt::Debug>(around: &str, one: &str) {
         let text = around.replace('$', one);
         both::<T>(&text);
-        let read = format!("{:?}", from_text::<T>(&text).unwrap());
+        let read = format!("{:?}", from_str::<T>(&text).unwrap());
         assert!(read.contains('2'), "{read}");
     }
     fn everywhere<T: DeserializeOwned + ReadJson + PartialEq + Clone + fmt::Debug + 'static>() {
@@ -741,20 +707,8 @@ fn converted_and_tagged_types_inside_others() {
     everywhere::<Spot>();
 }
 
-/// Whoever names `read_fields` himself gets the fields of the type.
 #[test]
 fn types_that_lend_their_fields() {
-    #[derive(Debug, PartialEq, ReadJson)]
-    #[serde(tag = "t")]
-    enum Around {
-        Cell(#[json(deserialize_with = "Cell::read_fields")] Cell),
-        Corner(#[json(deserialize_with = "Corner::read_fields")] Corner),
-        Near(#[json(deserialize_with = "Near::read_fields")] Near),
-    }
-    for kind in ["Cell", "Corner", "Near"] {
-        let text = format!(r#"["{kind}",3,4]"#);
-        assert!(from_text::<Around>(&text).is_ok(), "{text}");
-    }
     fn lends<T: ReadJson>() -> bool {
         std::panic::catch_unwind(|| T::SHAPE.must_have_fields()).is_ok()
     }
@@ -768,10 +722,13 @@ fn types_that_lend_their_fields() {
 struct Holds<T>(T);
 
 impl<T: ReadJson> ReadJson for Holds<T> {
-    fn read(r: &mut TextReader<'_>) -> Result<Self, String> {
-        let mut row = None;
-        r.record(|r, name| r.field(name, &mut row))?;
-        row.map(Self).ok_or_else(|| missing("row"))
+    fn read_json(r: &mut TextReader<'_>) -> Result<Self, Refused> {
+        let (begin, mut row) = (r.at, None);
+        r.object(|r, _| match row.replace(T::read_json(r)?) {
+            Some(_) => Err(r.refuse("twice")),
+            None => Ok(()),
+        })?;
+        row.map(Self).ok_or_else(|| r.missing(begin, "row"))
     }
 }
 
@@ -780,7 +737,7 @@ fn places_of_refusals() {
     fn refused<T: DeserializeOwned + ReadJson + PartialEq + fmt::Debug>(texts: &[&str]) {
         for text in texts {
             both::<T>(text);
-            assert!(from_text::<T>(text).is_err(), "{text}");
+            assert!(from_str::<T>(text).is_err(), "{text}");
         }
     }
     refused::<Row>(&[
@@ -828,23 +785,113 @@ fn places_of_refusals() {
         r#"{"cells":[],"at":{}}"#,
         r#"{"cells":[{"row":1,"row":2}]}"#,
     ]);
-    fn held<T: ReadJson + fmt::Debug>(text: &str, words: &str) {
-        let wrong = from_text::<Holds<T>>(text).unwrap_err();
-        assert_eq!(wrong, words, "{text}");
+}
+
+/// The path, the words and the place, in every kind of value that is held.
+#[test]
+fn refusals_say_where() {
+    fn says<T: ReadJson + fmt::Debug>(text: &str, code: ErrorCode, words: &str) {
+        let error = from_str::<T>(text).unwrap_err();
+        assert_eq!((error.code(), error.message()), (code, words), "{text}");
     }
-    held::<Row>("{}", "missing field `row`");
-    held::<Row>(r#"{"row":{}}"#, "missing field `cells` at line 1 column 9");
-    held::<Row>(r#"{"row":!}"#, "expected value at line 1 column 8");
-    // what the record by hand refuses behind a derived one
-    let twice = |column| format!("duplicate field `row` at line 1 column {column}");
-    held::<Row>(r#"{"row":{"cells":[]},"row":1}"#, &twice(26));
-    held::<Cell>(r#"{"row":{"row":1},"row":1}"#, &twice(23));
-    held::<Inside<u8>>(r#"{"row":{"x":1,"t":"R"},"row":1}"#, &twice(29));
-    held::<Beside<u8>>(r#"{"row":{"c":1,"t":"V"},"row":1}"#, &twice(29));
-    held::<Inside<u8>>(
-        r#"{"row":{"x":"a","t":"R"}}"#,
-        "invalid type: string \"a\", expected u8 at line 1 column 25",
+    use ErrorCode::{Duplicate, Required, Syntax, Type, Unknown};
+    says::<Holds<Row>>(
+        "{}",
+        Required,
+        "$.row: the field is missing at line 1 column 1",
     );
+    says::<Holds<Row>>(
+        r#"{"row":{}}"#,
+        Required,
+        "$.row.cells: the field is missing at line 1 column 8",
+    );
+    says::<Holds<Row>>(
+        r#"{"row":!}"#,
+        Syntax,
+        "$.row: expected a value at line 1 column 8",
+    );
+    says::<Holds<Inside<u8>>>(
+        r#"{"row":{"x":1,"t":"R"}, "row": {"t":"R","x":1}}"#,
+        ErrorCode::Range,
+        "$.row: twice at line 1 column 32",
+    );
+    says::<Holds<Inside<u8>>>(
+        r#"{"row":{"x":"a","t":"R"}}"#,
+        Type,
+        r#"$.row.x: expected u8, found "a" at line 1 column 13"#,
+    );
+    says::<Vec<Inside<u8>>>(
+        "[{\"t\":\"R\",\"x\":1},\n {\"next\":{\"é\":0,\"x\":300,\"t\":\"R\"},\"t\":\"N\"}]",
+        ErrorCode::Range,
+        "$[1].next.x: expected u8, found 300 at line 2 column 21",
+    );
+    says::<Inside<u8>>(
+        r#"{"x":1,"t":"Q"}"#,
+        Unknown,
+        r#"$.t: no variant is "Q", only `R`, `N` at line 1 column 12"#,
+    );
+    says::<Inside<u8>>(
+        r#"{"x":1}"#,
+        Required,
+        "$.t: the field is missing at line 1 column 1",
+    );
+    says::<Inside<u8>>(
+        r#"{"t":"R","x":1,"t":"R"}"#,
+        Duplicate,
+        "$.t: the field is there twice at line 1 column 16",
+    );
+    says::<Beside<u8>>(
+        r#"{"c":[1],"t":"V"}"#,
+        Type,
+        "$.c: expected u8, found a list at line 1 column 6",
+    );
+    says::<Beside<u8>>(
+        r#"{"t":"V"}"#,
+        Required,
+        "$.c: the field is missing at line 1 column 1",
+    );
+    says::<Vec<Nowhere<u8>>>(
+        r#"[{"x":1}, {"x":"a"}]"#,
+        Type,
+        "$[1]: the value fits no variant at line 1 column 11",
+    );
+    says::<Flat<Near>>(
+        r#"{"b c":{"row":1},"d":{"row":9}}"#,
+        ErrorCode::Range,
+        "$.d: too far at line 1 column 22",
+    );
+    says::<Flat<u8>>(
+        r#"{"b \"c":1,"é":true}"#,
+        Type,
+        r#"$["é"]: expected u8, found true at line 1 column 16"#,
+    );
+    says::<(u8, [u8; 2])>(
+        "[1,[1,2,3]]",
+        Type,
+        "$[1]: the list has too many elements at line 1 column 4",
+    );
+    says::<(u8, [u8; 2])>(
+        "[1,[1]]",
+        Required,
+        "$[1]: the list has too few elements at line 1 column 4",
+    );
+    says::<Row>(
+        "[1",
+        Type,
+        "$[0]: expected a list, found 1 at line 1 column 2",
+    );
+    says::<Row>("", Syntax, "$: the text ends too early at line 1 column 1");
+    says::<u8>(
+        "1 2",
+        Syntax,
+        "$: the text goes on behind the value at line 1 column 3",
+    );
+    let long = format!("\"{}\"", "é".repeat(100));
+    let words = format!(
+        "$: expected u8, found \"{}… at line 1 column 1",
+        "é".repeat(29)
+    );
+    says::<u8>(&long, Type, &words);
 }
 
 /// What is held for later is not looked at anew because of a record that was read before it.
@@ -867,7 +914,7 @@ fn notes_stay_for_what_is_held() {
         format!("{{\"held\":{deep},{known}}}"),
     ]
     .map(|text| {
-        let read = from_text::<Around>(&text).unwrap();
+        let read = from_str::<Around>(&text).unwrap();
         assert_eq!((read.known.a, read.others.len()), (1, 1));
         checks::<Around>(&text).0
     });
@@ -879,10 +926,10 @@ fn notes_stay_for_what_is_held() {
 struct MayBeCell(Option<Cell>);
 
 impl ReadJson for MayBeCell {
-    fn read(r: &mut TextReader<'_>) -> Result<Self, String> {
-        match r.try_read() {
-            Ok(cell) => Ok(Self(Some(cell))),
-            Err(_) => r.skip().map(|()| Self(None)),
+    fn read_json(r: &mut TextReader<'_>) -> Result<Self, Refused> {
+        match r.attempt(Cell::read_json) {
+            Some(cell) => Ok(Self(Some(cell))),
+            None => r.skip().map(|()| Self(None)),
         }
     }
 }
@@ -895,17 +942,18 @@ fn a_refusal_that_is_passed_over_leaves_nothing_behind() {
         cell: MayBeCell,
         more: u8,
     }
-    let wrong = from_text::<Around>(r#"{"cell":{}}"#).unwrap_err();
-    assert_eq!(wrong, "missing field `more` at line 1 column 11");
-    let read = from_text::<Around>(r#"{"cell":{},"more":1}"#).unwrap();
+    let error = from_str::<Around>(r#"{"cell":{}}"#).unwrap_err();
+    let words = "$.more: the field is missing at line 1 column 1";
+    assert_eq!(error.message(), words);
+    let read = from_str::<Around>(r#"{"cell":{},"more":1}"#).unwrap();
     assert_eq!((read.cell, read.more), (MayBeCell(None), 1));
 }
 
 /// Where a parameter is read by a function alone, the type says what it has to be.
 #[test]
 fn a_bound_stands_in_the_declaration() {
-    fn ours<T: ReadJson>(r: &mut TextReader<'_>) -> Result<Option<T>, String> {
-        Option::read(r)
+    fn ours<T: ReadJson>(r: &mut TextReader<'_>) -> Result<Option<T>, Refused> {
+        Option::read_json(r)
     }
     fn theirs<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
         from: D,
@@ -919,46 +967,71 @@ fn a_bound_stands_in_the_declaration() {
     struct Theirs<T>(#[serde(deserialize_with = "theirs")] Option<T>);
     for text in ["[null,1]", "[300]", "[1,", r#"["a"]"#] {
         let old = serde_json::from_str::<Vec<Theirs<u8>>>(text);
-        let old = old.map_err(|wrong| wrong.to_string());
         let old = old.map(|all| all.into_iter().map(|one| Item(one.0)).collect());
-        assert_eq!(from_text::<Vec<Item<u8>>>(text), old, "{text}");
+        assert_eq!(from_str::<Vec<Item<u8>>>(text).ok(), old.ok(), "{text}");
     }
 }
 
 /// Looks at a value before it goes past it, as a reader by hand may.
 #[derive(Debug, PartialEq)]
-struct TriesFirst<const STRICT: bool>;
+struct TriesFirst;
 
-impl<const STRICT: bool> ReadJson for TriesFirst<STRICT> {
-    fn read(r: &mut TextReader<'_>) -> Result<Self, String> {
+impl ReadJson for TriesFirst {
+    fn read_json(r: &mut TextReader<'_>) -> Result<Self, Refused> {
         match r.attempt(TextReader::skip) {
             Some(()) => Ok(Self),
-            None if STRICT => r.skip().map(|()| Self),
-            None => IgnoredAny::read(r).map(|_| Self),
+            None => IgnoredAny::read_json(r).map(|_| Self),
         }
     }
 }
 
 /// An attempt that fails costs no more than its value, and is forgotten with it.
 #[test]
-fn attempts_that_fail_say_no_place() {
-    attempts_that_fail::<TriesFirst<true>>();
-    attempts_that_fail::<TriesFirst<false>>();
-}
-
-fn attempts_that_fail<T: ReadJson>() {
+fn attempts_that_fail_are_forgotten() {
     let counts = [3, 300].map(|count| {
         let one = format!("{}1e400{}", "[".repeat(40), "]".repeat(40));
         let text = format!("[{}{one}]", format!("{one},").repeat(count));
         NOTES.set(0);
-        PLACES.set(0);
         CHECKS.set(0);
-        let read = from_text::<Vec<T>>(&text).unwrap();
+        let read = from_str::<Vec<TriesFirst>>(&text).unwrap();
         assert_eq!(read.len(), count + 1);
-        assert_eq!(PLACES.get(), 0);
         (NOTES.get(), CHECKS.get() / (count + 1))
     });
     assert!(counts[0].0 > 0 && counts[0] == counts[1], "{counts:?}");
+}
+
+/// Names are known where they stand, in whatever order; a doubled one is refused in its place.
+#[test]
+fn fields_in_any_order() {
+    for (text, read_by_letters) in [
+        (r#"{"a":1,"x":2,"list":[3]}"#, 0),
+        (r#"{"a":1,"list":[3],"x":2}"#, 0),
+        (r#"{"x":2,"list":[3],"a":1}"#, 0),
+        (r#"{"list":[3],"x":2,"a":1}"#, 0),
+        (r#"{"list":[3], "x":2,"a":1}"#, 1),
+        (r#"{"list":[3],"y":2,"a":1}"#, 2),
+    ] {
+        both::<ByDefault<u8>>(text);
+        NAMES.set(0);
+        from_str::<ByDefault<u8>>(text).unwrap();
+        assert_eq!(NAMES.get(), read_by_letters, "{text}");
+    }
+    for text in [
+        r#"{"a":1,"a":1}"#,
+        r#"{"a":1,"x":2,"a":1}"#,
+        r#"{"list":[3],"x":2,"list":[3],"a":1}"#,
+        "{\"x\":2,\"a\":1,\n\"x\" :2}",
+        r#"{"x":2,"a""#,
+        r#"{"x":2,"a":"#,
+        r#"{"x":2,"a"}"#,
+        r#"{"x":2;"a":1}"#,
+        r#"{"x":2 "a":1}"#,
+        r#"{;"x":2}"#,
+    ] {
+        both::<ByDefault<u8>>(text);
+        both::<Vec<ByDefault<u8>>>(&format!("[{text}]"));
+        assert!(from_str::<ByDefault<u8>>(text).is_err(), "{text}");
+    }
 }
 
 #[test]
@@ -995,7 +1068,7 @@ fn what_is_absent_behind_a_cow() {
             x: Lent::Owned(map),
         },
     ] {
-        assert_eq!(to_text(&lends), serde_json::to_string(&lends).unwrap());
+        assert_eq!(to_string(&lends), serde_json::to_string(&lends).unwrap());
     }
     for text in ["null", "[]", "[1]", "{}", "1"] {
         both::<[u8; 0]>(text);
