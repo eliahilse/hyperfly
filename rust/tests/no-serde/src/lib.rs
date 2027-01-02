@@ -1,12 +1,13 @@
 //! Types with the attributes of serde in a crate that does not have serde: messages, values without
-//! a type and the way back.
+//! a type and the way back, and JSON text.
 #![cfg(test)]
 
+use hyperfly_core::json::{from_str, to_string, ReadJson, WriteJson};
 use hyperfly_core::typed::{from_value, to_value, Typed, TypedCodec};
 use hyperfly_core::{ErrorCode, Limits, Value};
 use std::collections::BTreeMap;
 
-#[derive(Typed, Debug, PartialEq, Clone)]
+#[derive(Typed, WriteJson, ReadJson, Debug, PartialEq, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Page {
     page_number: u32,
@@ -19,13 +20,13 @@ struct Page {
     marks: BTreeMap<String, Option<bool>>,
 }
 
-#[derive(Typed, Debug, PartialEq, Clone)]
+#[derive(Typed, WriteJson, ReadJson, Debug, PartialEq, Clone)]
 struct Size {
     width: f64,
     height: f32,
 }
 
-#[derive(Typed, Debug, PartialEq, Clone)]
+#[derive(Typed, WriteJson, ReadJson, Debug, PartialEq, Clone)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -37,7 +38,7 @@ enum Block {
     Table { rows: Vec<Vec<Block>> },
 }
 
-#[derive(Typed, Debug, PartialEq, Clone)]
+#[derive(Typed, WriteJson, ReadJson, Debug, PartialEq, Clone)]
 struct Text {
     text: String,
     label: Label,
@@ -45,7 +46,7 @@ struct Text {
 }
 
 /// As serde writes an enum without attributes.
-#[derive(Typed, Debug, PartialEq, Clone)]
+#[derive(Typed, WriteJson, ReadJson, Debug, PartialEq, Clone)]
 #[serde(rename_all = "camelCase")]
 #[hyperfly(tag = "type", content = "value")]
 enum Label {
@@ -53,7 +54,7 @@ enum Label {
     Named(String),
 }
 
-#[derive(Typed, Debug, PartialEq, Clone)]
+#[derive(Typed, WriteJson, ReadJson, Debug, PartialEq, Clone)]
 #[serde(untagged)]
 enum Id {
     Number(i64),
@@ -130,7 +131,7 @@ fn messages_need_no_serde_either() {
 }
 
 /// Fields that hold any JSON.
-#[derive(Typed, Debug, PartialEq, Clone)]
+#[derive(Typed, WriteJson, ReadJson, Debug, PartialEq, Clone)]
 struct Note {
     any: Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -217,4 +218,23 @@ fn a_name_that_is_there_twice_is_refused() {
     twice(&[], "width", "$.width: ");
     twice(&[1, 0], "kind", "$.blocks[0].kind: ");
     twice(&[4], "a", r#"$.marks["a"]: "#);
+}
+
+#[test]
+fn json_text_needs_no_serde_either() {
+    let (_, page) = page();
+    let text = to_string(&page);
+    assert_eq!(
+        text,
+        concat!(
+            r#"{"pageNumber":3,"blocks":[{"kind":"table","rows":[[{"kind":"pageBreak"},"#,
+            r#"{"kind":"text","text":"a","label":{"named":"b"},"id":7}]]}],"#,
+            r#""width":-0.0,"height":1.5,"marks":{"a":null,"b":true}}"#,
+        )
+    );
+    assert_eq!(from_str::<Page>(&text).unwrap(), page);
+    let error = from_str::<Page>(&text.replace("\"id\":7", "\"id\":null")).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Type);
+    let words = "$.blocks[0].rows[0][1].id: the value fits no variant at line 1 column 126";
+    assert_eq!(error.message(), words);
 }

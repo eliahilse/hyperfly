@@ -149,7 +149,7 @@ jobs:
       - run: cargo test --manifest-path rust/Cargo.toml --no-default-features
 
       # usize has 32 bits there
-      - run: cargo check --manifest-path rust/Cargo.toml --lib --no-default-features --features derive --target wasm32-unknown-unknown
+      - run: cargo check --manifest-path rust/Cargo.toml --lib --no-default-features --features derive,json --target wasm32-unknown-unknown
 
   # the text of a message is checked with the vectors of each processor: here on 64-bit ARM and in
   # WebAssembly, and on x86-64 by the job above
@@ -209,7 +209,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@1.82
 
-      - run: cargo check --manifest-path rust/Cargo.toml --lib --locked --features derive
+      - run: cargo check --manifest-path rust/Cargo.toml --lib --locked --features derive,json
 
       # what the derive writes into the crates of its users; no dependency of this crate needs a newer Rust
       - run: cargo test --manifest-path rust/Cargo.toml --locked -p hyperfly-no-serde

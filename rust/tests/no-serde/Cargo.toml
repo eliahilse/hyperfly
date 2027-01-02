@@ -7,4 +7,4 @@ publish = false
 description = "Proves that typed values need neither serde nor serde_json"
 
 [dependencies]
-hyperfly-core = { path = "../..", default-features = false, features = ["derive"] }
+hyperfly-core = { path = "../..", default-features = false, features = ["derive", "json"] }

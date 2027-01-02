@@ -2,8 +2,14 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+// what the derives write names the crate
+#[cfg(test)]
+extern crate self as hyperfly_core;
+
 mod codec;
 mod ir;
+#[cfg(feature = "json")]
+pub mod json;
 #[allow(unsafe_code)]
 mod simd;
 mod text;

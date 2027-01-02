@@ -267,6 +267,43 @@ In WebAssembly, `-C target-feature=+simd128` in `RUSTFLAGS` lets messages with
 much text that is not ASCII be read in about two thirds of the time, for 2 KB.
 Everything works without it as well.
 
+## JSON text without serde
+
+The feature `json` reads and writes JSON text straight from Rust types. The
+derives `ReadJson` and `WriteJson` take the serde attributes of a type, and the
+text is the one of `serde_json`: what it writes, what it takes and what it
+refuses. They may stand beside `Typed` on one type.
+
+```toml
+[dependencies]
+hyperfly-core = { version = "1", features = ["derive", "json"] }
+```
+
+```rust,ignore
+use hyperfly_core::json::{from_str, to_string, ReadJson, WriteJson};
+
+#[derive(ReadJson, WriteJson, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum Shape {
+    Circle { radius: f32 },
+    Group { shapes: Vec<Shape> },
+}
+
+let shape: Shape = from_str(r#"{"kind":"group","shapes":[{"kind":"circle","radius":0.1}]}"#)?;
+assert_eq!(to_string(&shape), r#"{"kind":"group","shapes":[{"kind":"circle","radius":0.1}]}"#);
+
+let error = from_str::<Shape>(r#"{"kind":"circle","radius":"wide"}"#).unwrap_err();
+assert_eq!(
+    error.message(),
+    r#"$.radius: expected a number, found "wide" at line 1 column 27"#
+);
+```
+
+An attribute that the derives do not know does not compile. Functions named by
+`with` or `deserialize_with` are others than those for serde: they read from a
+`TextReader`, whose methods may still change. The documentation of
+`hyperfly_core::json` lists the attributes and the limits.
+
 ## Columnar plan and profiles
 
 `Plan::Columnar` lays arrays of structs out column by column. A `Profile`

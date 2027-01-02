@@ -162,7 +162,7 @@ pub enum Rule {
 }
 
 impl Rule {
-    fn parse(text: &LitStr) -> Result<Rule> {
+    pub fn parse(text: &LitStr) -> Result<Rule> {
         Ok(match text.value().as_str() {
             "lowercase" => Rule::Lower,
             "UPPERCASE" => Rule::Upper,
