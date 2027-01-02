@@ -16,6 +16,9 @@ include = ["src/**/*.rs", "Cargo.toml", "README.md", "LICENSE", "NOTICE"]
 [lib]
 proc-macro = true
 
+[features]
+json = []
+
 [dependencies]
 proc-macro2 = "1"
 quote = "1"

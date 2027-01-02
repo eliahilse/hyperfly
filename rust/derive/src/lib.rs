@@ -3,6 +3,8 @@
 
 mod attrs;
 mod enums;
+#[cfg(feature = "json")]
+mod json;
 mod record;
 mod structs;
 #[cfg(test)]
@@ -165,6 +167,26 @@ pub fn derive_typed(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 pub fn derive_encode(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = syn::parse_macro_input!(input as DeriveInput);
     expand(input, false)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+/// Derives `WriteJson` of `hyperfly_core::json`.
+#[cfg(feature = "json")]
+#[proc_macro_derive(WriteJson, attributes(json, serde))]
+pub fn derive_write_json(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let input = syn::parse_macro_input!(input as DeriveInput);
+    json::write_json(input)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+/// Derives `ReadJson` of `hyperfly_core::json`.
+#[cfg(feature = "json")]
+#[proc_macro_derive(ReadJson, attributes(json, serde))]
+pub fn derive_read_json(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let input = syn::parse_macro_input!(input as DeriveInput);
+    json::read_json(input)
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }

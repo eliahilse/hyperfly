@@ -17,7 +17,7 @@ categories = ["encoding", "compression"]
 include = ["src/**/*.rs", "Cargo.toml", "README.md", "LICENSE", "NOTICE"]
 
 [package.metadata.docs.rs]
-features = ["derive", "indexmap", "serde_json"]
+features = ["derive", "indexmap", "json", "serde_json"]
 targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
@@ -25,6 +25,7 @@ default = ["deflate"]
 deflate = ["dep:miniz_oxide"]
 derive = ["dep:hyperfly-derive"]
 indexmap = ["dep:indexmap"]
+json = ["dep:itoa", "dep:zmij", "hyperfly-derive?/json"]
 serde_json = ["dep:serde_json"]
 
 [dependencies]
@@ -32,7 +33,9 @@ sha2 = "0.10"
 miniz_oxide = { version = "0.8", optional = true }
 hyperfly-derive = { path = "derive", version = "=1.2.2", optional = true }
 indexmap = { version = "2", optional = true }
+itoa = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
+zmij = { version = "1", optional = true }
 
 [dev-dependencies]
 indexmap = { version = "2", features = ["serde"] }

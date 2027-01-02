@@ -155,12 +155,14 @@ version = "1.2.2"
 dependencies = [
  "hyperfly-derive",
  "indexmap",
+ "itoa",
  "miniz_oxide",
  "proptest",
  "serde",
  "serde_json",
  "serde_stacker",
  "sha2",
+ "zmij",
 ]
 
 [[package]]
