@@ -5,25 +5,16 @@ mod cross;
 mod derive;
 mod held;
 
-use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 
+use super::counters::{CHECKS, NAMES, NOTES};
 use super::reader::{read_whole, NOTE_EVERY};
 use super::record::WriteFields;
 use super::*;
 use crate::{Error, ErrorCode, Value};
-
-thread_local! {
-    /// How often a value was looked at without being read.
-    pub(super) static CHECKS: Cell<usize> = const { Cell::new(0) };
-    /// How many of them were kept in mind at most.
-    pub(super) static NOTES: Cell<usize> = const { Cell::new(0) };
-    /// How often the name of a field was read letter by letter.
-    pub(super) static NAMES: Cell<usize> = const { Cell::new(0) };
-}
 
 impl ReadJson for IgnoredAny {
     fn read_json(r: &mut TextReader<'_>) -> std::result::Result<Self, Refused> {

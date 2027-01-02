@@ -608,7 +608,7 @@ impl<'a> TextReader<'a> {
     /// has no half characters, and it nests no deeper than a value that is read.
     pub(super) fn check(&mut self) -> Result<(), Refused> {
         #[cfg(test)]
-        super::tests::CHECKS.with(|checks| checks.set(checks.get() + 1));
+        super::counters::CHECKS.with(|checks| checks.set(checks.get() + 1));
         match self.peek() {
             _ if self.refused => Err(Refused(())),
             Some(b'{' | b'[') if self.room % NOTE_EVERY == 0 => self.check_once(),
@@ -639,7 +639,7 @@ impl<'a> TextReader<'a> {
         };
         self.notes.insert(start, note);
         #[cfg(test)]
-        super::tests::NOTES.with(|notes| notes.set(notes.get().max(self.notes.len())));
+        super::counters::NOTES.with(|notes| notes.set(notes.get().max(self.notes.len())));
         checked
     }
 
@@ -1007,6 +1007,7 @@ fn escaped(text: &[u8]) -> Option<(char, usize)> {
 
 /// What a function reads that is no type.
 #[cfg(test)]
+#[allow(dead_code)] // the tests need the derives as well
 pub(super) fn read_whole<T>(
     text: &str,
     read: impl FnOnce(&mut TextReader<'_>) -> Result<T, Refused>,

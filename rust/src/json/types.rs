@@ -280,17 +280,20 @@ impl<T: WriteJson, const N: usize> WriteJson for [T; N] {
 impl<T: ReadJson, const N: usize> ReadJson for [T; N] {
     fn read_json(r: &mut TextReader<'_>) -> Result<Self, Refused> {
         r.open(b'[', "a list")?;
-        let begin = r.at - 1;
-        let (mut first, mut values) = (true, Vec::with_capacity(N));
-        while values.len() < N {
+        let (begin, mut first, mut read) = (r.at - 1, true, Ok(()));
+        let mut next = || {
             if !r.more(&mut first, b']')? {
                 return Err(r.fail(ErrorCode::Required, TOO_FEW, begin));
             }
-            values.push(T::read_json(r)?);
-        }
+            T::read_json(r)
+        };
+        let values: [Option<T>; N] = std::array::from_fn(|_| match read {
+            Ok(()) => next().map_err(|refused| read = Err(refused)).ok(),
+            Err(_) => None,
+        });
+        read?;
         r.close(b']', begin)?;
-        let length = |_| r.fail(ErrorCode::Type, "the list has another length", begin);
-        values.try_into().map_err(length)
+        Ok(values.map(|value| value.expect("every one was read")))
     }
 }
 

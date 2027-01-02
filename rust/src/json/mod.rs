@@ -80,7 +80,11 @@
 //! `serde_json`, and [`from_str_with_depth`] takes another number. Reading takes time in proportion to
 //! the text, except for untagged enums that contain themselves: each variant that fits only up to
 //! something further in is read again, so the time can double with every level, as it does in serde.
+//! And as in serde, an untagged enum with a variant that holds the enum and nothing else, `V(Box<Self>)`,
+//! never ends and overflows the stack.
 
+#[cfg(test)]
+mod counters;
 mod reader;
 mod record;
 mod refusal;

@@ -270,7 +270,7 @@ impl<'r, 'a> Fields<'r, 'a> {
                 }
                 _ if self.r.more(&mut self.first, b'}')? => {
                     #[cfg(test)]
-                    super::tests::NAMES.with(|names| names.set(names.get() + 1));
+                    super::counters::NAMES.with(|names| names.set(names.get() + 1));
                     self.r.quoted()?
                 }
                 _ => return Ok(None),
