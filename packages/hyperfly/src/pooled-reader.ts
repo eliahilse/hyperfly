@@ -15,6 +15,11 @@ export interface PooledReadOptions {
 
 /** Text blocks below this many bytes are converted here: a call into the platform costs as much as about 12 characters. */
 const SHORT = 12;
+/**
+ * Longer blocks are converted in pieces of about this many bytes. A string that is cut out of a text keeps all of it in
+ * memory, in every engine: so one that is kept holds its piece and not the text of the whole message.
+ */
+const PIECE = 32768;
 
 /**
  * Compiles a decoder of bodies of plan-pooled-v1, which start at `start` and fill the rest of the bytes.
@@ -34,8 +39,10 @@ export function pooledDecoder(
   // where the value is read, and where the text block after it starts
   let p = 0;
   let end = 0;
-  // the converted text block, how much of it is introduced, and whether its units and bytes differ
+  // the piece of the converted text block that is being introduced and how much of it is, the pieces behind it, last one
+  // first, and whether the units and bytes of the block differ
   let text = "";
+  let later: string[] = [];
   let used = 0;
   let wide = false;
   let strings: string[] = [];
@@ -93,6 +100,11 @@ export function pooledDecoder(
       if (i >= strings.length) fail("range");
       charge(sizes[i]!);
     } else {
+      // a string that goes on in the next piece takes what is left along
+      while (used + r / 2 > text.length && later.length) {
+        text = text.slice(used) + later.pop()!;
+        used = 0;
+      }
       const start = used;
       used += r / 2;
       if (used > text.length || (wide && text.charCodeAt(used) >> 10 === 55)) fail("range");
@@ -239,19 +251,28 @@ export function pooledDecoder(
       const size = last - end;
       if (size < SHORT) for (let i = end; i < last && bytes[i]! < 128; i++) text += String.fromCharCode(bytes[i]!);
       if (text.length < size) {
+        let units = 0;
         try {
-          // a copy, because browsers do not convert text straight from memory that threads share
-          text = utf8.decode(bytes.slice(end, last));
+          for (let to = last, from = last; to > end; to = from) {
+            from -= PIECE;
+            // not inside of a character; text that never begins one fails as a whole
+            while (from > end && bytes[from]! >> 6 === 2) from--;
+            // a copy, because browsers do not convert text straight from memory that threads share
+            const piece = utf8.decode(bytes.slice((from = Math.max(from, end)), to));
+            units += piece.length;
+            later.push(piece);
+          }
         } catch {
           fail("utf8");
         }
-        wide = text.length < size;
+        text = later.pop()!;
+        wide = units < size;
       }
       b = bytes;
       p = start;
       budget = Math.min(limits.maxTotalBytes, limits.maxByteAmplification * (bytes.length - start + 1));
       const value = root(0);
-      return p < end || used < text.length ? fail("trailing") : value;
+      return p < end || used < text.length || later.length ? fail("trailing") : value;
     } catch (e) {
       if (e instanceof Fault) throw new DecodeError(e.code, `$${e.path}: ${e.code}`);
       // any body can ask for more of the call stack than a raised maxDepth finds there
@@ -262,6 +283,7 @@ export function pooledDecoder(
       wide = false;
       used = items = 0;
       text = "";
+      later = [];
       if (sizes.length) {
         strings = [];
         sizes = [];

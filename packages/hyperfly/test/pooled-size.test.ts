@@ -20,9 +20,9 @@ async function bundle(names: readonly string[]): Promise<string> {
 }
 
 for (const [names, bytes] of [
-  [["pooledReader"], 3075],
+  [["pooledReader"], 3195],
   [["pooledWriter"], 3810],
-  [["pooledReader", "pooledWriter"], 5570],
+  [["pooledReader", "pooledWriter"], 5660],
 ] as const) {
   test(`${names.join(" and ")} take at most ${bytes} bytes, minified and gzipped`, async () => {
     const code = await bundle(names);

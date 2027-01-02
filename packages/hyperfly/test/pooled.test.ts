@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { z } from "zod";
 import { encodeFor, fetchArtifact, loadArtifact, negotiate } from "../src/http.js";
 import { CodecRegistry, compileIR, serializeArtifact, train, validateIR, type IRField, type IRNode, type PlanLayout } from "../src/index.js";
@@ -14,6 +14,7 @@ const F: IRNode = { kind: "float64" };
 const I: IRNode = { kind: "int" };
 const struct = (...fields: IRField[]): IRNode => ({ kind: "struct", fields });
 const field = (name: string, type: IRNode, flags: Partial<IRField> = {}): IRField => ({ name, type, ...flags });
+const concat = (...parts: (Uint8Array | number[])[]): Uint8Array => new Uint8Array(parts.flatMap((part) => [...part]));
 const optional = { optional: true };
 const nullable = { nullable: true };
 
@@ -464,6 +465,40 @@ describe("pooled writer options", () => {
 });
 
 describe("pooled buffers", () => {
+  test("a long text block is converted in pieces, and strings go on from one to the next", () => {
+    const PIECE = 32768;
+    const ir: IRNode = { kind: "array", element: S };
+    const write = writerOf(ir).write;
+    const read = pooledReader(schemaOf(ir));
+    const decode = spyOn(TextDecoder.prototype, "decode");
+    try {
+      for (const letter of ["a", "é", "漢", "🚀"]) {
+        const size = Buffer.byteLength(letter);
+        // the last piece ends with the block, so the pieces before it begin and end at any byte of a character
+        for (const rest of [0, 1, 2, 3]) {
+          const filler = letter.repeat(Math.floor(PIECE / size) - 3);
+          const value = ["x".repeat(rest), filler, `${letter}y`.repeat(9), "", letter.repeat(PIECE), filler, "end"];
+          decode.mockClear();
+          expect(read(write(value))).toEqual(value);
+          expect(decode.mock.calls.length).toBeGreaterThan(2);
+          for (const [bytes] of decode.mock.calls) expect((bytes as Uint8Array).length).toBeLessThan(PIECE + 4);
+        }
+      }
+    } finally {
+      decode.mockRestore();
+    }
+    // wherever the text is broken, a string asks for too much, or too little is asked for
+    const message = write(["é".repeat(PIECE), "é".repeat(PIECE)]);
+    const text = message.length - 4 - PIECE * 4;
+    for (const at of [0, 1, PIECE - 1, PIECE, PIECE * 2, PIECE * 3 + 1, PIECE * 4 - 1]) {
+      const broken = message.slice();
+      broken[text + at] = 0xff;
+      expect(() => read(broken)).toThrow(failure("utf8"));
+    }
+    expect(() => read(concat(message.subarray(0, 20), [2, 128, 128, 4, 130, 128, 4], message.subarray(text)))).toThrow(failure("range"));
+    expect(() => read(concat(message.subarray(0, 20), [1, 128, 128, 4], message.subarray(text)))).toThrow(failure("trailing"));
+  });
+
   test("a definition is built when its first value comes, and once", () => {
     let built = 0;
     const counted = (type: IRNode): IRNode => new Proxy(type, {
