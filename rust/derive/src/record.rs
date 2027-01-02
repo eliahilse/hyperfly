@@ -58,7 +58,7 @@ pub enum Access {
 }
 
 /// The `T` of an `Option<T>`, going by how the type is written.
-fn option(ty: &Type) -> Option<&Type> {
+pub fn option(ty: &Type) -> Option<&Type> {
     let Type::Path(path) = ty else { return None };
     let last = path.path.segments.last()?;
     if last.ident != "Option" {

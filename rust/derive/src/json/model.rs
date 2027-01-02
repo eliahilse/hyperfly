@@ -9,6 +9,7 @@ use syn::{Data, DeriveInput, Generics, Ident, Index, LitStr, Member, Result, Typ
 
 use super::attr::{self, refuse, Source, Way};
 use crate::attrs::Rule;
+use crate::record::option;
 
 pub struct Model {
     pub ident: Ident,
@@ -75,7 +76,7 @@ impl Model {
                 if tagged || attrs.rename_all_fields.is_some() {
                     return refuse(span, "`tag`, `content` and `untagged` are for enums");
                 }
-                let fields = Fields::read(data.fields, attrs.rename_all, way)?;
+                let fields = Fields::read(data.fields, &attrs, attrs.rename_all, way)?;
                 if attrs.transparent
                     && fields
                         .all
@@ -101,7 +102,7 @@ impl Model {
                 let variants = data.variants.into_iter().map(|variant| {
                     let of_it = attr::Variant::read(&variant.attrs, way)?;
                     let rule = of_it.rename_all.or(attrs.rename_all_fields);
-                    let fields = Fields::read(variant.fields, rule, way)?;
+                    let fields = Fields::read(variant.fields, &attrs, rule, way)?;
                     if of_it.other && fields.kind != Kind::Unit {
                         return refuse(
                             variant.ident.span(),
@@ -268,7 +269,12 @@ impl Model {
 }
 
 impl Fields {
-    fn read(fields: syn::Fields, rule: Option<Rule>, way: Way) -> Result<Self> {
+    fn read(
+        fields: syn::Fields,
+        container: &attr::Container,
+        rule: Option<Rule>,
+        way: Way,
+    ) -> Result<Self> {
         let kind = match &fields {
             syn::Fields::Unit => Kind::Unit,
             syn::Fields::Named(_) => Kind::Named,
@@ -292,6 +298,7 @@ impl Fields {
             if attrs.flatten && attrs.function(way).is_some() {
                 return refuse(span, FLAT_FUNCTION);
             }
+            refuse_words(&attrs, container, kind, &field.ty, span)?;
             Ok(Field {
                 name: match &field.ident {
                     Some(own) => attr::name(attrs.rename.as_ref(), own, |own| {
@@ -401,6 +408,43 @@ impl Field {
             (None, None) => None,
         }
     }
+}
+
+/// Whether `or_missing`, `keep_null` and `required` have a meaning where they stand.
+fn refuse_words(
+    attrs: &attr::Field,
+    container: &attr::Container,
+    kind: Kind,
+    ty: &Type,
+    span: Span,
+) -> Result<()> {
+    let (or_missing, keep_null, required) = (attrs.or_missing, attrs.keep_null, attrs.required);
+    if !(or_missing || keep_null || required) {
+        return Ok(());
+    }
+    let default = attrs.default.is_some() || container.default.is_some();
+    let why = if kind != Kind::Named || attrs.flatten {
+        "`or_missing`, `keep_null` and `required` are for a field that stands under its own name"
+    } else if attrs.skip_reading {
+        "`or_missing`, `keep_null` and `required` are for a field that is read"
+    } else if attrs.read.is_some() {
+        "`or_missing`, `keep_null` and `required` read the field, so no function can"
+    } else if required && keep_null {
+        "a field cannot be `required` and tell null from a missing field"
+    } else if required && or_missing {
+        "a field cannot be `required` and count as missing where it does not fit"
+    } else if required && attrs.omit.is_some() {
+        "the field is `required`, but `skip_serializing_if` leaves it out"
+    } else if required && default {
+        "the field is `required`, but there is a default for a text without it"
+    } else if (required || keep_null) && option(ty).is_none() {
+        "`keep_null` and `required` are for an `Option`"
+    } else if or_missing && option(ty).is_none() && !default {
+        "`or_missing` needs an `Option` or a `default`, for a value that does not fit"
+    } else {
+        return Ok(());
+    };
+    refuse(span, why)
 }
 
 /// Why a field whose own fields stand in the object around it cannot name a function.

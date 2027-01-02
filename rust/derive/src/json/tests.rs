@@ -139,6 +139,87 @@ fn forms_that_are_not_known_stop_the_build() {
 }
 
 #[test]
+fn words_of_our_own_stand_where_they_mean_something() {
+    for (text, words) in [
+        (
+            "struct S { #[serde(or_missing)] x: Option<u8> }",
+            "not known here",
+        ),
+        (
+            "struct S { #[json(or_missing)] x: u8 }",
+            "needs an `Option` or a `default`",
+        ),
+        (
+            "struct S { #[json(keep_null)] x: u8 }",
+            "are for an `Option`",
+        ),
+        (
+            "struct S { #[json(required)] x: Vec<Option<u8>> }",
+            "are for an `Option`",
+        ),
+        (
+            "struct S { #[json(or_missing, required)] x: Option<u8> }",
+            "count as missing",
+        ),
+        (
+            "struct S { #[json(keep_null, required)] x: Option<u8> }",
+            "tell null from",
+        ),
+        (
+            "struct S { #[json(default, required)] x: Option<u8> }",
+            "there is a default",
+        ),
+        (
+            "#[serde(default)] struct S { #[json(required)] x: Option<u8> }",
+            "there is a default",
+        ),
+        (
+            "struct S { #[serde(skip_serializing_if = \"f\")] #[json(required)] x: Option<u8> }",
+            "leaves it out",
+        ),
+        (
+            "struct S { #[json(or_missing, deserialize_with = \"f\")] x: Option<u8> }",
+            "so no function can",
+        ),
+        (
+            "struct S { #[json(or_missing, with = \"m\")] x: Option<u8> }",
+            "so no function can",
+        ),
+        (
+            "struct S { #[json(or_missing, skip)] x: Option<u8> }",
+            "a field that is read",
+        ),
+        (
+            "struct S { #[serde(flatten)] #[json(or_missing)] x: Option<T> }",
+            "under its own name",
+        ),
+        (
+            "struct S(#[json(or_missing)] Option<u8>);",
+            "under its own name",
+        ),
+        (
+            "struct S { #[json(or_missing = true)] x: Option<u8> }",
+            "stands alone",
+        ),
+    ] {
+        let said = says(text);
+        assert!(said.contains(words), "{text}: {said:?}");
+    }
+    for text in [
+        "struct S { #[json(or_missing)] x: Option<u8> }",
+        "struct S { #[json(or_missing, default)] x: u8 }",
+        "#[serde(default)] struct S { #[json(or_missing)] x: u8 }",
+        "struct S { #[json(or_missing, keep_null)] x: std::option::Option<Option<u8>> }",
+        // serde's function for the same may stay, and one for writing counts
+        "struct S { #[serde(deserialize_with = \"f\")] #[json(required)] x: Option<u8> }",
+        "struct S { #[serde(with = \"m\")] #[json(or_missing, serialize_with = \"f\")] x: Option<u8> }",
+        "enum E { V { #[json(or_missing)] x: Option<u8> } }",
+    ] {
+        assert_eq!(says(text), "", "{text}");
+    }
+}
+
+#[test]
 fn forms_that_are_known_go_through() {
     for text in [
         "struct S { #[serde(rename(serialize = \"a\", deserialize = \"b\"))] x: u8 }",

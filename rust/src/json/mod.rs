@@ -48,6 +48,23 @@
 //! - `#[json(with = "module")]` names a module that has both, as `write_json` and `read_json`.
 //! - `#[json(crate = "path")]` on a type says where `hyperfly_core` is.
 //!
+//! And it has three words of its own, for fields with a name. They take the place of a function that
+//! serde needs for the same, so `#[serde(deserialize_with = "...")]` may stay beside them:
+//!
+//! - `#[json(or_missing)]`: **a value that does not fit counts as not there.** An `Option` is `None`
+//!   then, and a field with a `default` has its default. Without either the word does not compile. Null
+//!   fits an `Option`, and a list does not fit a struct or another type that is an object. What does
+//!   not fit still has to be JSON, and a field that is there twice is an error.
+//! - `#[json(keep_null)]` on an `Option<Option<T>>`, as in `#[hyperfly(keep_null)]`: `None` is a field
+//!   that is not there, and `Some(None)` is null, in both directions. So `None` is not written. In an
+//!   `Option<serde_json::Value>` null is `Value::Null`, and where the type inside has no null, null is
+//!   an error.
+//! - `#[json(required)]` on an `Option`, as in `#[hyperfly(required)]`: the field has to be there, and
+//!   may be null.
+//!
+//! `#[json(or_missing, keep_null)]` tells null from a value that does not fit and from a field that is
+//! not there, which are both `None`.
+//!
 //! These stop the build, although serde knows them or compiles them:
 //!
 //! - `bound`, `borrow`, `expecting`, `getter`, and a `tag` on a struct. A type parameter needs
@@ -140,6 +157,10 @@ pub trait ReadJson: Sized {
     /// The fields, where the type is an object.
     #[doc(hidden)]
     const SHAPE: &'static Shape = &Shape::UNKNOWN;
+
+    /// Whether the type is an object and reads from a list as well, by the position of its fields.
+    #[doc(hidden)]
+    const BY_POSITION: bool = false;
 
     /// Reads the type from the fields of an object around it.
     #[doc(hidden)]

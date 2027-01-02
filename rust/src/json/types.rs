@@ -241,6 +241,7 @@ impl<T: ReadJson> ReadJson for Option<T> {
     }
 
     const SHAPE: &'static Shape = T::SHAPE;
+    const BY_POSITION: bool = T::BY_POSITION;
 
     fn read_fields(fields: &mut Fields<'_, '_>) -> Result<Self, Refused> {
         fields.option()
@@ -490,6 +491,7 @@ macro_rules! pointers {
             }
 
             const SHAPE: &'static Shape = T::SHAPE;
+            const BY_POSITION: bool = T::BY_POSITION;
 
             fn read_fields(fields: &mut Fields<'_, '_>) -> Result<Self, Refused> {
                 T::read_fields(fields).map(Self::new)
@@ -536,6 +538,7 @@ impl<T: ToOwned<Owned: ReadJson> + ?Sized> ReadJson for Cow<'_, T> {
     }
 
     const SHAPE: &'static Shape = T::Owned::SHAPE;
+    const BY_POSITION: bool = T::Owned::BY_POSITION;
 
     fn read_fields(fields: &mut Fields<'_, '_>) -> Result<Self, Refused> {
         T::Owned::read_fields(fields).map(Cow::Owned)
@@ -568,6 +571,7 @@ impl<T: ReadJson> ReadJson for Range<T> {
         closed: true,
         flattens: false,
     };
+    const BY_POSITION: bool = true;
 
     fn read_json(r: &mut TextReader<'_>) -> Result<Self, Refused> {
         read_record(r)

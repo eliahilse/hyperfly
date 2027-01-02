@@ -520,6 +520,26 @@ impl<'r, 'a> Fields<'r, 'a> {
         Ok(())
     }
 
+    /// As [`Fields::take_with`], for a field that counts as not there where its value does not fit:
+    /// `slot` then says only that there was one. `by_position` is for a type that is an object and
+    /// would take a list.
+    #[doc(hidden)]
+    pub fn take_fitting<T>(
+        &mut self,
+        slot: &mut Option<Option<T>>,
+        by_position: bool,
+        read: impl FnOnce(&mut TextReader<'a>) -> Result<T, Refused>,
+    ) -> Result<(), Refused> {
+        self.take_with(slot, |r| {
+            if !by_position || r.peek() != Some(b'[') {
+                if let Some(value) = r.attempt(read) {
+                    return Ok(Some(value));
+                }
+            }
+            r.skip().map(|()| None)
+        })
+    }
+
     #[cold]
     fn twice(&mut self) -> Refused {
         self.r.fail_behind(ErrorCode::Duplicate, TWICE)

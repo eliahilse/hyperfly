@@ -228,9 +228,13 @@ fn parts(fields: &Fields) -> TokenStream {
         }
         let name = written_name(&field.name);
         let value = value(field, quote!(__record.literal(#name)));
-        match &field.attrs.omit {
+        let value = match &field.attrs.omit {
             Some(omit) => quote!(if !#omit(#local) { #value }),
             None => value,
+        };
+        match field.attrs.keep_null {
+            true => quote!(if ::core::option::Option::is_some(#local) { #value }),
+            false => value,
         }
     });
     quote!(#(#parts)*)

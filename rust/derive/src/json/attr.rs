@@ -65,6 +65,12 @@ pub struct Field {
     pub write: Option<ExprPath>,
     pub read: Option<ExprPath>,
     pub flatten: bool,
+    /// A value that does not fit counts as not there.
+    pub or_missing: bool,
+    /// Only a field that is not there is `None`, and null is a value of the type inside.
+    pub keep_null: bool,
+    /// An `Option` that has to be there.
+    pub required: bool,
 }
 
 /// One word of an attribute, with what stands behind it.
@@ -217,6 +223,11 @@ fn words(
         if heard.iter().any(|name| name == "with") {
             heard.extend(["serialize_with", "deserialize_with"].map(str::to_owned));
         }
+        // these say how the field is read, in place of the function that serde needs for it
+        let reads = ["or_missing", "keep_null", "required"];
+        if heard.iter().any(|name| reads.contains(&name.as_str())) {
+            heard.push("deserialize_with".to_owned());
+        }
         said.extend(heard);
     }
     Ok(())
@@ -307,6 +318,9 @@ impl Field {
                     word.put_as("deserialize_with", &mut all.read, read)?;
                 }
                 "flatten" => word.flag(&mut all.flatten)?,
+                "or_missing" if word.ours => word.flag(&mut all.or_missing)?,
+                "keep_null" if word.ours => word.flag(&mut all.keep_null)?,
+                "required" if word.ours => word.flag(&mut all.required)?,
                 _ => return Ok(false),
             }
             Ok(true)

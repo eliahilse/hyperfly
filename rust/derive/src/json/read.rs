@@ -4,6 +4,8 @@ use proc_macro2::{Literal, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::{Ident, Result, Type};
 
+use crate::record::option;
+
 use super::attr::{refuse, Container, Source, Way};
 use super::model::{
     names, written_name, Body, Field, Fields, Kind, Model, Tagging, Variant, FLAT_FUNCTION,
@@ -25,6 +27,7 @@ pub fn derive(model: &Model) -> Result<TokenStream> {
             },
             quote! {
                 const SHAPE: &'static __json::Shape = #shape;
+                const BY_POSITION: bool = <#ty as __json::ReadJson>::BY_POSITION;
 
                 fn absent() -> ::core::option::Option<Self> {
                     let __value = <#ty as __json::ReadJson>::absent()?;
@@ -92,6 +95,7 @@ fn record(model: &Model, shape: TokenStream, body: TokenStream) -> TokenStream {
         quote!(__json::read_record(__r)),
         quote! {
             const SHAPE: &'static __json::Shape = &#shape;
+            const BY_POSITION: bool = true;
 
             fn read_fields(
                 __fields: &mut __json::Fields<'_, '_>,
@@ -113,6 +117,7 @@ fn through(model: &Model, ty: &Type, with: Option<TokenStream>, make: TokenStrea
         quote!(#of::read_json(__r).map(#make)),
         quote! {
             const SHAPE: &'static __json::Shape = #of::SHAPE;
+            const BY_POSITION: bool = #of::BY_POSITION;
 
             fn absent() -> ::core::option::Option<Self> {
                 #of::absent().map(#make)
@@ -159,7 +164,12 @@ fn of_struct(model: &Model, fields: &Fields) -> TokenStream {
         Kind::Single => {
             let value = single(&fields.all[0]);
             let read = quote!(let __0 = #value; ::core::result::Result::Ok(#this { 0: __0 }));
-            whole(model, read, quote!())
+            let ty = &fields.all[0].ty;
+            let more =
+                fields.all[0].attrs.read.is_none().then(
+                    || quote!(const BY_POSITION: bool = <#ty as __json::ReadJson>::BY_POSITION;),
+                );
+            whole(model, read, quote!(#more))
         }
         Kind::Tuple => {
             let what = format!("struct {ident}");
@@ -238,13 +248,32 @@ fn named(
 ) -> TokenStream {
     let slots = fields.by_name().map(|field| {
         let (local, ty) = (&field.local, &field.ty);
+        // whether it was there, and what of it fits
+        let ty = match field.attrs.or_missing {
+            true => quote!(::core::option::Option<#ty>),
+            false => quote!(#ty),
+        };
         quote!(let mut #local: ::core::option::Option<#ty> = ::core::option::Option::None;)
     });
     let arms = fields.by_name().enumerate().map(|(at, field)| {
-        let local = &field.local;
-        match &field.attrs.read {
-            Some(path) => quote!(#at => __fields.take_with(&mut #local, #path),),
-            None => quote_spanned!(field.span=> #at => __fields.take(&mut #local),),
+        let (local, ty) = (&field.local, &field.ty);
+        let inner = option(ty).filter(|_| field.attrs.keep_null);
+        let read = match (&field.attrs.read, inner) {
+            (Some(path), _) => quote!(#path),
+            (None, Some(inner)) => quote_spanned! {field.span=>
+                |__r| <#inner as __json::ReadJson>::read_json(__r).map(::core::option::Option::Some)
+            },
+            (None, None) => quote_spanned!(field.span=> <#ty as __json::ReadJson>::read_json),
+        };
+        if field.attrs.or_missing {
+            return quote_spanned! {field.span=> #at => {
+                let __by_position = <#ty as __json::ReadJson>::BY_POSITION;
+                __fields.take_fitting(&mut #local, __by_position, #read)
+            }};
+        }
+        match field.attrs.read.is_some() || inner.is_some() {
+            true => quote!(#at => __fields.take_with(&mut #local, #read),),
+            false => quote_spanned!(field.span=> #at => __fields.take(&mut #local),),
         }
     });
     let flattened: Vec<_> = fields.flattened().map(flattened).collect();
@@ -315,18 +344,23 @@ fn values(fields: &Fields, container: &Container) -> TokenStream {
         }
         let here = at;
         at += 1;
-        match field.instead(container) {
+        let fitting = field
+            .attrs
+            .or_missing
+            .then(|| quote!(let #local = ::core::option::Option::flatten(#local);));
+        let value = match field.instead(container) {
             Some(value) => quote! {
                 let #local = match #local {
                     ::core::option::Option::Some(__value) => __value,
                     ::core::option::Option::None => #value,
                 };
             },
-            None if field.attrs.read.is_some() => {
+            None if field.attrs.read.is_some() || field.attrs.required => {
                 quote!(let #local = __fields.need_written(#local, #here)?;)
             }
             None => quote!(let #local = __fields.need(#local, #here)?;),
-        }
+        };
+        quote!(#fitting #value)
     });
     quote!(#(#values)*)
 }
@@ -415,7 +449,13 @@ fn of_enum(model: &Model, variants: &[Variant]) -> Result<TokenStream> {
                     |__r, __at, __lacks| match __at { #arms },
                 )
             };
-            whole(model, read, quote!())
+            whole(
+                model,
+                read,
+                quote!(
+                    const BY_POSITION: bool = true;
+                ),
+            )
         }
         Tagging::Nowhere => {
             let attempts = read.iter().map(|variant| of.content(variant));
