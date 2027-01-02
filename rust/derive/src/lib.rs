@@ -3,6 +3,8 @@
 
 mod attrs;
 mod enums;
+#[cfg(feature = "json")]
+mod json;
 mod record;
 mod structs;
 #[cfg(test)]
@@ -165,6 +167,34 @@ pub fn derive_typed(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 pub fn derive_encode(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = syn::parse_macro_input!(input as DeriveInput);
     expand(input, false)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+/// Derives [`WriteJson`](https://docs.rs/hyperfly-core/latest/hyperfly_core/json/trait.WriteJson.html)
+/// from the serde attributes of a struct or enum: the text is the one that `serde_json` writes for it.
+///
+/// The [module](https://docs.rs/hyperfly-core/latest/hyperfly_core/json/index.html) lists the
+/// attributes. One that is not there does not compile.
+#[cfg(feature = "json")]
+#[proc_macro_derive(WriteJson, attributes(json, serde))]
+pub fn derive_write_json(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let input = syn::parse_macro_input!(input as DeriveInput);
+    json::write_json(input)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+/// Derives [`ReadJson`](https://docs.rs/hyperfly-core/latest/hyperfly_core/json/trait.ReadJson.html)
+/// from the serde attributes of a struct or enum: it takes the texts that `serde_json` takes for it.
+///
+/// The [module](https://docs.rs/hyperfly-core/latest/hyperfly_core/json/index.html) lists the
+/// attributes. One that is not there does not compile.
+#[cfg(feature = "json")]
+#[proc_macro_derive(ReadJson, attributes(json, serde))]
+pub fn derive_read_json(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let input = syn::parse_macro_input!(input as DeriveInput);
+    json::read_json(input)
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }
