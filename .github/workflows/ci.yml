@@ -209,6 +209,8 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@1.82
 
+      - run: cargo check --manifest-path rust/Cargo.toml --lib --locked --features derive
+
       - run: cargo check --manifest-path rust/Cargo.toml --lib --locked --features derive,json
 
       # what the derive writes into the crates of its users; no dependency of this crate needs a newer Rust
