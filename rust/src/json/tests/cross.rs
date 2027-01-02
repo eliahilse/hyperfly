@@ -779,3 +779,122 @@ fn values_that_are_passed_over() {
     both::<PassesOver>("{}");
     both::<PassesOver>("[1]");
 }
+
+/// serde writes names that are numbers into the object around a map, and does not read them back.
+#[test]
+fn maps_with_numbers_as_names_are_flattened() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize, WriteJson, ReadJson)]
+    struct Numbered {
+        a: u8,
+        #[serde(flatten)]
+        rest: BTreeMap<i32, u8>,
+    }
+    let value = Numbered {
+        a: 1,
+        rest: BTreeMap::from([(-3, 2), (4, 5)]),
+    };
+    let text = r#"{"a":1,"-3":2,"4":5}"#;
+    assert_eq!(to_string(&value), text);
+    assert_eq!(serde_json::to_string(&value).unwrap(), text);
+    assert!(!both::<Numbered>(text));
+    assert!(both::<Numbered>(r#"{"a":1}"#));
+}
+
+/// Somebody else's, which has neither serde's traits nor ours.
+#[derive(Debug, PartialEq)]
+pub struct Foreign(u8);
+
+fn write_foreign(value: &Foreign, out: &mut String) {
+    value.0.write_json(out);
+}
+
+fn read_foreign(r: &mut super::TextReader<'_>) -> std::result::Result<Foreign, super::Refused> {
+    u8::read_json(r).map(Foreign)
+}
+
+#[derive(Debug, PartialEq, WriteJson, ReadJson)]
+#[serde(tag = "t", content = "c")]
+enum HoldsForeign<T> {
+    One(#[json(serialize_with = "write_foreign", deserialize_with = "read_foreign")] Foreign),
+    Two(
+        #[json(serialize_with = "write_foreign", deserialize_with = "read_foreign")] Foreign,
+        u8,
+    ),
+    Record {
+        #[json(serialize_with = "write_foreign", deserialize_with = "read_foreign")]
+        x: Foreign,
+    },
+    Or(T),
+}
+
+#[test]
+fn a_function_reads_what_is_no_type_of_ours() {
+    let of = super::from_str::<HoldsForeign<u8>>;
+    for text in [
+        r#"{"t":"One","c":1}"#,
+        r#"{"t":"Two","c":[1,2]}"#,
+        r#"{"t":"Record","c":{"x":1}}"#,
+    ] {
+        assert_eq!(to_string(&of(text).unwrap()), text);
+    }
+    for name in ["One", "Two", "Record", "Or"] {
+        let error = of(&format!(r#"{{"t":"{name}"}}"#)).unwrap_err();
+        let words = "$.c: the field is missing at line 1 column 1";
+        assert_eq!(error.message(), words);
+    }
+}
+
+/// Items of the type with the names that the derives use.
+#[test]
+fn a_type_may_have_items_of_its_own() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize, WriteJson, ReadJson)]
+    #[serde(default, deny_unknown_fields)]
+    struct Mine {
+        read: u8,
+        #[serde(flatten)]
+        one: One,
+    }
+    #[derive(Debug, PartialEq, Serialize, Deserialize, WriteJson, ReadJson)]
+    #[serde(tag = "t")]
+    enum Ours {
+        Shape { absent: u8 },
+        Read(Mine),
+    }
+    #[allow(
+        dead_code,
+        clippy::should_implement_trait,
+        clippy::self_named_constructors
+    )]
+    impl Mine {
+        const SHAPE: &'static str = "mine";
+        const OPTIONAL: u8 = 1;
+        fn read_json(_: u8) {}
+        fn write_json(_: u8) {}
+        fn read_fields() {}
+        fn write_fields() {}
+        fn absent() {}
+        fn default() -> u8 {
+            1
+        }
+        fn clone() {}
+    }
+    #[allow(dead_code)]
+    impl Ours {
+        const SHAPE: u8 = 1;
+        fn read_fields() {}
+        fn absent() {}
+    }
+    impl Default for Mine {
+        fn default() -> Self {
+            Self {
+                read: 7,
+                one: One::default(),
+            }
+        }
+    }
+    beside::<Mine>(r#"{"read":1,"a":2}"#);
+    beside::<Mine>(r#"{"a":2,"b":1}"#);
+    beside::<Ours>(r#"{"t":"Shape","absent":2}"#);
+    beside::<Ours>(r#"{"t":"Read","read":1,"a":2}"#);
+    beside::<Vec<Ours>>(r#"[["Shape",2]]"#);
+}

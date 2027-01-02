@@ -44,7 +44,9 @@ pub enum Kind {
 /// **Not settled:** the names and the methods of this type may still change until the release that
 /// takes this line away.
 ///
-/// A function reads one value and leaves the reader behind it. [`ReadJson::read_json`](super::ReadJson) of a
+/// A function reads one value and leaves the reader behind it. One that reads none or two gives an
+/// error, and so does one that passes over a [`Refused`]: only [`attempt`](Self::attempt) takes a
+/// refusal back. [`ReadJson::read_json`](super::ReadJson) of a
 /// type reads that type, and the methods here read what has no type:
 ///
 #[cfg_attr(feature = "derive", doc = "```")]
@@ -91,6 +93,9 @@ pub struct TextReader<'a> {
     room: usize,
     /// Whether nobody will see why something is refused.
     silent: bool,
+    /// Whether something was refused. Whoever passes over that gets no value in the end, unless it
+    /// was an attempt.
+    refused: bool,
     pub(super) source: Source,
     /// Values that were looked at once, by where they begin.
     notes: BTreeMap<usize, Note>,
@@ -120,6 +125,7 @@ impl<'a> TextReader<'a> {
             at: 0,
             room: (depth as usize).saturating_add(1),
             silent: false,
+            refused: false,
             source: Source::Text,
             notes: BTreeMap::new(),
             failure: None,
@@ -201,17 +207,38 @@ impl<'a> TextReader<'a> {
         Ok(())
     }
 
-    /// Lets `read` try what stands here, as `serde` tries a variant of an untagged enum. If it
-    /// refuses, the reader is where it was, and whatever stands there can be read as something else.
+    /// Lets `read` try what stands here. If it refuses, the reader is where it was, and whatever stands
+    /// there can be read as something else.
     pub fn attempt<T>(
         &mut self,
         read: impl FnOnce(&mut TextReader<'a>) -> Result<T, Refused>,
     ) -> Option<T> {
+        self.attempt_from(self.source, read)
+    }
+
+    /// As [`Self::attempt`], for a variant of an enum without a tag.
+    #[doc(hidden)]
+    pub fn attempt_variant<T>(
+        &mut self,
+        read: impl FnOnce(&mut TextReader<'a>) -> Result<T, Refused>,
+    ) -> Option<T> {
+        self.attempt_from(Source::Shared, read)
+    }
+
+    fn attempt_from<T>(
+        &mut self,
+        source: Source,
+        read: impl FnOnce(&mut TextReader<'a>) -> Result<T, Refused>,
+    ) -> Option<T> {
+        if self.refused {
+            return None;
+        }
         let mark = self.mark();
-        (self.silent, self.source) = (true, Source::Shared);
-        let value = read(self).ok();
+        (self.silent, self.source) = (true, source);
+        let value = read(self).ok().filter(|_| !self.refused);
         let end = self.at;
         self.back(mark);
+        self.refused = false;
         if value.is_some() {
             self.at = end;
             self.forget(mark.at);
@@ -238,16 +265,15 @@ impl<'a> TextReader<'a> {
     #[cold]
     pub(super) fn refuse_at(&mut self, why: impl fmt::Display, at: usize, ended: bool) -> Refused {
         if self.silent {
-            return Refused(());
+            return self.silently();
         }
-        let refused = self.fail(ErrorCode::Range, why.to_string(), at);
-        self.in_front(ended);
-        refused
+        self.fail_at(ErrorCode::Range, why.to_string(), at, ended, None)
     }
 
-    /// Refuses whatever follows the value.
+    /// Refuses whatever follows the value, and anything if something was refused already.
     pub(super) fn end(&mut self) -> Result<(), Refused> {
         match self.peek() {
+            _ if self.refused => Err(Refused(())),
             None => Ok(()),
             Some(_) => Err(self.broken("the text goes on behind the value")),
         }
@@ -268,9 +294,46 @@ impl<'a> TextReader<'a> {
         (self.silent, self.source) = (mark.silent, mark.source);
     }
 
-    /// Nobody will see why something is refused until the reader goes back to a mark.
-    pub(super) fn say_nothing(&mut self) {
+    /// What `read` gives, and nothing where it refuses. The reader has to go back to a mark then.
+    pub(super) fn or_nothing<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, Refused>,
+    ) -> Option<T> {
+        if self.refused {
+            return None;
+        }
         self.silent = true;
+        let value = read(self).ok().filter(|_| !self.refused);
+        self.refused = false;
+        value
+    }
+
+    /// Refuses where nobody will see why.
+    fn silently(&mut self) -> Refused {
+        self.refused = true;
+        Refused(())
+    }
+
+    /// The first refusal counts: what comes behind one that was passed over may only follow from it.
+    #[cold]
+    fn fail_at(
+        &mut self,
+        code: ErrorCode,
+        why: impl Into<Cow<'static, str>>,
+        at: usize,
+        ended: bool,
+        field: Option<&'static str>,
+    ) -> Refused {
+        if !self.refused {
+            self.failure = Some(Failure {
+                code,
+                why: why.into(),
+                at,
+                ended,
+                field,
+            });
+        }
+        self.silently()
     }
 
     #[cold]
@@ -280,39 +343,21 @@ impl<'a> TextReader<'a> {
         why: impl Into<Cow<'static, str>>,
         at: usize,
     ) -> Refused {
-        self.failure = Some(Failure {
-            code,
-            why: why.into(),
-            at,
-            ended: false,
-            field: None,
-        });
-        Refused(())
+        self.fail_at(code, why, at, false, None)
     }
 
     /// As [`Self::fail`], about the value or name that ends in front of where the reader is.
     #[cold]
     pub(super) fn fail_behind(&mut self, code: ErrorCode, why: &'static str) -> Refused {
-        let refused = self.fail(code, why, self.at);
-        self.in_front(true);
-        refused
-    }
-
-    fn in_front(&mut self, ended: bool) {
-        if let Some(failure) = &mut self.failure {
-            failure.ended = ended;
-        }
+        self.fail_at(code, why, self.at, true, None)
     }
 
     /// The object that begins at `begin` lacks a field.
     #[doc(hidden)]
     #[cold]
     pub fn missing(&mut self, begin: usize, field: &'static str) -> Refused {
-        let refused = self.fail(ErrorCode::Required, "the field is missing", begin);
-        if let Some(failure) = &mut self.failure {
-            failure.field = Some(field);
-        }
-        refused
+        let why = "the field is missing";
+        self.fail_at(ErrorCode::Required, why, begin, false, Some(field))
     }
 
     /// The name or variant that was read last is none of `known`.
@@ -323,7 +368,7 @@ impl<'a> TextReader<'a> {
         known: impl Iterator<Item = &'n str>,
     ) -> Refused {
         if self.silent {
-            return Refused(());
+            return self.silently();
         }
         let mut why = String::from(what);
         let mut before = ", only `";
@@ -335,9 +380,7 @@ impl<'a> TextReader<'a> {
         if before == "`, `" {
             why.push('`');
         }
-        let refused = self.fail(ErrorCode::Unknown, why, self.at);
-        self.in_front(true);
-        refused
+        self.fail_at(ErrorCode::Unknown, why, self.at, true, None)
     }
 
     /// The text is no JSON from here on.
@@ -363,7 +406,7 @@ impl<'a> TextReader<'a> {
     #[cold]
     pub(super) fn expected(&mut self, what: &str) -> Refused {
         if self.silent {
-            return Refused(());
+            return self.silently();
         }
         let (next, mark) = (self.peek(), self.mark());
         if !matches!(next, Some(b'[' | b'{')) {
@@ -379,7 +422,7 @@ impl<'a> TextReader<'a> {
     #[cold]
     pub(super) fn unfit(&mut self, code: ErrorCode, what: &str, at: usize) -> Refused {
         if self.silent {
-            return Refused(());
+            return self.silently();
         }
         let found = found(&self.text[at..]);
         self.fail(code, ["expected ", what, ", found ", &found].concat(), at)
@@ -388,7 +431,7 @@ impl<'a> TextReader<'a> {
     /// `number`, which was just read, is no `what`.
     #[cold]
     pub(super) fn misfit(&mut self, number: &str, what: &str) -> Refused {
-        let code = match whole(number) {
+        let code = match number != "-0" && !number.contains(['.', 'e', 'E']) {
             true => ErrorCode::Range,
             false => ErrorCode::Type,
         };
@@ -423,8 +466,27 @@ impl<'a> TextReader<'a> {
         }))
     }
 
+    /// Refuses to begin a value behind another one. There is a comma or a colon between two of them, or
+    /// what encloses them begins, and only what reads those goes past them. So a function that reads two
+    /// values in the place of one takes nothing that is no JSON.
+    #[inline(always)]
+    fn begin(&mut self) -> Result<(), Refused> {
+        match self.text.as_bytes()[..self.at].last() {
+            None | Some(b',' | b':' | b'[' | b'{') => Ok(()),
+            _ if self.may_begin() => Ok(()),
+            _ => Err(self.broken("a value stands behind another one")),
+        }
+    }
+
+    #[inline(never)]
+    fn may_begin(&self) -> bool {
+        let before = self.text[..self.at].trim_end_matches([' ', '\n', '\r', '\t']);
+        before.is_empty() || before.ends_with([',', ':', '[', '{'])
+    }
+
     /// Takes `word`, of which the first letter stands here.
     pub(super) fn letters(&mut self, word: &str) -> Result<(), Refused> {
+        self.begin()?;
         let rest = &self.text.as_bytes()[self.at..];
         if rest.starts_with(word.as_bytes()) {
             self.at += word.len();
@@ -444,6 +506,7 @@ impl<'a> TextReader<'a> {
             let why = "lists and objects nest too deep";
             return Err(self.fail(ErrorCode::Depth, why, self.at));
         }
+        self.begin()?;
         self.room -= 1;
         self.at += 1;
         Ok(())
@@ -478,6 +541,10 @@ impl<'a> TextReader<'a> {
     /// Neither a comma nor `end` stands here.
     #[cold]
     fn goes_on(&mut self, next: Option<u8>, end: u8) -> Refused {
+        if next.is_some() && self.may_begin() {
+            // a function has left its value where it was
+            return self.fail(ErrorCode::Type, "the value was not read", self.at);
+        }
         self.broken(match (next, end) {
             (None, _) => UNFINISHED,
             (_, b']') => "expected `,` or `]`",
@@ -517,11 +584,15 @@ impl<'a> TextReader<'a> {
         self.fail(ErrorCode::Type, why, begin)
     }
 
-    /// Refuses the work of a function that has left its value where it was.
+    /// Refuses the work of a function that has left its value where it was, or has passed over a
+    /// refusal.
     fn has_read(&mut self, begin: usize) -> Result<(), Refused> {
-        match self.at > begin {
-            true => Ok(()),
-            false => Err(self.fail(ErrorCode::Type, "the value was not read", begin)),
+        if self.at == begin {
+            return Err(self.fail(ErrorCode::Type, "the value was not read", begin));
+        }
+        match self.refused {
+            true => Err(Refused(())),
+            false => Ok(()),
         }
     }
 
@@ -539,6 +610,7 @@ impl<'a> TextReader<'a> {
         #[cfg(test)]
         super::tests::CHECKS.with(|checks| checks.set(checks.get() + 1));
         match self.peek() {
+            _ if self.refused => Err(Refused(())),
             Some(b'{' | b'[') if self.room % NOTE_EVERY == 0 => self.check_once(),
             _ => self.check_all(),
         }
@@ -556,7 +628,7 @@ impl<'a> TextReader<'a> {
             }
             Some(Note::Wrong(failure)) => {
                 self.failure = Some((**failure).clone());
-                return Err(Refused(()));
+                return Err(self.silently());
             }
             None => {}
         }
@@ -571,9 +643,10 @@ impl<'a> TextReader<'a> {
         checked
     }
 
-    /// The value from `start` to here was read, and is not read again unless it is held for somebody.
+    /// The value from `start` to here was read, and is not read again unless it is held for somebody or
+    /// this is an attempt.
     pub(super) fn forget(&mut self, start: usize) {
-        if self.source != Source::Text {
+        if self.source != Source::Text || self.silent {
             return;
         }
         while let Some((&noted, _)) = self.notes.range(start..self.at).next() {
@@ -614,6 +687,8 @@ impl<'a> TextReader<'a> {
         if self.source != Source::Text {
             return self.check();
         }
+        self.peek();
+        self.begin()?;
         let (start, mut ends) = (self.at, Vec::new());
         loop {
             match self.peek() {
@@ -698,6 +773,7 @@ impl<'a> TextReader<'a> {
 
     /// The text of which the first quote stands here.
     pub(super) fn quoted(&mut self) -> Result<Cow<'a, str>, Refused> {
+        self.begin()?;
         let text: &'a str = self.text;
         let (mut out, mut at) = (Cow::Borrowed(""), self.at + 1);
         loop {
@@ -736,6 +812,7 @@ impl<'a> TextReader<'a> {
 
     /// The number of which the sign or first digit stands here.
     pub(super) fn digits(&mut self) -> Result<&'a str, Refused> {
+        self.begin()?;
         let text: &'a str = self.text;
         let bytes = text.as_bytes();
         let run = |mut at: usize| {
@@ -793,6 +870,9 @@ impl<'a> TextReader<'a> {
     /// many of them are places, and whether it is below zero.
     fn decimal(&mut self) -> Option<(u64, usize, bool)> {
         self.peek();
+        if self.begin().is_err() {
+            return None;
+        }
         let bytes = &self.text.as_bytes()[self.at..];
         let minus = bytes.first() == Some(&b'-');
         let start = usize::from(minus);

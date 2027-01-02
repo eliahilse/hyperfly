@@ -409,7 +409,7 @@ fn readers_by_hand_say_what_they_refuse() {
     }
 }
 
-#[derive(Serialize, Deserialize, WriteJson, ReadJson)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, WriteJson, ReadJson)]
 struct Known {
     id: u32,
 }
@@ -603,5 +603,300 @@ fn a_reader_goes_on_behind_any_refusal() {
 impl Refused {
     fn into_error_of(self, r: TextReader<'_>) {
         assert!(!r.into_error().message().is_empty());
+    }
+}
+
+/// Every function that reads nothing, twice, or goes on behind a refusal.
+#[test]
+fn one_place_holds_one_value() {
+    type Read = fn(&mut TextReader<'_>) -> std::result::Result<(), Refused>;
+    fn twice(r: &mut TextReader<'_>) -> std::result::Result<(), Refused> {
+        u8::read_json(r)?;
+        r.skip()
+    }
+    fn any_twice(r: &mut TextReader<'_>) -> std::result::Result<(), Refused> {
+        r.skip()?;
+        r.skip_field()
+    }
+    fn attempts_twice(r: &mut TextReader<'_>) -> std::result::Result<(), Refused> {
+        r.skip()?;
+        r.attempt(u8::read_json);
+        Ok(())
+    }
+    let twice: [Read; 3] = [twice, any_twice, attempts_twice];
+    for (at, read) in twice.into_iter().enumerate() {
+        for (one, two) in [
+            ("[1]", "[1 2]"),
+            ("[1,2]", "[1,2 \n 3]"),
+            ("[1]", "[1[2]]"),
+            ("[1]", "[1\"2\"]"),
+            ("[1]", "[1 null]"),
+            ("[1]", "[1 {}]"),
+        ] {
+            assert!(read_whole(two, |r| r.list(read)).is_err(), "{at} {two}");
+            // nothing follows, so the second one is refused; an attempt at it is none
+            assert_eq!(
+                read_whole(one, |r| r.list(read)).is_ok(),
+                at == 2,
+                "{at} {one}"
+            );
+            let [one, two] =
+                [one, two].map(|list| format!("{{\"x\":{}}}", &list[1..list.len() - 1]));
+            let object = |r: &mut TextReader<'_>| r.object(|r, _| read(r));
+            assert!(read_whole(&two, object).is_err(), "{at} {two}");
+            if !one.contains(',') {
+                assert_eq!(read_whole(&one, object).is_ok(), at == 2, "{at} {one}");
+            }
+        }
+        assert!(read_whole("1 2", read).is_err());
+    }
+    // in the place of a field, of an element and of a variant, where no closure is
+    struct Two;
+    impl ReadJson for Two {
+        fn read_json(r: &mut TextReader<'_>) -> std::result::Result<Self, Refused> {
+            r.skip()?;
+            r.skip().map(|()| Self)
+        }
+    }
+    #[allow(dead_code)]
+    #[derive(ReadJson)]
+    enum Holds {
+        V(Two),
+        R { x: Two },
+    }
+    for text in ["[1 2]", r#"["a" {}]"#, "[[] []]", "[[][]]"] {
+        assert!(from_str::<Vec<Two>>(text).is_err(), "{text}");
+        assert!(from_str::<[Two; 1]>(text).is_err(), "{text}");
+        let two = &text[1..text.len() - 1];
+        for around in [r#"{"V":$}"#, r#"{"R":{"x":$}}"#] {
+            let text = around.replace('$', two);
+            let error = from_str::<Holds>(&text).err().unwrap();
+            assert_eq!(error.code(), ErrorCode::Syntax, "{text}: {error}");
+        }
+    }
+    // a function that looks and leaves
+    let looks = |r: &mut TextReader<'_>| r.kind().map(drop);
+    for text in ["[1]", "[ 1 ]", "[[2], 3]"] {
+        let error = read_whole(text, |r| r.list(looks)).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Type, "{error}");
+        assert!(
+            error.message().contains("the value was not read"),
+            "{error}"
+        );
+    }
+    struct Looks;
+    impl ReadJson for Looks {
+        fn read_json(r: &mut TextReader<'_>) -> std::result::Result<Self, Refused> {
+            r.kind().map(|_| Self)
+        }
+    }
+    let error = from_str::<BTreeMap<String, Looks>>(r#"{"a": 1}"#)
+        .err()
+        .unwrap();
+    let words = "$.a: the value was not read at line 1 column 7";
+    assert_eq!(error.message(), words);
+    let error = from_str::<Vec<u8>>("[1 2]").unwrap_err();
+    assert_eq!(
+        error.message(),
+        "$[0]: expected `,` or `]` at line 1 column 4"
+    );
+}
+
+/// A value never comes out of a refusal that somebody passed over.
+#[test]
+fn a_refusal_stays_until_an_attempt_takes_it_back() {
+    fn or_zero(r: &mut TextReader<'_>) -> std::result::Result<u8, Refused> {
+        Ok(u8::read_json(r).unwrap_or_default())
+    }
+    #[derive(Debug, PartialEq, ReadJson)]
+    struct Loose {
+        #[json(deserialize_with = "or_zero")]
+        a: u8,
+        #[serde(default)]
+        b: Option<u8>,
+        #[serde(flatten)]
+        c: Option<Known>,
+    }
+    #[derive(Debug, PartialEq, ReadJson)]
+    #[serde(untagged)]
+    enum Either {
+        Loose(Loose),
+        Free(Value),
+    }
+    let list = |r: &mut TextReader<'_>| {
+        let mut all = Vec::new();
+        r.list(|r| or_zero(r).map(|one| all.push(one)))?;
+        Ok(all)
+    };
+    assert_eq!(read_whole("[1,255]", list).unwrap(), [1, 255]);
+    for text in ["[256]", "[1,256,3]", "[\"a\"]", "[null]", "[1,2,-1]"] {
+        let error = read_whole(text, list).unwrap_err();
+        let words = ["256", "256", "\"a\"", "null", "-1"];
+        assert!(words.iter().any(|word| {
+            error
+                .message()
+                .contains(&format!("expected u8, found {word} at"))
+        }));
+    }
+    assert_eq!(read_whole("7", or_zero).unwrap(), 7);
+    assert!(read_whole("700", or_zero).is_err());
+    for text in [
+        r#"{"a":256}"#,
+        r#"{"a":256,"b":1}"#,
+        r#"{"a":256,"id":1}"#,
+        r#"{"a":256,"id":"x"}"#,
+        r#"{"a":256,"b":"later"}"#,
+    ] {
+        let error = from_str::<Loose>(text).unwrap_err();
+        let words = "$.a: expected u8, found 256 at line 1 column 6";
+        assert_eq!(error.message(), words, "{text}");
+        // as a variant it does not fit, and the next one does
+        let either = from_str::<Either>(text).unwrap();
+        assert!(matches!(either, Either::Free(_)), "{text}");
+        assert!(read_whole(text, |r| Ok(r.attempt(Loose::read_json).is_none())).is_err());
+        let passed = read_whole(text, |r| {
+            let none = r.attempt(Loose::read_json).is_none();
+            r.skip().map(|()| none)
+        });
+        assert!(passed.unwrap());
+    }
+    // an attempt inside of what was refused is none, and takes nothing back
+    let inside = |r: &mut TextReader<'_>| {
+        let _ = u8::read_json(r);
+        r.attempt(|r| r.skip());
+        Ok(())
+    };
+    assert!(read_whole("256", inside).is_err());
+}
+
+/// What a failed try left behind is not what a later error says.
+#[test]
+fn a_failed_attempt_leaves_no_reason_behind() {
+    #[derive(Debug, ReadJson)]
+    #[allow(dead_code)]
+    struct Later {
+        #[json(deserialize_with = "tries")]
+        first: Option<Known>,
+        last: u8,
+    }
+    fn tries<T: ReadJson>(r: &mut TextReader<'_>) -> std::result::Result<Option<T>, Refused> {
+        let value = r.attempt(T::read_json);
+        if value.is_none() {
+            r.skip()?;
+        }
+        Ok(value)
+    }
+    let deep = format!("{}1{}", "[".repeat(40), "]".repeat(40));
+    for first in [
+        "{}",
+        r#"{"id":1,"id":2}"#,
+        r#"{"id":"x"}"#,
+        "null",
+        &format!(r#"{{"id":{deep}}}"#),
+        &format!(r#"{{"x":{deep}}}"#),
+    ] {
+        for (last, code, words) in [
+            (
+                r#","last":300"#,
+                ErrorCode::Range,
+                "$.last: expected u8, found 300 ",
+            ),
+            (
+                r#","last":!"#,
+                ErrorCode::Syntax,
+                "$.last: expected a value ",
+            ),
+            ("", ErrorCode::Required, "$.last: the field is missing "),
+            (
+                r#","last":1,"last":2"#,
+                ErrorCode::Duplicate,
+                "$.last: the field is there twice ",
+            ),
+        ] {
+            let text = format!("{{\"first\":{first}{last}}}");
+            let error = from_str::<Later>(&text).unwrap_err();
+            assert_eq!(error.code(), code, "{text}: {error}");
+            assert!(error.message().starts_with(words), "{text}: {error}");
+        }
+        assert_eq!(
+            from_str::<Later>(&format!("{{\"first\":{first},\"last\":1}}"))
+                .unwrap()
+                .last,
+            1
+        );
+    }
+    let text = format!(
+        "{{\"first\":{},\"last\":1}}",
+        "[".repeat(126) + &"]".repeat(126)
+    );
+    assert!(from_str::<Later>(&text).is_ok());
+    let text = format!(
+        "{{\"first\":{},\"last\":1}}",
+        "[".repeat(127) + &"]".repeat(127)
+    );
+    assert_eq!(
+        from_str::<Later>(&text).unwrap_err().code(),
+        ErrorCode::Depth
+    );
+}
+
+/// A try reads a type as it is read without one.
+#[test]
+fn an_attempt_reads_as_the_type_reads() {
+    fn same<T: ReadJson + PartialEq + std::fmt::Debug>(text: &str) {
+        let tried = read_whole(text, |r| {
+            let value = r.attempt(T::read_json);
+            if value.is_none() {
+                r.skip()?;
+            }
+            Ok(value)
+        });
+        assert_eq!(tried.ok().flatten(), from_str::<T>(text).ok(), "{text}");
+    }
+    for text in [
+        r#"{"1":2}"#,
+        r#"{"1":2,"01":3}"#,
+        "{}",
+        r#"{"a":1}"#,
+        r#"{"1":{}}"#,
+    ] {
+        same::<BTreeMap<u8, u8>>(text);
+        same::<Vec<BTreeMap<u8, u8>>>(&format!("[{text}]"));
+        same::<BTreeMap<u8, Value>>(text);
+    }
+    for text in [
+        "-9223372586610589697",
+        "4.000000238418579",
+        "{}",
+        "null",
+        "[]",
+    ] {
+        same::<f32>(text);
+        same::<()>(text);
+        same::<derive::Mark>(text);
+    }
+}
+
+/// Numbers that no integer holds are out of its range, as the smaller ones are.
+#[test]
+fn integers_of_any_length_are_out_of_range() {
+    for number in [
+        "256",
+        "18446744073709551616",
+        "-1",
+        "99999999999999999999999999",
+    ] {
+        assert_eq!(
+            from_str::<u8>(number).unwrap_err().code(),
+            ErrorCode::Range,
+            "{number}"
+        );
+    }
+    for number in ["1.0", "1e2", "-0"] {
+        assert_eq!(
+            from_str::<u8>(number).unwrap_err().code(),
+            ErrorCode::Type,
+            "{number}"
+        );
     }
 }

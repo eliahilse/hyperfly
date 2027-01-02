@@ -407,10 +407,10 @@ macro_rules! maps {
             }
         }
 
-        impl<K: AsRef<str>, V: WriteJson, $($more)*> WriteFields for $ty {
+        impl<K: WriteName, V: WriteJson, $($more)*> WriteFields for $ty {
             fn write_fields(&self, record: &mut Record<'_>) {
                 for (name, value) in self {
-                    record.field(name.as_ref(), value);
+                    record.entry(name, value);
                 }
             }
         }

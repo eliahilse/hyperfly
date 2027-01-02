@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt;
+use std::marker::PhantomData;
 use std::mem::{replace, take};
 
 use super::reader::{Source, TextReader};
@@ -99,6 +100,28 @@ impl Shape {
         self.aliases.map_or(at, |(owners, _)| owners[at])
     }
 }
+
+/// What `T` reads as where the text does not have it, if `T` is a [`ReadJson`] at all: its own method
+/// goes before the one of [`NoReader`].
+pub struct Absent<T>(PhantomData<T>);
+
+impl<T> Absent<T> {
+    pub const NEW: Self = Self(PhantomData);
+}
+
+impl<T: ReadJson> Absent<T> {
+    pub fn value(&self) -> Option<T> {
+        T::absent()
+    }
+}
+
+pub trait NoReader<T> {
+    fn value(&self) -> Option<T> {
+        None
+    }
+}
+
+impl<T> NoReader<T> for Absent<T> {}
 
 /// Reads one variant in a function of its own, so that an enum that holds itself does not keep the
 /// room of all variants for each level.
@@ -400,8 +423,9 @@ impl<'r, 'a> Fields<'r, 'a> {
         if !self.flattened() {
             return T::read_fields(self).map(Some);
         }
-        self.r.say_nothing();
-        Ok(T::read_fields(self).ok())
+        let Self { r, place, .. } = self;
+        let (place, shape, begin) = (*place, self.shape, self.begin);
+        Ok(r.or_nothing(|r| T::read_fields(&mut Fields::new(r, place, shape, begin))))
     }
 
     /// Refuses what no flattened type has taken.

@@ -57,8 +57,8 @@
 //!   tag, and an `Option` or a list as the value of a variant behind a `tag`.
 //! - `skip_serializing` on a variant, which serde refuses while it writes.
 //! - A function on a flattened field, or on the value of a variant behind a `tag`.
-//! - A type of the standard library that has no reader or writer here, such as `PathBuf`, and keys of a
-//!   map that are neither strings nor integers.
+//! - A type of the standard library that has no reader or writer here, such as `PathBuf`, `i128` and
+//!   `u128`, and keys of a map that are neither strings nor integers.
 //!
 //! # Errors
 //!
@@ -66,7 +66,9 @@
 //! [`Syntax`](crate::ErrorCode::Syntax) where the text is no JSON, and otherwise says what is wrong
 //! with the value: [`Type`](crate::ErrorCode::Type), [`Range`](crate::ErrorCode::Range),
 //! [`Required`](crate::ErrorCode::Required), [`Unknown`](crate::ErrorCode::Unknown),
-//! [`Duplicate`](crate::ErrorCode::Duplicate) or [`Depth`](crate::ErrorCode::Depth).
+//! [`Duplicate`](crate::ErrorCode::Duplicate) or [`Depth`](crate::ErrorCode::Depth). A text may be wrong
+//! in several ways, and the error says the one that was met first: `[` read as a `String` is a list,
+//! and only as a list a text that ends too early.
 //! [`message`](crate::Error::message) has the form
 //! `$.path[0]: what is wrong at line 1 column 1`. The place is where the wrong value begins, or the
 //! object that lacks a field, and columns are counted in characters. The words are not those of
@@ -104,8 +106,8 @@ use record::{Fields, Shape};
 pub mod derive {
     pub use super::reader::TextReader;
     pub use super::record::{
-        apart, must_be_there, read_record, write_record, Adjacent, Choice, Fields, Rest, Shape,
-        WriteFields,
+        apart, must_be_there, read_record, write_record, Absent, Adjacent, Choice, Fields,
+        NoReader, Rest, Shape, WriteFields,
     };
     pub use super::refusal::Refused;
     pub use super::writer::Record;

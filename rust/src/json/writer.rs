@@ -2,6 +2,7 @@
 #![allow(missing_docs)] // what the derives call is hidden
 
 use super::reader::plain_bytes;
+use super::types::WriteName;
 use super::WriteJson;
 
 /// Writes the fields of one object.
@@ -16,11 +17,11 @@ impl<'a> Record<'a> {
         Self { out, empty: true }
     }
 
-    pub(super) fn field<T: WriteJson + ?Sized>(&mut self, name: &str, value: &T) {
+    pub(super) fn entry<K: WriteName, V: WriteJson>(&mut self, name: &K, value: &V) {
         if !std::mem::take(&mut self.empty) {
             self.out.push(',');
         }
-        write_str(name, self.out);
+        name.write_name(self.out);
         self.out.push(':');
         value.write_json(self.out);
     }

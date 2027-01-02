@@ -25,7 +25,7 @@ impl WriteJson for Map<String, Value> {
 impl WriteFields for Map<String, Value> {
     fn write_fields(&self, record: &mut Record<'_>) {
         for (name, value) in self {
-            record.field(name, value);
+            record.entry(name, value);
         }
     }
 }

@@ -148,7 +148,7 @@ fn of_struct(model: &Model, fields: &Fields) -> TokenStream {
             let shape = shape(fields, &model.attrs, format!("struct {ident}"));
             let known = match model.attrs.remote {
                 Some(_) => quote!(__SHAPE),
-                None => quote!(Self::SHAPE),
+                None => quote!(<Self as __json::ReadJson>::SHAPE),
             };
             record(model, shape, named(fields, &model.attrs, known, this))
         }
@@ -422,7 +422,7 @@ fn of_enum(model: &Model, variants: &[Variant]) -> Result<TokenStream> {
             let read = quote! {
                 #(
                     if let ::core::option::Option::Some(__value) =
-                        __r.attempt(|__r| { #attempts })
+                        __r.attempt_variant(|__r| { #attempts })
                     {
                         return ::core::result::Result::Ok(__value);
                     }
@@ -564,6 +564,14 @@ impl Of<'_> {
         let missing = quote!(__r.missing(__begin, #name));
         let missing = match (variant.fields.kind, variant.fields.all.first()) {
             (Kind::Unit, _) => quote!(::core::result::Result::Ok(#make)),
+            // a type that only a function reads may be no `ReadJson`
+            (Kind::Single, Some(only)) if only.attrs.read.is_some() => {
+                let ty = &only.ty;
+                quote! {{
+                    use __json::NoReader as _;
+                    __json::Absent::<#ty>::NEW.value().map(#make).ok_or_else(|| #missing)
+                }}
+            }
             (Kind::Single, Some(only)) => {
                 let ty = &only.ty;
                 quote! {

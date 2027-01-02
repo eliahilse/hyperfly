@@ -8,7 +8,9 @@ use crate::{Error, ErrorCode};
 /// Says that a value was refused. The [`TextReader`](super::TextReader) keeps the reason, so this
 /// takes no room in the results of the functions that read.
 ///
-/// [`TextReader::refuse`](super::TextReader::refuse) makes one.
+/// [`TextReader::refuse`](super::TextReader::refuse) makes one. A function that gets one from a reader
+/// hands it on, with `?`. Outside of such functions there is no use for it: [`from_str`](super::from_str)
+/// gives an [`Error`].
 #[derive(Debug)]
 pub struct Refused(pub(super) ());
 
