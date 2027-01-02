@@ -1,6 +1,6 @@
 [package]
 name = "hyperfly-derive"
-version = "1.2.3"
+version = "1.3.0-alpha.0"
 edition = "2021"
 rust-version = "1.82"
 license = "Apache-2.0"
